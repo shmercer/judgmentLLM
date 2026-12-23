@@ -17,6 +17,7 @@ from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     collect_batch,
     export_batch_provenance,
+    get_batch_status,
     inspect_gemini_batch_retry,
     prepare_batch,
     resume_batch,
@@ -30,7 +31,15 @@ from judgmentllm.persistence.authority_repository import (
     authority_repository,
 )
 from judgmentllm.preparation.manifest import ExecutableRunManifestV20
-from scripts.gemini_batch_fixture import CONFIGURED_KEY, Service, installed, write_case
+from scripts.gemini_batch_fixture import (
+    CONFIGURED_KEY,
+    JOB,
+    OUTPUT,
+    Service,
+    installed,
+    shard_resource,
+    write_case,
+)
 
 
 class StoreSeal(TypedDict):
@@ -180,6 +189,7 @@ def test_managed_gemini_admits_originals_before_any_processing_finishes(
                 assert deferred.processing_capacity.known_remaining is None
             assert service.calls() == ["start", "finalize", "input", "create"] * jobs
         service.set("hold_job", False, 1)
+        service.set("result_expiration_time", "2026-12-24T01:02:03.123456Z", 1)
         partial = resume_batch("001", **kwargs)
         assert partial.original_jobs is not None
         assert [job.state for job in partial.original_jobs] == [
@@ -195,6 +205,20 @@ def test_managed_gemini_admits_originals_before_any_processing_finishes(
         for slot in (0, 2):
             service.set("hold_job", False, slot)
         assert resume_batch("001", **kwargs).run_status == "completed"
+        assert service.calls().count("create") == 3
+        (expiry,) = get_batch_status("001", store=catalog.root).result_expirations
+        assert expiry.basis == "provider_file_metadata"
+        assert expiry.remote_job_id == shard_resource(JOB, 1)
+        assert expiry.file_id == shard_resource(OUTPUT, 1)
+        assert expiry.expires_at == datetime(2026, 12, 24, 1, 2, 3, 123456, UTC)
+        audit = export_batch_provenance("001", store=catalog.root)
+        assert audit.manifest.cut.member_receipt_count == 3
+        assert (
+            export_batch_provenance(
+                "001", store=catalog.root, bundle_id=audit.manifest.bundle_id
+            ).manifest
+            == audit.manifest
+        )
         assert service.calls().count("create") == 3
 
 

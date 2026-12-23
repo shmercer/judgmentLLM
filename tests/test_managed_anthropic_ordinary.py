@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import aclosing
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from judgmentllm.native_batch import (
     aretry_anthropic_batch,
     collect_batch,
     export_batch_provenance,
+    get_batch_status,
     inspect_anthropic_batch_retry,
     prepare_batch,
     resume_batch,
@@ -680,9 +682,18 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
                 assert pending.batch.unresolved_operations == 1
                 assert pending.batch.accepted_jobs == 0
             assert ledger.events() == original_events
+            assert (
+                get_batch_status("ordinary", store=catalog.root).result_expirations
+                == ()
+            )
             return
         accepted = submit_batch("ordinary", store=catalog.root)
         assert accepted.batch.accepted_jobs == 1 and accepted.create_receipt is not None
+        (expiry,) = get_batch_status("ordinary", store=catalog.root).result_expirations
+        assert expiry.remote_job_id == accepted.create_receipt.remote_id
+        assert expiry.file_id is None
+        assert expiry.expires_at == datetime(2026, 11, 30, tzinfo=UTC)
+        assert expiry.basis == "documented_anthropic_retention"
         status = collect_batch(
             "ordinary",
             store=catalog.root,

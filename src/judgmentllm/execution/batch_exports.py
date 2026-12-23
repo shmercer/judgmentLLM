@@ -37,6 +37,7 @@ from judgmentllm.batch_models import (
     BatchMemberV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
+    BatchResultExpiryV1,
     BatchSettledCutV1,
     BatchShardV1,
     BatchStatusEvidenceV1,
@@ -188,6 +189,7 @@ from judgmentllm.providers.openai_batch_diagnostics import (
 )
 from judgmentllm.r_exports import export_pairwise_r_csv, export_rubric_r_csv
 from judgmentllm.results import PairwiseResult, RubricResult
+from judgmentllm.storage import storage_write
 from judgmentllm.vertex_batch_evidence import (
     VertexBatchAuthorityV1,
     VertexBatchOutputV1,
@@ -1425,9 +1427,31 @@ def _render_audit(
             )
         )
     files: list[BatchAuditFileV1] = []
-    with tempfile.TemporaryDirectory(
-        prefix=".batch-export-", dir=store.root
-    ) as temporary:
+
+    def publish(path: Path, media_type: str) -> ArtifactIdentity:
+        if not repository.managed_authority:
+            return store.put_stream(_chunks(path), media_type)
+        with open_regular_file(path) as stream:
+            length = path.stat().st_size
+            digest = file_digest(stream, "sha256").hexdigest()
+        identity = ArtifactIdentity(
+            sha256=digest,
+            byte_length=length,
+            media_type=media_type,
+            relative_path=f"objects/{digest[:2]}/{digest}",
+        )
+        return store.put_expected_stream(
+            _chunks(path), identity, phase="publishing a managed Batch audit companion"
+        )
+
+    with (
+        storage_write("staging the managed Batch audit", store.root)
+        if repository.managed_authority
+        else nullcontext(),
+        tempfile.TemporaryDirectory(
+            prefix=".batch-export-", dir=store.root
+        ) as temporary,
+    ):
         directory = Path(temporary)
 
         def companion(
@@ -1458,14 +1482,12 @@ def _render_audit(
                 (
                     BatchAuditFileV1(
                         name=path.name,
-                        artifact=store.put_stream(
-                            _chunks(path), "application/x-ndjson"
-                        ),
+                        artifact=publish(path, "application/x-ndjson"),
                         rows=count,
                     ),
                     BatchAuditFileV1(
                         name=cells.name,
-                        artifact=store.put_stream(_chunks(cells), "text/csv"),
+                        artifact=publish(cells, "text/csv"),
                         rows=count,
                     ),
                 )
@@ -1713,6 +1735,8 @@ def _render_audit(
                     private = BatchProviderPressureV1
                 if kind == "cursor" and entity.startswith(FILE_SPACE):
                     private = GeminiUploadReservationV1
+                if kind == "cursor" and entity.startswith("result-expiry:"):
+                    private = BatchResultExpiryV1
                 if (
                     isinstance(manifest, ExecutableRunManifestV13)
                     and manifest.ordinary_partition is not None
@@ -1781,6 +1805,15 @@ def _render_audit(
                 ):
                     raise IntegrityError("batch control evidence encoding conflicts")
                 artifact = repository.get_artifact(run_id, digest)
+                if isinstance(record, BatchResultExpiryV1) and (
+                    not (openai or study_gemini)
+                    or record.basis != "provider_file_metadata"
+                    or record.file_id is None
+                    or artifact.relative_path is None
+                ):
+                    raise IntegrityError(
+                        "Batch result expiry lacks retained file evidence"
+                    )
                 if isinstance(record, BatchCapacityDeferralV1) and (
                     entity != DEFERRAL + record.shard_id
                     or artifact.relative_path is None
@@ -1839,8 +1872,8 @@ def _render_audit(
             files.append(
                 BatchAuditFileV1(
                     name=name,
-                    artifact=store.put_stream(
-                        _chunks(path),
+                    artifact=publish(
+                        path,
                         "application/x-ndjson"
                         if name == "results.jsonl"
                         else "text/csv",

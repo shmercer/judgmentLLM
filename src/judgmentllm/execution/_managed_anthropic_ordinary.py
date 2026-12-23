@@ -113,6 +113,7 @@ from judgmentllm.providers.anthropic_batch import (
     AnthropicBatchAdapter,
 )
 from judgmentllm.providers.batch_protocol import BatchCreateBody, BatchEvidenceWithheld
+from judgmentllm.storage import storage_write
 
 # pyright: reportPrivateUsage=false
 
@@ -493,7 +494,6 @@ async def _send(
             evidence_bytes=16 * 1024**2
             + shard.member_count * (16 * adapter.max_record_bytes + 128 * 1024),
             admission_limit=2**63 - 1,
-            free_space_floor=64 * 1024**2,
             dispatch=ManagedBatchDispatchV1(
                 approval=approval,
                 action=(
@@ -926,7 +926,14 @@ def _sealed_create_body(
 ) -> Generator[BatchCreateBody]:
     prefix, separator, suffix, media = shard_framing(shard.context)
     signature = sha256()
-    with TemporaryFile("w+b", buffering=0, dir=owner.root) as spool:
+    with (
+        storage_write(
+            "staging the Anthropic Batch create body",
+            owner.root,
+            required_bytes=shard.input.byte_length,
+        ),
+        TemporaryFile("w+b", buffering=0, dir=owner.root) as spool,
+    ):
 
         def append(data: bytes) -> None:
             if spool.write(data) != len(data):

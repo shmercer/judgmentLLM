@@ -174,6 +174,7 @@ from judgmentllm.preparation.store_identity import (
     require_preparation_identity,
 )
 from judgmentllm.providers import MockAdapter, MockScenario, ProviderError
+from judgmentllm.storage import StorageWriteError, is_storage_full, storage_write
 
 if TYPE_CHECKING:
     from judgmentllm.anthropic_transport import AnthropicProductionContext
@@ -505,6 +506,24 @@ def _safe_provider_diagnostic(error: BaseException) -> tuple[ErrorCategory, str]
     return None
 
 
+def _storage_failure(
+    error: BaseException, store: Path | None
+) -> StorageWriteError | None:
+    if isinstance(error, StorageWriteError):
+        return error
+    if isinstance(error, LifecycleError):
+        return error.storage_failure
+    if isinstance(error, BaseExceptionGroup):
+        group = cast(BaseExceptionGroup[BaseException], error)
+        for child in group.exceptions:
+            if failure := _storage_failure(child, store):
+                return failure
+        return None
+    if store is not None and is_storage_full(error):
+        return StorageWriteError("writing local run storage", store)
+    return None
+
+
 @contextmanager
 def _errors(run_id: str | None = None, store: Path | None = None) -> Generator[None]:
     """Translate only safe categories; exception bodies never enter diagnostics."""
@@ -518,8 +537,17 @@ def _errors(run_id: str | None = None, store: Path | None = None) -> Generator[N
             run_id=error.run_id or run_id,
             store=error.store or (str(store) if store else None),
             reason=error.reason,
+            storage_failure=error.storage_failure,
         ) from None
     except Exception as error:
+        if failure := _storage_failure(error, store):
+            raise LifecycleError(
+                "execution",
+                str(failure),
+                run_id=run_id,
+                store=str(store) if store is not None else None,
+                storage_failure=failure,
+            ) from None
         category: ErrorCategory
         message: str
         readiness_failure = _safe_provider_diagnostic(error)
@@ -956,9 +984,11 @@ def estimate_run(
     *,
     capabilities: CapabilityProfile | None = None,
     include_preparation_binding: bool = False,
+    store: str | Path | None = None,
 ) -> ExecutionPlan | DecisionsExecutionPlanV1:
     """Prepare once privately and derive exact counts without a task product."""
     from judgmentllm.cache_advisory import cache_advisory_report
+    from judgmentllm.storage import estimate_manifest_storage
 
     with _errors():
         spec = _checked_spec(spec_or_path)
@@ -1003,6 +1033,30 @@ def estimate_run(
                 s.record_count for s in manifest.sources if s.role == "response"
             )
             pairs = sum(s.record_count for s in manifest.sources if s.role == "pair")
+            tasks = (
+                responses * len(manifest.traits)
+                if spec.task_kind == "rubric"
+                else pairs
+            )
+            requests = (
+                responses * len(manifest.trait_groups)
+                if spec.task_kind == "rubric"
+                else pairs
+            )
+            if isinstance(manifest, ExecutableRunManifestV8):
+                tasks, requests = (
+                    manifest.logical_task_count,
+                    manifest.initial_transport_count,
+                )
+            elif isinstance(manifest, ExecutableRunManifestV15):
+                requests = manifest.batch_member_count
+            storage_estimate = estimate_manifest_storage(
+                discover_store(store, spec),
+                manifest,
+                requests=requests,
+                tasks=tasks,
+                before_preparation=True,
+            )
             if isinstance(manifest, ExecutableRunManifestV8):
                 if isinstance(manifest, ExecutableRunManifestV11):
                     from judgmentllm.decisions.transport import DecisionsCommitmentV4
@@ -1011,6 +1065,7 @@ def estimate_run(
                     )
 
                     return GeminiDecisionsExecutionPlanV3(
+                        storage_estimate=storage_estimate,
                         preparation_binding=binding,
                         task_kind=manifest.task_kind,
                         response_count=responses,
@@ -1033,6 +1088,7 @@ def estimate_run(
                     )
                 if isinstance(manifest, ExecutableRunManifestV10):
                     return TypeSafeDecisionsExecutionPlanV2(
+                        storage_estimate=storage_estimate,
                         preparation_binding=binding,
                         task_kind=manifest.task_kind,
                         response_count=responses,
@@ -1044,6 +1100,7 @@ def estimate_run(
                         limits=manifest.limits,
                     )
                 return DecisionsExecutionPlanV1(
+                    storage_estimate=storage_estimate,
                     preparation_binding=binding,
                     task_kind=manifest.task_kind,
                     response_count=responses,
@@ -1091,6 +1148,7 @@ def estimate_run(
                         raise ValueError("production plan contains a synthetic receipt")
                     selected[receipt.mechanism] = selected.get(receipt.mechanism, 0) + 1
             return ExecutionPlan(
+                storage_estimate=storage_estimate,
                 task_kind=spec.task_kind,
                 response_count=responses,
                 pair_count=pairs,
@@ -1731,11 +1789,15 @@ def export_managed_preparation(run_id: str, *, store: Path) -> PreparationProjec
         raw = repository.receipt_store(run_id).read(
             identity, max_bytes=BATCH_METADATA_MAX_BYTES
         )
-    output = ArtifactStore(directory, bounded_reads=True)
-    projected = output.put(raw, identity.media_type)
-    if projected != identity:
-        raise IntegrityError("Preparation projection differs from its original seal")
-    path = output.publish_manifest(projected)
+    with (
+        _errors(run_id, root),
+        storage_write("publishing the preparation manifest", directory),
+    ):
+        output = ArtifactStore(directory, bounded_reads=True)
+        projected = output.put_expected_stream(
+            (raw,), identity, phase="publishing the preparation manifest"
+        )
+        path = output.publish_manifest(projected)
     return PreparationProjectionV1(
         run_id=run_id,
         source_manifest_sha256=identity.sha256,

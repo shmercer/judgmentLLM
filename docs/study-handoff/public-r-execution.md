@@ -4,6 +4,21 @@ Use the installed research packages and their reviewed JudgmentLLM backend. Conf
 
 Preparation, local status, preview and reading verified results run offline. Batch collection and remote refresh explicitly contact the provider. Continuing a partially executed run can send unused original work. Use local status first when the outcome of a previous call is uncertain.
 
+## Disk space during preparation and recovery
+
+For supported managed workflows, a plan, exact prepared preview or prepared
+Batch reports additional retained and peak bytes and the available space on
+the named local volume. A low-space forecast produces an informational
+message. You can use the normal submission command when the needed writes
+fit. Allow space for larger responses, concurrent runs, held readers and
+publication or backup copies at their destinations.
+
+If a storage write fails, keep the original run directory and the R reference.
+Free space where the diagnostic points, then collect or resume the original
+run. Check the reported remote job IDs and result-expiration information if
+available. A live response or an unproved acknowledgment may need explicit
+reconciliation. Recovering a saved run does not authorize another paid send.
+
 ## Generative live and managed bulk-live
 
 Construct a V3 `scoring_spec()` or `pairwise_spec()` with an admitted model and route, `mode = "live"` or `"bulk_live"`, and the supported prompt and generation settings. The Package G witness uses `cache_policy = "off"`, full capture and the original local V3 store on the selected volume. Preserve the original store and reference. A researcher who chooses the saved workflow can prepare offline, inspect, then launch explicitly.

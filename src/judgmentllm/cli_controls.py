@@ -13,6 +13,7 @@ from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
 from io import UnsupportedOperation
+from pathlib import Path
 from threading import Lock, Thread
 from typing import Any, Literal, TextIO, TypeVar, cast
 
@@ -25,6 +26,7 @@ from judgmentllm._auth import (
     _BY_PROVIDER,  # pyright: ignore[reportPrivateUsage]
     ProviderId,
 )
+from judgmentllm._lifecycle_store import accepted_batch_remote_jobs
 from judgmentllm.auth import CredentialStatus, CredentialStatusV2
 from judgmentllm.lifecycle import LifecycleError, ProgressEvent, _get_run_status  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.lifecycle_models import (
@@ -44,6 +46,7 @@ from judgmentllm.scoring_control import (
     ScoringReceiptV1,
     ScoringRunId,
 )
+from judgmentllm.storage import StorageEstimateV1, StorageWriteError
 
 CommandOutcome = Literal["ok", "partial", "error"]
 _Model = TypeVar("_Model", bound=BaseModel)
@@ -211,7 +214,7 @@ def diagnostic(category: str, message: str, *, progress: bool = False) -> None:
 def _write_diagnostic(
     invocation: Invocation, category: str, message: str, *, progress: bool = False
 ) -> None:
-    if invocation.scoring_receipt:
+    if invocation.scoring_receipt and category != "storage_write_failed":
         return
     if invocation.machine:
         _write_machine_stderr(
@@ -425,10 +428,13 @@ def fail(
     *,
     retryable: bool = False,
     code: int | None = None,
+    storage_failure: StorageWriteError | None = None,
 ) -> None:
     invocation = _current()
     exit_code = code if code is not None else (2 if category in _USAGE else 1)
     if invocation.scoring_receipt:
+        if storage_failure is not None:
+            diagnostic("storage_write_failed", message)
         _emit(
             ScoringControlEnvelopeV1(
                 schema_version=1,
@@ -472,6 +478,30 @@ def fail(
             # Failure to inspect an interrupted/unsealed store cannot conceal the
             # original command error or cause a second control object.
             pass
+    if storage_failure is not None:
+        jobs: list[str] | None = None
+        truncated = False
+        store = artifacts.get("store") or invocation.store
+        if invocation.command.startswith("batch ") and run_id and store is not None:
+            try:
+                jobs, truncated = accepted_batch_remote_jobs(run_id, Path(store))
+            except Exception:
+                # The failing volume may also prevent checked recovery inspection.
+                pass
+        data["storage_failure"] = {
+            "phase": storage_failure.phase,
+            "location": storage_failure.location,
+            "available_bytes": storage_failure.available_bytes,
+            "required_bytes": storage_failure.required_bytes,
+            **(
+                {"cut_id": storage_failure.cut_id}
+                if storage_failure.cut_id is not None
+                else {}
+            ),
+            "accepted_remote_jobs": list(jobs) if jobs is not None else None,
+            "accepted_remote_jobs_truncated": truncated,
+            "recovery": "Free space on the affected volume and use the original saved run.",
+        }
     diagnostic(category, message)
     _emit(
         ControlEnvelope(
@@ -660,7 +690,15 @@ def perform(
         if not invocation.scoring_receipt:
             invocation.run_id = error.run_id or invocation.run_id
             invocation.store = error.store or invocation.store
-        fail(error.category, error.message, retryable=error.retryable)
+        fail(
+            error.category,
+            error.message,
+            retryable=error.retryable,
+            storage_failure=error.storage_failure,
+        )
+        return
+    except StorageWriteError as error:
+        fail("execution", str(error), storage_failure=error)
         return
     except KeyboardInterrupt:
         fail(
@@ -698,6 +736,26 @@ def perform(
     if present is not None:
         present(result)
         return
+    estimate = getattr(result, "storage_estimate", None)
+    if (
+        isinstance(estimate, StorageEstimateV1)
+        and estimate.forecast_shortage
+        and estimate.available_bytes is not None
+        and invocation.command
+        in {
+            "plan",
+            "templates preview",
+            "runs preview",
+            "runs prepare",
+            "batch prepare",
+        }
+    ):
+        diagnostic(
+            "storage_forecast_shortage",
+            f"Estimated peak additional storage is {estimate.estimated_peak_additional_bytes:,} bytes "
+            f"with {estimate.available_bytes:,} bytes available. Free space on the run volume "
+            "before collection or publication if needed.",
+        )
     run_id, state, artifacts, data = _parts(result)
     invocation = _current()
     invocation.run_id = run_id

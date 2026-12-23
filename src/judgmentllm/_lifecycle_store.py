@@ -44,6 +44,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV8,
 )
 from judgmentllm.preparation.store_identity import original_live_store_digest
+from judgmentllm.storage import estimate_manifest_storage
 
 
 class _Cursor(VersionedModel):
@@ -80,6 +81,18 @@ def status_repository(root: Path, *, preserve: bool = False) -> Generator[Reposi
             root, preserve_files=preserve, allow_wal_appends=preserve
         ) as repository:
             yield repository
+
+
+def accepted_batch_remote_jobs(run_id: str, store: Path) -> tuple[list[str], bool]:
+    """Read a bounded page of accepted provider job IDs for recovery."""
+    with status_repository(store, preserve=True) as repository:
+        rows = repository.connection.execute(
+            "SELECT DISTINCT remote_id FROM submissions WHERE run_id=? "
+            "AND batch_uid IS NOT NULL AND certainty='accepted' AND remote_id IS NOT NULL "
+            "ORDER BY remote_id LIMIT 101",
+            (run_id,),
+        ).fetchall()
+    return [str(row[0]) for row in rows[:100]], len(rows) > 100
 
 
 def _directory_id(
@@ -466,7 +479,22 @@ def inspect_run(
         and manifest.bound_start_identity_sha256 is not None
         else None
     )
+    storage_estimate = (
+        estimate_manifest_storage(
+            repository.root,
+            manifest,
+            requests=planned_requests,
+            tasks=planned_tasks,
+            pending_requests=(untouched or 0) + summary.unresolved_submissions,
+        )
+        if manifest is not None
+        and planned_requests is not None
+        and planned_tasks is not None
+        and (decisions is not None or generative_run is not None)
+        else None
+    )
     return RunStatus(
+        storage_estimate=storage_estimate,
         run_id=run_id,
         run_status=run.state,
         task_kind=run.task_kind,

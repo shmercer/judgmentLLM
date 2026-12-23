@@ -33,6 +33,7 @@ from judgmentllm.r_exports import (
     export_rubric_r_csv,
 )
 from judgmentllm.results import PairwiseResult, RubricResult
+from judgmentllm.storage import storage_write
 
 ExportFault = Callable[[str], None]
 
@@ -362,9 +363,12 @@ def _export_managed(
                         checkpoint("during_export_page")
                     yield row
 
-            with tempfile.TemporaryDirectory(
-                prefix=".export-", dir=projection.root
-            ) as staging:
+            with (
+                storage_write("staging the managed result export", projection.root),
+                tempfile.TemporaryDirectory(
+                    prefix=".export-", dir=projection.root
+                ) as staging,
+            ):
                 path = Path(staging) / "results"
                 if (
                     _serialize(path, records(), format, view, run.task_kind, na_string)
@@ -374,9 +378,14 @@ def _export_managed(
                         "export row count differs from selected snapshot"
                     )
                 checkpoint("after_export_serialization")
-                artifact = projection.put_stream(
-                    _chunks(path, max_artifact_bytes), media
-                )
+                with storage_write(
+                    "publishing the managed result export",
+                    projection.root,
+                    required_bytes=path.stat().st_size,
+                ):
+                    artifact = projection.put_stream(
+                        _chunks(path, max_artifact_bytes), media
+                    )
         else:
             digest = published[0]
             if tuple(published)[1:] != (expected, format, view, selected, "published"):

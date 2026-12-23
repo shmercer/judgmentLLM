@@ -16,6 +16,7 @@ from typing import Literal, cast
 
 from pydantic import Field
 
+from judgmentllm._lifecycle_store import discover_store
 from judgmentllm.cache_policy import (
     ANTHROPIC_CACHE_MECHANISM,
     ANTHROPIC_EXPLICIT_BATCH_MODELS,
@@ -70,6 +71,7 @@ from judgmentllm.preparation.session import (
 from judgmentllm.presentation import ESSAY_ALIASES
 from judgmentllm.prompts import PromptError, validate_prompt_template
 from judgmentllm.providers.protocol import ProviderError
+from judgmentllm.storage import StorageEstimateV1, estimate_storage
 
 _PREVIEW_RUN_ID = "preview"
 _PREVIEW_BYTE_LIMIT = 16 * 1024 * 1024
@@ -228,6 +230,9 @@ class PreparedRequestPreviewV1(VersionedModel):
     task_kind: str | None = None
     wire_format: str | None = None
     requests: tuple[PreparedRequestEntry, ...] = ()
+    storage_estimate: StorageEstimateV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def _selected(
@@ -1434,10 +1439,11 @@ def preview_prepared_request(
     item_id: str | None = None,
     trait_id: str | None = None,
     pair_uid: str | None = None,
+    store: str | Path | None = None,
 ) -> PreparedRequestPreviewV1:
     """Expose selected, screened artifacts from offline initial preparation."""
     try:
-        return _preview(config, item_id, trait_id, pair_uid)
+        return _preview(config, item_id, trait_id, pair_uid, store)
     except _Withheld:
         return PreparedRequestPreviewV1(availability="withheld")
     except _PreviewLimitError as error:
@@ -1517,11 +1523,12 @@ def preview_original_live_request(
                     private_preview_content(a.entry.model_dump()) for a in artifacts
                 ):
                     raise _Withheld
-                return report.model_copy(
+                selected_report = report.model_copy(
                     update={
                         "requests": tuple(_read_entry(prepared, a) for a in artifacts)
                     }
                 )
+                return _with_storage(selected_report, spec, store.resolve())
             except _Withheld:
                 return PreparedRequestPreviewV1(availability="withheld")
 
@@ -1567,8 +1574,32 @@ def _original_live_entries(
         yield _SelectedArtifacts(entry, prompt, payload)
 
 
+def _with_storage(
+    report: PreparedRequestPreviewV1, spec: RunSpecification, location: Path
+) -> PreparedRequestPreviewV1:
+    if report.availability != "exact":
+        return report
+    body_bytes = sum(entry.payload.byte_length for entry in report.requests)
+    estimate = estimate_storage(
+        location,
+        scope="selection",
+        requests=len(report.requests),
+        tasks=sum(len(entry.tasks) for entry in report.requests),
+        capture=spec.capture,
+        output_tokens=spec.generation.max_output_tokens if spec.generation else None,
+        explanations=spec.execution.explanations,
+        prepared_input_bytes=body_bytes,
+        unprepared_input_bytes=body_bytes,
+    )
+    return report.model_copy(update={"storage_estimate": estimate})
+
+
 def _preview(
-    config: Path, item_id: str | None, trait_id: str | None, pair_uid: str | None
+    config: Path,
+    item_id: str | None,
+    trait_id: str | None,
+    pair_uid: str | None,
+    store: str | Path | None,
 ) -> PreparedRequestPreviewV1:
     sources: dict[Path, FileSignature] = {}
     spec, source_bytes = _preview_spec(config.resolve(), sources)
@@ -1581,22 +1612,27 @@ def _preview(
         raise ValueError("select item_id for rubric or an exact pair_uid for pairwise")
     if isinstance(spec, RunSpecV3):
         if is_gemini_developer_batch(spec):
-            return _gemini_batch_preview(
+            report = _gemini_batch_preview(
                 spec, source_bytes, sources, item_id, pair_uid, trait_id
             )
-        if (
+        elif (
             spec.provider == "openai"
             and spec.task_kind == "rubric"
             and spec.execution.cache_policy == "off"
         ):
             assert item_id is not None
-            return _openai_batch_preview(spec, source_bytes, sources, item_id, trait_id)
-        return _responses_or_messages_batch_preview(
-            spec, source_bytes, sources, item_id, pair_uid, trait_id
-        )
-    with tempfile.TemporaryDirectory(
-        prefix="judgmentllm-prepared-preview-"
-    ) as temporary:
-        prepared = prepare_preview_run(spec, store=temporary)
-        with prepared:
-            return _inspect_decisions(prepared, item_id, trait_id, pair_uid)
+            report = _openai_batch_preview(
+                spec, source_bytes, sources, item_id, trait_id
+            )
+        else:
+            report = _responses_or_messages_batch_preview(
+                spec, source_bytes, sources, item_id, pair_uid, trait_id
+            )
+    else:
+        with tempfile.TemporaryDirectory(
+            prefix="judgmentllm-prepared-preview-"
+        ) as temporary:
+            prepared = prepare_preview_run(spec, store=temporary)
+            with prepared:
+                report = _inspect_decisions(prepared, item_id, trait_id, pair_uid)
+    return _with_storage(report, spec, discover_store(store, spec))

@@ -83,6 +83,15 @@ keep archive verification independent of the active catalog. Retain checked
 operation capacity through settlement of the whole operation, including all
 members and source cursors for a native Batch job.
 
+Keep ordinary storage forecasts advisory. Expose retained growth, peak
+additional bytes and available bytes through existing preparation and
+inspection interfaces. Do not use future-result reservations or an estimated
+peak as a filesystem admission threshold. Require durable checked intent and
+validated imminent writes at their actual destinations. Report observed
+allocation failures and recover through the original saved run. Preserve
+checked receipts, uncertain operations and immutable cuts. Qualify allocation
+failure and recovery separately from an injected forecast shortage.
+
 ## Public API governance
 
 The names in `docs/cli-spec.md` and `docs/data-contracts.md` are draft contracts. Introduce or change public names deliberately, with tests and doc updates; do not silently diverge from the approved design.

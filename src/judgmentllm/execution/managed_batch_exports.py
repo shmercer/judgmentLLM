@@ -30,6 +30,7 @@ from judgmentllm.persistence.native_batch import (
     read_reference,
     register,
 )
+from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation import _load_manifest
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifest,
@@ -73,6 +74,58 @@ def inspect_managed_batch_audit(
     return report(reader, projection, named)
 
 
+def _current_cut(reader: Repository, run_id: str, seal: str) -> BatchAuditCutV1:
+    def high(table: str, column: str) -> int:
+        return int(
+            reader.connection.execute(
+                f"SELECT coalesce(max({column}),0) FROM {table} WHERE run_id=?",
+                (run_id,),
+            ).fetchone()[0]
+        )
+
+    def count(table: str) -> int:
+        return int(
+            reader.connection.execute(
+                f"SELECT count(*) FROM {table} WHERE run_id=?", (run_id,)
+            ).fetchone()[0]
+        )
+
+    return BatchAuditCutV1(
+        source_manifest_sha256=seal,
+        event_high_water_mark=high("events", "event_seq"),
+        result_high_water_mark=high("results", "result_seq"),
+        fact_high_water_mark=high("batch_facts", "fact_seq"),
+        operation_count=count("batch_operations"),
+        member_receipt_count=count("batch_member_receipts"),
+    )
+
+
+def has_unpublished_batch_projection(
+    reader: Repository, run_id: str, manifest: ExecutableRunManifest
+) -> bool:
+    """Look for a recent audit of the current scientific and provider evidence."""
+    cut = _current_cut(reader, run_id, reader.get_manifest(run_id).artifact.sha256)
+    if cut.member_receipt_count == 0 and cut.result_high_water_mark == 0:
+        return False
+    # Registering an audit advances the event sequence itself. Compare the
+    # evidence frontier without counting publication as new result work.
+    model = _audit_model(manifest)
+    for (reference,) in reader.connection.execute(
+        "SELECT r.relative_name FROM authority_references r "
+        "JOIN authority_objects o ON o.sha256=r.sha256 "
+        "JOIN authority_content_stages s ON s.stage_id=o.stage_id "
+        "WHERE r.run_id=? AND r.relative_name LIKE 'batch/audits/%' "
+        "ORDER BY s.rowid DESC LIMIT 8",
+        (run_id,),
+    ):
+        published = read_reference(reader, run_id, reference, model, registered=True)
+        if published is not None and published.cut == cut.model_copy(
+            update={"event_high_water_mark": published.cut.event_high_water_mark}
+        ):
+            return False
+    return True
+
+
 def export_managed_batch_audit(
     run_id: str, root: Path, *, bundle_id: str | None
 ) -> BatchAuditReportV1:
@@ -98,29 +151,7 @@ def export_managed_batch_audit(
             )
             return report(reader, projection, named)
 
-        def high(table: str, column: str) -> int:
-            return int(
-                reader.connection.execute(
-                    f"SELECT coalesce(max({column}),0) FROM {table} WHERE run_id=?",
-                    (run_id,),
-                ).fetchone()[0]
-            )
-
-        def count(table: str) -> int:
-            return int(
-                reader.connection.execute(
-                    f"SELECT count(*) FROM {table} WHERE run_id=?", (run_id,)
-                ).fetchone()[0]
-            )
-
-        cut = BatchAuditCutV1(
-            source_manifest_sha256=seal,
-            event_high_water_mark=high("events", "event_seq"),
-            result_high_water_mark=high("results", "result_seq"),
-            fact_high_water_mark=high("batch_facts", "fact_seq"),
-            operation_count=count("batch_operations"),
-            member_receipt_count=count("batch_member_receipts"),
-        )
+        cut = _current_cut(reader, run_id, seal)
         bundle = _render_audit(reader, projection, manifest, run_id, cut, model)
     raw = canonical_bytes(bundle)
     reference = f"batch/audits/{bundle.bundle_id}.json"

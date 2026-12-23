@@ -112,7 +112,6 @@ class AuthorityRepository(Repository):
         owner_token: str,
         evidence_bytes: int,
         admission_limit: int,
-        free_space_floor: int,
         bulk_reservation: BulkReservation | None = None,
     ) -> None:
         """Reserve and persist before the live owner may cross its send boundary.
@@ -137,12 +136,10 @@ class AuthorityRepository(Repository):
                 )
             reserve_evidence_capacity(
                 self.connection,
-                self.root,
                 current.run_id,
                 current.submission_id,
                 byte_limit=evidence_bytes,
                 admission_limit=admission_limit,
-                free_space_floor=free_space_floor,
                 recovery_ownership=True,
             )
             if bulk_reservation is not None:
@@ -228,7 +225,6 @@ class AuthorityRepository(Repository):
         owner_token: str,
         evidence_bytes: int,
         admission_limit: int,
-        free_space_floor: int,
         bind: Callable[[AuthorityRepository, BatchOperationIntentV1], None],
         dispatch: ManagedBatchDispatchV1 | None = None,
     ) -> None:
@@ -244,12 +240,10 @@ class AuthorityRepository(Repository):
                 )
             reserve_evidence_capacity(
                 self.connection,
-                self.root,
                 intent.run_id,
                 intent.instance_id,
                 byte_limit=evidence_bytes,
                 admission_limit=admission_limit,
-                free_space_floor=free_space_floor,
                 recovery_ownership=True,
             )
             metadata = put(self, intent.run_id, intent)
