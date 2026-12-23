@@ -305,6 +305,7 @@ def _console(
     ok: bool = True,
     stderr_events: list[dict[str, Any]] | None = None,
     crash_after_forward: bool = False,
+    interruption_code: int | None = None,
     with_store: bool = True,
 ) -> dict[str, Any]:
     executable = Path(sys.executable).with_name(
@@ -346,8 +347,8 @@ def _console(
         timeout=30,
     )
     assert "Error in sitecustomize" not in result.stderr
-    if crash_after_forward:
-        assert result.returncode == 97
+    if crash_after_forward or interruption_code is not None:
+        assert result.returncode == (97 if crash_after_forward else interruption_code)
         return {}
     assert (result.returncode == 0) is ok, (result.stdout, result.stderr)
     assert "synthetic-key-never-real" not in result.stdout + result.stderr

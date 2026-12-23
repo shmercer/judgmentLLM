@@ -37,7 +37,7 @@ from judgmentllm.persistence.models import (
     RunRecord,
 )
 from judgmentllm.persistence.ownership import ExecutorOwnership
-from judgmentllm.persistence.repository import Repository
+from judgmentllm.persistence.repository import Repository, run_directory_path
 from judgmentllm.production_transport import CachePrefixV1
 from judgmentllm.providers.protocol import SubmissionUncertain
 
@@ -464,6 +464,12 @@ def test_installed_original_gemini_named_cache(
         assert wire.read_bytes() == original
         current = _console(tmp_path, "runs", "status", *ref)
         assert current["data"]["untouched_original_requests"] == 2
+        cache_usage = current["data"]["gemini_cache_usage"]
+        assert cache_usage["create_intents"] == cache_usage["unresolved_creates"] == 1
+        assert (
+            cache_usage["confirmed_resources"] == 0
+            and cache_usage["actual_charge_usd"] is None
+        )
         return
 
     partial = _console(
@@ -511,6 +517,99 @@ def test_installed_original_gemini_named_cache(
     )
     _console(tmp_path, "results", "export", *ref)
     assert wire.read_bytes() == original
+
+
+@pytest.mark.parametrize("outage", ["registration", "expired-binding"])
+def test_installed_gemini_cache_resumes_only_durably_unsent(
+    tmp_path: Path, outage: str
+) -> None:
+    path = specification(tmp_path / "input", capture="full", explanations=False)
+    spec = json.loads(path.read_text())
+    spec.update(
+        schema_version=3,
+        provider="gemini",
+        endpoint="models.generate_content",
+        model="gemini-3.5-flash-lite",
+    )
+    spec["execution"].update(mode="live", original_only=True, cache_policy="explicit")
+    spec["prompt"].update(
+        structured_output="native",
+        native_mechanism="gemini.generate_content.response_json_schema",
+        cache_breakpoints=[{"after": "assessment"}],
+        gemini_cache_ttl_seconds=1800,
+        gemini_cache_max_creates=1 if outage == "registration" else 2,
+    )
+    (tmp_path / "run.json").write_text(json.dumps(spec))
+    ref = ("--run", "cache-interruption")
+    prepared = _console(tmp_path, "runs", "prepare", *ref, "--config", "run.json")
+    seal = prepared["data"]["generative_run"]["source_manifest_sha256"]
+    controls = (
+        ["interrupt-before-cache-registration"]
+        if outage == "registration"
+        else ["interrupt-before-assessment", "expire-original-cache"]
+    )
+    for control in controls:
+        (tmp_path / control).touch()
+    _console(
+        tmp_path,
+        "runs",
+        "start",
+        *ref,
+        "--preparation-seal",
+        seal,
+        key_name="GOOGLE_API_KEY",
+        interruption_code=96,
+    )
+    for control in controls:
+        (tmp_path / control).unlink()
+    status = _console(tmp_path, "runs", "status", *ref)["data"]
+    assert status["untouched_original_requests"] == 1
+    cache = status["gemini_cache_usage"]
+    assert cache["create_intents"] == 1 and cache["unresolved_creates"] == 0
+    wire = tmp_path / "wire.jsonl"
+    bindings = (
+        run_directory_path(tmp_path / "store", "cache-interruption")
+        / "receipts/gemini-cache/dispatch"
+    )
+    first_binding, immutable = None, None
+    if outage == "registration":
+        assert not wire.exists()
+        assert cache["unsent_creates"] == 1 and cache["confirmed_resources"] == 0
+    else:
+        assert (
+            len(wire.read_text().splitlines()) == 1
+            and cache["confirmed_resources"] == 1
+        )
+        (first_binding,) = bindings.glob("*.json")
+        immutable = first_binding.read_bytes()
+    finished = _console(
+        tmp_path,
+        "runs",
+        "resume",
+        *ref,
+        "--expected-seal",
+        seal,
+        key_name="GOOGLE_API_KEY",
+    )
+    assert finished["run_status"] == "completed"
+    complete = _console(tmp_path, "runs", "status", *ref)["data"]["gemini_cache_usage"]
+    expected = 1 if outage == "registration" else 2
+    assert complete["confirmed_resources"] == complete["create_intents"] == expected
+    assert complete["confirmed_prefix_tokens"] == 1024 * expected
+    assert complete["unresolved_creates"] == 0 and "unsent_creates" not in complete
+    *creates, send = (json.loads(line) for line in wire.read_text().splitlines())
+    assert len(creates) == expected and all(
+        call["path"] == "/v1beta/cachedContents" for call in creates
+    )
+    assert json.loads(send["body"])["cachedContent"] == (
+        "cachedContents/synthetic-original" + ("-2" if expected == 2 else "")
+    )
+    if first_binding is not None:
+        assert first_binding.read_bytes() == immutable
+        (replacement,) = bindings.glob("*/2.json")
+        assert (
+            json.loads(replacement.read_text())["dispatch_sha256"] == first_binding.stem
+        )
 
 
 def test_gemini_request_checkpoint_does_not_prepare_a_second_cohort(

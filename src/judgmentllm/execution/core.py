@@ -302,6 +302,7 @@ async def execute_run(
     from judgmentllm.providers.gemini import (
         GeminiAdapter,
         GeminiNamedDispatch,
+        GeminiRequestRejected,
         presenting_gemini_cache,
     )
 
@@ -453,12 +454,19 @@ async def execute_run(
             plan, intent, receipt, required = reserved
             cache = session.gemini_cache()
             if receipt is None:
+
+                async def forward() -> None:
+                    await call(cache.arm_create, intent)
+
                 try:
-                    ack = await adapter.create_named_cache(plan, intent)
-                except TransportNotSubmitted:
-                    await call(cache.record_rejection, intent)
+                    ack = await adapter.create_named_cache(
+                        plan, intent, authorize_forward=forward
+                    )
+                except TransportNotSubmitted as error:
+                    if isinstance(error, GeminiRequestRejected):
+                        await call(cache.record_rejection, intent)
                     raise IntegrityError(
-                        "Gemini declined the cache create. Original scoring stays untouched."
+                        "Gemini cache creation stopped. Original scoring stays untouched."
                     ) from None
                 except SubmissionUncertain:
                     raise GeminiCacheUnresolved(
@@ -475,6 +483,14 @@ async def execute_run(
                 receipt,
                 dispatch_sha256=bytes_digest(work.submission_id.encode("utf-8")),
                 max_request_bytes=20_000_000,
+                verify_unsent=lambda: session.require_gemini_cache_dispatch_unsent(
+                    work
+                ),
+            )
+            await call(
+                session.checkpoint,
+                "after_gemini_cache_binding",
+                work.prepared.request_uid,
             )
             return GeminiNamedDispatch(binding, receipt, plan.suffix, payload)
 

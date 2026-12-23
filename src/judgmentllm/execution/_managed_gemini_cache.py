@@ -42,7 +42,7 @@ from judgmentllm.preparation.batch import (
 from judgmentllm.preparation.manifest import ExecutableRunManifestV20
 from judgmentllm.preparation.session import PreparedRun
 from judgmentllm.providers.batch_protocol import BatchUpload
-from judgmentllm.providers.gemini import GeminiAdapter
+from judgmentllm.providers.gemini import GeminiAdapter, GeminiRequestRejected
 from judgmentllm.providers.protocol import SubmissionUncertain, TransportNotSubmitted
 from judgmentllm.storage import storage_write
 
@@ -166,9 +166,10 @@ class ManagedGeminiCacheSpool:
         if receipt is not None:
             return intent, receipt
 
-        def forward() -> None:
+        async def forward() -> None:
             self.check()
             self.budget.physical_step()
+            cache.arm_create(intent)
 
         try:
             async with asyncio.timeout_at(self.budget.deadline):
@@ -177,10 +178,11 @@ class ManagedGeminiCacheSpool:
                 )
         except TimeoutError:
             raise BudgetExhausted from None
-        except TransportNotSubmitted:
-            cache.record_rejection(intent)
+        except TransportNotSubmitted as error:
+            if isinstance(error, GeminiRequestRejected):
+                cache.record_rejection(intent)
             raise IntegrityError(
-                "Gemini declined the cache create before original Batch submission"
+                "Gemini cache creation stopped before original Batch submission"
             ) from None
         except SubmissionUncertain:
             raise GeminiCacheUnresolved(

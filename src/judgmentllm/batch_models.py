@@ -452,6 +452,7 @@ class GeminiCacheUsageV1(EvidenceModel):
     confirmed_resources: int = Field(ge=0)
     unresolved_creates: int = Field(ge=0)
     rejected_creates: int = Field(ge=0)
+    unsent_creates: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
     resources_with_usage: int = Field(ge=0)
     confirmed_prefix_tokens: int | None = Field(ge=0)
     estimated_storage_token_seconds: int | None = Field(ge=0)

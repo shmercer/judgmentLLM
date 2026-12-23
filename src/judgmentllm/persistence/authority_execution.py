@@ -44,6 +44,7 @@ from judgmentllm.persistence.models import (
 )
 from judgmentllm.persistence.namespace import sync_directory_path
 from judgmentllm.persistence.repository import run_directory_path
+from judgmentllm.persistence.runtime_provenance import record_managed_runtime_provenance
 from judgmentllm.storage import StorageWriteError, storage_write
 
 
@@ -344,6 +345,9 @@ def managed_executor(
             recovery_only=recovery_operation is not None,
         )
         try:
+            record_managed_runtime_provenance(
+                catalog, run_id, binding, owner_token=owner.token
+            )
             yield executor
         finally:
             executor.close()

@@ -14,7 +14,7 @@ import ssl
 import sys
 import time
 from collections import deque
-from collections.abc import Callable, Generator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -92,7 +92,7 @@ class GeminiNamedDispatch:
 @dataclass
 class _CacheCreateInvocation:
     expected: bytes = field(repr=False)
-    authorize_forward: Callable[[], None] | None = field(default=None, repr=False)
+    authorize_forward: Callable[[], Awaitable[None]] = field(repr=False)
     invoked: bool = False
     raw: bytes | None = field(default=None, repr=False)
     status: int | None = None
@@ -747,8 +747,7 @@ class GeminiAdapter:
                         raise ProviderIntegrityError(
                             "Gemini cache create differs from its checked intent."
                         )
-                    if creating.authorize_forward is not None:
-                        creating.authorize_forward()
+                    await creating.authorize_forward()
                     creating.invoked = True
                     response = await underlying.handle_async_request(request)
                     creating.status = response.status_code
@@ -915,7 +914,7 @@ class GeminiAdapter:
         plan: GeminiCachePlan,
         intent: GeminiCacheIntent,
         *,
-        authorize_forward: Callable[[], None] | None = None,
+        authorize_forward: Callable[[], Awaitable[None]],
     ) -> bytes:
         """Cross only the checked, one-use live named-resource boundary."""
         raw = plan.create_body(intent.ttl_seconds)

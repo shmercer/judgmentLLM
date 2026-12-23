@@ -80,6 +80,18 @@ witness exercises both directions between the compatible install and the
 fallback, preserving the catalog and retained WAL bytes on read and then
 continuing after a process exits during an uncommitted operation.
 
+Managed preparation records the runtime that created the run. Each subsequent
+acquisition of original execution ownership records the runtime for that owner
+epoch. The private catalog evidence names the admitted profile, verified wheel
+payload when available, loaded Python and SQLite versions, SQLite source ID and
+compile options digest, and original catalog generation. These records follow
+existing creation and ownership events and can be inspected offline. An owner
+epoch identifies the environment responsible for its existing execution events.
+Acquiring ownership by itself does not establish that a request was sent.
+Source installations can report runtime facts without a verified wheel hash.
+Unrecorded epochs are visible to the internal reader. The optional write may be
+deferred under storage pressure, and earlier runs can lack this evidence.
+
 ### Routine runtime updates
 
 Use the existing policy for patches within the tested version family.

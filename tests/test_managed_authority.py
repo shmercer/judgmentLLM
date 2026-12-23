@@ -124,6 +124,97 @@ def managed_parent() -> Iterator[Path]:
         yield Path(root)
 
 
+def test_managed_runtime_provenance_follows_original_epochs(
+    managed_parent: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_native_batch import batch_spec, mock_fixture
+
+    from judgmentllm.installed_identity import read_managed_installation
+    from judgmentllm.lifecycle_models import LifecycleError
+    from judgmentllm.persistence import runtime_provenance
+    from judgmentllm.persistence.authority_execution import managed_executor
+    from judgmentllm.persistence.authority_repository import (
+        AuthorityRepository,
+        authority_repository,
+    )
+    from judgmentllm.preparation import prepare_managed_batch_run
+    from judgmentllm.providers.batch_mock import MockBatchAdapter
+
+    spec = batch_spec(managed_parent, responses=1)
+    adapter = MockBatchAdapter(
+        managed_parent / "service.sqlite3", mock_fixture(managed_parent), create=True
+    )
+    catalog = ManagedCatalog(managed_parent / "active")
+    catalog.bootstrap()
+    with prepare_managed_batch_run(
+        spec, store=catalog.root, run_id="r", adapter=adapter
+    ) as prepared:
+        original_seal = prepared.manifest_sha256
+
+    with managed_executor(catalog, "r") as resumed:
+        owner = resumed.owner.token
+        with (
+            resumed.repository() as repository,
+            repository.execution_transaction("r", owner),
+        ):
+            repository.transition("run", "r", "r", "running")
+
+    def blocked(_: AuthorityRepository) -> None:
+        raise AuthorityBackpressure("Synthetic optional provenance backpressure.")
+
+    with monkeypatch.context() as pressure:
+        pressure.setattr(runtime_provenance, "_current", blocked)
+        with (
+            managed_executor(catalog, "r") as recovered,
+            recovered.repository() as repository,
+        ):
+            with repository.execution_transaction("r", recovered.owner.token):
+                repository.transition("run", "r", "r", "partial")
+
+    try:
+        payload = read_managed_installation().package_payload_sha256
+    except LifecycleError:
+        payload = None
+    paths = (catalog.root / "authority.sqlite3", catalog.root / "authority.sqlite3-wal")
+    before = tuple(path.read_bytes() for path in paths)
+    with authority_repository(catalog, read_only=True) as repository:
+        epochs = tuple(
+            runtime_provenance.iter_managed_runtime_provenance(repository, "r")
+        )
+        assert [kind for _, kind, _ in epochs] == [
+            "created",
+            "owner_acquired",
+            "owner_acquired",
+            "owner_acquired",
+        ]
+        assert epochs[-1][2] is None
+        assert repository.get_manifest("r").artifact.sha256 == original_seal
+        assert repository.get_run("r").state == "partial"
+        version, source = repository.connection.execute(
+            "SELECT sqlite_version(), sqlite_source_id()"
+        ).fetchone()
+        for _, _, receipt in epochs[:-1]:
+            assert receipt is not None
+            assert receipt.package_payload_sha256 == payload
+            assert receipt.runtime_profile_id == require_authority_runtime().profile_id
+            assert receipt.sqlite_version == version
+            assert receipt.sqlite_source_id == source
+        (recorded_owner,) = repository.connection.execute(
+            "SELECT owner_token FROM events WHERE run_id='r' AND event_seq=?",
+            (epochs[2][0],),
+        ).fetchone()
+        assert recorded_owner == owner
+        assert (
+            repository.connection.execute(
+                "SELECT owner_token FROM events WHERE run_id='r' AND kind='transition' "
+                "AND entity_kind='run' AND new_state='running'"
+            ).fetchone()[0]
+            == owner
+        )
+    assert tuple(path.read_bytes() for path in paths) == before
+
+
 def test_runtime_rejection_cannot_initialize_managed_storage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

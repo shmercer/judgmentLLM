@@ -83,6 +83,8 @@ def decisions(root: Path, *, interrupt: bool) -> None:
 
 def generative(root: Path) -> None:
     """Observe physical SDK sends on the verified backend using synthetic replies."""
+    from datetime import UTC, datetime, timedelta
+
     import httpx2
 
     assert Path.cwd() == root
@@ -108,6 +110,28 @@ def generative(root: Path) -> None:
         )
         wire = json.loads(request.content)
         path = request.url.path
+        gemini_model = "gemini-compatible-synthetic-vnext"
+        named_gemini = path.endswith(f"/{gemini_model}:generateContent")
+        cache_id = "cachedContents/synthetic-managed-r-original"
+        if path == "/v1beta/cachedContents":
+            assert wire["model"] == f"models/{gemini_model}"
+            assert set(wire) == {"model", "contents", "ttl"}
+            assert wire["contents"][0]["role"] == "user"
+            assert wire["contents"][0]["parts"][0]["text"]
+            created = datetime.now(UTC).replace(microsecond=0)
+            expiry = created + timedelta(seconds=int(wire["ttl"].removesuffix("s")))
+            record("cache", hashlib.sha256(request.content).hexdigest())
+            return httpx2.Response(
+                200,
+                json={
+                    "name": cache_id,
+                    "model": wire["model"],
+                    "createTime": created.isoformat(),
+                    "expireTime": expiry.isoformat(),
+                    "usageMetadata": {"totalTokenCount": 4096},
+                },
+                request=request,
+            )
         if path == "/v1/decisions":
             assert wire["model"] == "gpt-6-luna"
             answers = [
@@ -155,6 +179,8 @@ def generative(root: Path) -> None:
             schema = wire["output_config"]["format"]["schema"]
         else:
             assert path.endswith(":generateContent")
+            if named_gemini:
+                assert wire["cachedContent"] == cache_id
             schema = wire["generationConfig"]["responseJsonSchema"]
         properties = schema["properties"]
         prior = (
@@ -243,7 +269,9 @@ def generative(root: Path) -> None:
             else:
                 envelope = {
                     "responseId": "synthetic-result",
-                    "modelVersion": "gemini-3.5-flash-lite",
+                    "modelVersion": gemini_model
+                    if named_gemini
+                    else "gemini-3.5-flash-lite",
                     "candidates": [
                         {
                             "content": {"role": "model", "parts": [{"text": content}]},
@@ -251,9 +279,10 @@ def generative(root: Path) -> None:
                         }
                     ],
                     "usageMetadata": {
-                        "promptTokenCount": 20,
+                        "promptTokenCount": 4116 if named_gemini else 20,
                         "candidatesTokenCount": 10,
-                        "totalTokenCount": 30,
+                        "totalTokenCount": 4126 if named_gemini else 30,
+                        **({"cachedContentTokenCount": 4096} if named_gemini else {}),
                     },
                 }
             return httpx2.Response(200, json=envelope, request=request)
@@ -370,7 +399,7 @@ def main() -> None:
     scratch = Path(root)
     if mode in {"interrupt", "observe"} and args[:2] == ["runs", "start"]:
         decisions(scratch, interrupt=mode == "interrupt")
-    elif mode == "generative" and args[:2] == ["runs", "start"]:
+    elif mode == "generative" and args[:2] in (["runs", "start"], ["runs", "resume"]):
         generative(scratch)
     elif (
         mode == "batch-scheduling"

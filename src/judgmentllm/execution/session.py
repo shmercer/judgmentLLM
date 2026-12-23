@@ -883,6 +883,28 @@ class ExecutionSession:
     def gemini_cache(self) -> RunOwnedGeminiCache:
         return RunOwnedGeminiCache(self._gemini_cache_repository, self.verify)
 
+    def gemini_cache_dispatch_unsent(self, work: ExecutionWork) -> bool:
+        attempt = self.repository.get_attempt(self.run_id, work.attempt_id)
+        submission = self.repository.get_submission(self.run_id, work.submission_id)
+        if submission.attempt_id != attempt.attempt_id:
+            raise IntegrityError("Gemini dispatch differs from its original attempt.")
+        if attempt.state in {"prepared", "claimed"} and (
+            submission.state,
+            submission.certainty,
+        ) == ("prepared", "not_started"):
+            return not self.has_retained_forwarding(work)
+        return (
+            attempt.state == "submitting"
+            and self.repository.has_local_interruption(self.run_id, work.submission_id)
+            and not self.has_retained_forwarding(work)
+        )
+
+    def require_gemini_cache_dispatch_unsent(self, work: ExecutionWork) -> None:
+        if not self.gemini_cache_dispatch_unsent(work):
+            raise IntegrityError(
+                "Gemini cache dispatch lacks durable proof it was unsent."
+            )
+
     def reserve_gemini_cache(
         self, work: ExecutionWork
     ) -> (
@@ -897,10 +919,7 @@ class ExecutionSession:
             return None
         assert self.prepared is not None
         attempt = self.repository.get_attempt(self.run_id, work.attempt_id)
-        if attempt.state not in {"prepared", "claimed"} and not (
-            attempt.state == "submitting"
-            and self.repository.has_local_interruption(self.run_id, work.submission_id)
-        ):
+        if not self.gemini_cache_dispatch_unsent(work):
             return None
         if (
             self.prepared.manifest.original_live_store_sha256 is None

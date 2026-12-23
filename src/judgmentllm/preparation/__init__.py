@@ -822,6 +822,9 @@ def prepare_run(
                 from judgmentllm.persistence.authority_repository import (
                     authority_repository,
                 )
+                from judgmentllm.persistence.runtime_provenance import (
+                    record_managed_runtime_provenance,
+                )
 
                 with authority_repository(store) as catalog:
                     _require_new_run(catalog, run_id)
@@ -836,6 +839,8 @@ def prepare_run(
                                 "INSERT INTO batch_runs VALUES (?,?)",
                                 (run_id, canonical_bytes(gemini_batch).decode()),
                             )
+                    original_generation = catalog.original_generation
+                record_managed_runtime_provenance(store, run_id, original_generation)
                 executor = _managed_scope.enter_context(managed_executor(store, run_id))
                 repository = _managed_scope.enter_context(executor.repository())
                 token = executor.owner.token

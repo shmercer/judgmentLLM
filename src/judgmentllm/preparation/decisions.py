@@ -933,10 +933,15 @@ def prepare_decisions_run(
                 from judgmentllm.persistence.authority_repository import (
                     authority_repository,
                 )
+                from judgmentllm.persistence.runtime_provenance import (
+                    record_managed_runtime_provenance,
+                )
 
                 catalog = ManagedCatalog(root, wait_for_scope=True)
                 with authority_repository(catalog) as registry:
                     registry.create_run(run, decisions_version=4)
+                    original_generation = registry.original_generation
+                record_managed_runtime_provenance(catalog, run_id, original_generation)
                 executor = _managed_scope.enter_context(
                     managed_executor(catalog, run_id)
                 )
