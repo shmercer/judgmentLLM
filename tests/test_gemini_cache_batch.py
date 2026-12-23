@@ -83,6 +83,10 @@ def test_named_cache_keeps_the_original_batch_identity(
     ManagedCatalog(store).bootstrap()
     original = ("--store", str(store), "--run", "named-cache-batch")
 
+    validation = installed_cli(
+        tmp_path, "validate", "--config", str(config), configured=True
+    )
+    assert validation["data"]["valid"] and not service.calls()
     preview = installed_cli(
         tmp_path,
         "templates",

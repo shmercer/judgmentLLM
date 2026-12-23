@@ -907,6 +907,8 @@ def validate_inputs(
 ) -> InputValidationReport:
     """Validate all inputs offline; return at most 100 safe issues, with totals."""
     from judgmentllm.cache_advisory import cache_advisory_report
+    from judgmentllm.gemini_batch_capacity import GeminiBatchStudyCapacityV1
+    from judgmentllm.gemini_batch_transport import GEMINI_BATCH_NATIVE_MODELS
 
     issues: tuple[ValidationIssue, ...] = ()
     try:
@@ -926,20 +928,43 @@ def validate_inputs(
                     total_issues=len(issues),
                     truncated=len(issues) > 100,
                 )
-            with (
-                tempfile.TemporaryDirectory(
-                    prefix="judgmentllm-validation-"
-                ) as temporary,
-                prepare_run(
-                    spec_or_path,
-                    store=Path(temporary) / "store",
-                    run_id="validation",
-                    capabilities=profile,
-                    exhaustive_rendering=exhaustive_rendering,
-                    transport_context=_offline_context(spec),
-                    _batch_adapter=_offline_batch_adapter(spec),
-                ) as prepared,
-            ):
+            with ExitStack() as validation:
+                temporary = validation.enter_context(
+                    tempfile.TemporaryDirectory(prefix="judgmentllm-validation-")
+                )
+                root = Path(temporary).resolve() / "store"
+                managed_scope = None
+                gemini_capacity = None
+                if (
+                    isinstance(spec, RunSpecV3)
+                    and spec.provider == "gemini"
+                    and spec.execution.mode == "batch_native"
+                    and spec.prompt.structured_output == "native"
+                    and (
+                        spec.cache_policy_version == 3
+                        or spec.model not in GEMINI_BATCH_NATIVE_MODELS
+                        or spec.execution.batch_capacity is not None
+                    )
+                ):
+                    # Run the configured compiler in disposable storage, without
+                    # minting a seal in the user's actual run directory.
+                    ManagedCatalog(root).bootstrap()
+                    managed_scope = validation.enter_context(ExitStack())
+                    gemini_capacity = GeminiBatchStudyCapacityV1(backend="developer")
+                prepared = validation.enter_context(
+                    prepare_run(
+                        spec_or_path,
+                        store=root,
+                        run_id="validation",
+                        capabilities=profile,
+                        exhaustive_rendering=exhaustive_rendering,
+                        transport_context=_offline_context(spec),
+                        _batch_adapter=_offline_batch_adapter(spec),
+                        _gemini_execution=gemini_capacity is not None,
+                        _gemini_study_capacity=gemini_capacity,
+                        _managed_scope=managed_scope,
+                    )
+                )
                 sources = prepared.manifest.sources
                 return InputValidationReport(
                     valid=True,

@@ -126,8 +126,8 @@ def generative(root: Path) -> None:
                 json={
                     "name": cache_id,
                     "model": wire["model"],
-                    "createTime": created.isoformat(),
-                    "expireTime": expiry.isoformat(),
+                    "createTime": created.isoformat().replace("+00:00", "Z"),
+                    "expireTime": expiry.isoformat().replace("+00:00", "Z"),
                     "usageMetadata": {"totalTokenCount": 4096},
                 },
                 request=request,
