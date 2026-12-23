@@ -516,6 +516,7 @@ def test_r_consumes_installed_progress_before_control_exit(tmp_path: Path) -> No
 def test_managed_progress_seeds_once_and_updates_from_durable_members():
     import asyncio
     import sqlite3
+    from contextlib import nullcontext
     from types import SimpleNamespace
 
     from judgmentllm._batch_progress import (
@@ -575,10 +576,11 @@ def test_managed_progress_seeds_once_and_updates_from_durable_members():
 
                 repository.record_reserved_batch_members = commit
                 executor = SimpleNamespace(
-                    require_live=lambda: None, owner=SimpleNamespace(token="token")
+                    require_live=lambda: None,
+                    owner=SimpleNamespace(token="token"),
+                    repository=lambda: nullcontext(repository),
                 )
                 scope = BatchResultScope(executor, SimpleNamespace(result_rows=0))
-                scope._repository = repository
                 scope.start_row(2)
                 scope.admit(None, lambda _: None, 1, lambda: (1, 0))
                 scope.admit(None, lambda _: None, 1, lambda: (1, 1))
