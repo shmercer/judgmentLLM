@@ -46,6 +46,10 @@ In the installed managed study setup use `prepare_scoring_batch()` followed by `
 
 For the current cache-off managed candidate, the public operations reach the ordinary OpenAI Responses and Anthropic Messages controllers and the original Gemini Developer controller. The packages check the original preparation, and dispatch uses the normally configured provider key. Earlier provider-specific approval records apply to their historical routes. Explicit cache cases use a separate qualification controller. Gemini Developer selected-member retry has its own qualification gate. [Exact Batch case sheets](live-case-sheets.md) · [Cache qualification authority](cache-qualification-authority.md)
 
+Use a private qualified local store for managed preparation. Your RStudio
+project, source files and detached result copies can use separate locations.
+Follow the public preparation diagnostic if the proposed store is unsuitable.
+
 Saved status shows prepared and accepted originals, the retained observations
 of provider processing and terminal status, and unsubmitted or uncertain
 originals. Missing local results are counted separately. A configured
@@ -56,8 +60,11 @@ keys can use additional provider capacity.
 After the original public submit call, use
 `collect_scoring_batch(run, wait_seconds = 300, advance_waves = TRUE)` or
 `collect_pairwise_batch(reference, wait_seconds = 300, advance_waves = TRUE)`
-to advance eligible originals. Omit wave advancement to collect only accepted
-work. A rate-limit response alone supplies no verified negative receipt for
+to advance eligible originals. After a managed Responses first-submit failure
+before dispatch, or after a retained accepted upload with no create intent,
+inspect local status, remedy the local problem and use the same timed call with
+`advance_waves = TRUE`, the saved run and its original credential. Omit wave
+advancement to collect only accepted work. A rate-limit response alone supplies no verified negative receipt for
 an uncertain upload or create. Keep the saved run and its original credential,
 collect independently accepted work, and reconcile any checked provider
 receipt before submitting replacement work. Hold unresolved acceptance
@@ -135,10 +142,17 @@ Anthropic Messages, advance queued originals with the timed collection
 call shown above. Use local status to inspect an uncertain create and
 retain its original store. An unverified create holds its slot. When
 `attr(scoring, "result_reference")` is available, a fresh R session can
-read `scoring_batch_coverage(rubric_dir)` after verified settlement.
+read `scoring_batch_coverage(rubric_dir)` after verified settlement, or provide
+`bundle_id` to reopen a named cut. This verifies coverage, saved outcomes and
+physical usage. Set `inspect_retries = TRUE` for current retry eligibility
+and dispatch readiness, or request diagnostics through
+`retry_scoring_batch(run, inspect = TRUE)`. Without inspection, those
+diagnostics are unavailable.
 For the comparative run, pass the three saved fields from
 `comparison-original.rds` to `import_pairwise_batch_results()` in a fresh
-session. A verified expiration
+session. Use `inspect_pairwise_batch()` separately for retry diagnostics.
+Both result readers accept `progress = TRUE` for local progress in scripts.
+A verified expiration
 can be selected explicitly through `retry_scoring_batch()` or
 `retry_pairwise_batch()`. Keep the original results and usage receipt when
 reopening the cumulative result after retry.

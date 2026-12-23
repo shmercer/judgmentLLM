@@ -1927,7 +1927,11 @@ describes the envelopes, account binding, and recovery behavior.
 
 ### OpenAI Responses comparative admission
 
-Use the original #39 V3 comparative setup with independent forced choices,
+For new managed study runs, use the configured OpenAI key and ordinary
+`batch submit` or eligible wave advancement. The archived commands below
+apply to historical sealed V13 qualification. [Public execution routes](public-execution.md#execution-gates-by-route)
+
+The V13 fixture uses the original #39 V3 comparative setup with independent forced choices,
 cache OFF and strict native output on exact `gpt-6-luna` or `gpt-6.1-terra`
 Responses. Prepare and inspect one shard offline. Set an explicit
 `generation.max_output_tokens` and leave sampling omitted. Omit reasoning for
@@ -1966,6 +1970,7 @@ a second upload or create. [Approval and retention contract](native-batch.md#ope
 
 ### OpenAI Responses comparative collection
 
+These keyring controls apply to historical sealed V13 originals.
 For an already admitted original `gpt-6-luna` or `gpt-6.1-terra` V13 native
 comparative job, use the existing installed keyring runner in the approved
 Linux desktop session. Supply the original run ID, private store and manifest
