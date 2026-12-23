@@ -809,9 +809,6 @@ and existing status read. The callback runs without a timer, extra status read,
 or provider work. Exceptions from observers are ignored.
 [Preparation frame contract](cli-spec.md#batch-preparation-progress)
 
-Upload, submission, individual downloads, collection validation and import,
-provider counters, ordinary live and managed bulk-live remain follow-up work.
-
 ## Contract-first acceptance
 
 | Boundary | Required synthetic evidence |
