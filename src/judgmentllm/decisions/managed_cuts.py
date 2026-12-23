@@ -62,13 +62,14 @@ from judgmentllm.preparation.manifest import (
     parse_executable_manifest,
 )
 from judgmentllm.preparation.store_identity import PreparationIdentity
-from judgmentllm.storage import storage_write
+from judgmentllm.storage import StorageWriteError, storage_write
 
 _METADATA_LIMIT = 1_048_576
 _ROWS_LIMIT = 16 * 1024**2
 _RECEIPT_LIMIT = 16_384
 _BLOCK = 65_536
 _CUT_ID = TypeAdapter(SHA256)
+_PUBLICATION_PHASE = "publishing a managed Decisions cut"
 
 
 class FrozenDecisionsCut(DecisionsModel):
@@ -241,31 +242,50 @@ def materialize_decisions_cut(
 ) -> tuple[FrozenDecisionsCut, DecisionsProvenanceManifestV1]:
     """Rebuild the selected bytes from the original catalog in a fresh process."""
     require_separate_output(catalog.root, output.root)
-    with tempfile.TemporaryDirectory(
-        prefix=".cut-", dir=catalog.root.parent
-    ) as scratch:
-        paths = Path(scratch)
-        frozen, bundle, bundle_bytes, source, source_bytes = _collect_cut(
-            catalog, run_id, cut_id, paths, max_companion_bytes
-        )
-        manifest = _parse_source_seal(source_bytes)
-        if output.put(source_bytes, source.media_type) != source:
-            raise IntegrityError("Decisions export source seal differs from its cut.")
-        for file in bundle.files:
-            path = paths / file.name
-            if file.name.endswith(".csv"):
-                _regenerate_csv(
-                    path.with_suffix(".jsonl"),
-                    path,
-                    name=file.name,
-                    manifest=manifest,
-                    max_bytes=max_companion_bytes,
+    frozen, bundle, bundle_bytes, source, source_bytes = _collect_cut(
+        catalog, run_id, cut_id, None, max_companion_bytes
+    )
+    manifest = _parse_source_seal(source_bytes)
+    companions = {file.name: file.artifact for file in bundle.files}
+    companions["results.jsonl"] = frozen.results
+    if any(item.byte_length > max_companion_bytes for item in companions.values()):
+        raise IntegrityError("Decisions artifact exceeds its cut byte limit.")
+    output.put_expected_stream((source_bytes,), source, phase=_PUBLICATION_PHASE)
+    with storage_write(_PUBLICATION_PHASE, output.root):
+        missing = {
+            name: identity
+            for name, identity in companions.items()
+            if not output.reuse_expected(identity)
+        }
+    if missing:
+        with (
+            storage_write("staging a managed Decisions cut", catalog.root.parent),
+            tempfile.TemporaryDirectory(
+                prefix=".cut-", dir=catalog.root.parent
+            ) as scratch,
+        ):
+            paths = Path(scratch)
+            _collect_cut(catalog, run_id, cut_id, paths, max_companion_bytes)
+            for name, identity in missing.items():
+                path = paths / name
+                if name.endswith(".csv"):
+                    _regenerate_csv(
+                        path.with_suffix(".jsonl"),
+                        path,
+                        name=name,
+                        manifest=manifest,
+                        max_bytes=max_companion_bytes,
+                    )
+                output.put_expected_stream(
+                    _stream(
+                        path, maximum=max_companion_bytes, length=identity.byte_length
+                    ),
+                    identity,
+                    phase=_PUBLICATION_PHASE,
                 )
-            _publish_expected(output, path, file.artifact, max_companion_bytes)
-        _publish_expected(
-            output, paths / "results.jsonl", frozen.results, max_companion_bytes
-        )
-        output.put(bundle_bytes, frozen.provenance.media_type)
+    output.put_expected_stream(
+        (bundle_bytes,), frozen.provenance, phase=_PUBLICATION_PHASE
+    )
     return frozen, bundle
 
 
@@ -285,7 +305,7 @@ def _collect_cut(
     catalog: ManagedCatalog,
     run_id: str,
     cut_id: SHA256,
-    paths: Path,
+    paths: Path | None,
     max_companion_bytes: int,
 ) -> tuple[
     FrozenDecisionsCut, DecisionsProvenanceManifestV1, bytes, ArtifactIdentity, bytes
@@ -329,6 +349,8 @@ def _collect_cut(
             raise IntegrityError("Decisions provenance differs from its selected cut.")
         source = repository.get_manifest(run_id).artifact
         source_bytes = store.read(source, max_bytes=_METADATA_LIMIT)
+        if paths is None:
+            return frozen, bundle, bundle_bytes, source, source_bytes
         for file in bundle.files:
             if file.name.endswith(".jsonl"):
                 path = paths / file.name
@@ -395,7 +417,8 @@ def publish_managed_decisions_handoff(
         else _CUT_ID.validate_python(cut_id)
     )
     try:
-        output = ArtifactStore(destination, bounded_reads=True)
+        with storage_write(_PUBLICATION_PHASE, destination):
+            output = ArtifactStore(destination, bounded_reads=True)
         frozen, bundle = materialize_decisions_cut(
             catalog, run_id, cut_id, output, max_companion_bytes=_ROWS_LIMIT
         )
@@ -418,13 +441,26 @@ def publish_managed_decisions_handoff(
         raw = canonical_bytes(receipt)
         if len(raw) > _RECEIPT_LIMIT:
             raise IntegrityError("Decisions handoff metadata exceeds its limit.")
-        identity = output.put(raw, "application/json")
-        output.publish_reference(identity, "handoff.json")
+        digest = bytes_digest(raw)
+        identity = ArtifactIdentity(
+            sha256=digest,
+            byte_length=len(raw),
+            media_type="application/json",
+            relative_path=f"objects/{digest[:2]}/{digest}",
+        )
+        output.put_expected_stream((raw,), identity, phase=_PUBLICATION_PHASE)
+        with storage_write(_PUBLICATION_PHASE, destination):
+            output.publish_reference(identity, "handoff.json")
     except (OSError, PersistenceError) as exc:
+        failure = exc if isinstance(exc, StorageWriteError) else None
+        if failure is not None:
+            failure.cut_id = cut_id
         raise LifecycleError(
             "execution",
             f"Decisions export publication did not complete. Recover cut {cut_id} "
-            "with --cut-id and use a new destination if it contains another cut.",
+            "with --cut-id and use a new destination if it contains another cut."
+            + (f" {failure}" if failure is not None else ""),
+            storage_failure=failure,
         ) from exc
     report = _report(output.root, receipt, identity.sha256)
     assert isinstance(report, DecisionsHandoffReportV5)
@@ -486,21 +522,3 @@ def _verify_portable_handoff(
     manifest = _read_portable_seal(output, receipt.source_manifest_sha256)
     _verify_snapshot(output.root, receipt, manifest, read_object=_portable_bytes)
     return output.root, receipt
-
-
-def _publish_expected(
-    output: ArtifactStore, path: Path, expected: ArtifactIdentity, max_bytes: int
-) -> None:
-    with storage_write(
-        "publishing a managed Decisions artifact",
-        output.root,
-        required_bytes=expected.byte_length,
-    ):
-        actual = output.put_stream(
-            _stream(path, maximum=max_bytes, length=expected.byte_length),
-            expected.media_type,
-            expected_sha256=expected.sha256,
-            expected_length=expected.byte_length,
-        )
-    if actual != expected:
-        raise IntegrityError("Regenerated Decisions artifact differs from its cut.")

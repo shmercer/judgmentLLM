@@ -298,6 +298,10 @@ def _batch_storage_estimate(
     manifest: NativeBatchManifest | ExecutableRunManifestV15,
     pending: int,
 ) -> StorageEstimateV1:
+    from judgmentllm.execution.managed_batch_exports import (
+        has_unpublished_batch_projection,
+    )
+
     prepared_bytes, largest_input = repository.connection.execute(
         "SELECT sum(json_extract(record_json,'$.input.byte_length')),"
         "coalesce(max(json_extract(record_json,'$.input.byte_length')),0) "
@@ -323,6 +327,8 @@ def _batch_storage_estimate(
         pending_requests=pending,
         prepared_input_bytes=prepared_bytes,
         largest_staged_input=largest_input,
+        unpublished_projection=pending == 0
+        and has_unpublished_batch_projection(repository, identifier, manifest),
     )
 
 

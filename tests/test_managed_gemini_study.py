@@ -211,6 +211,15 @@ def test_managed_gemini_admits_originals_before_any_processing_finishes(
         assert expiry.remote_job_id == shard_resource(JOB, 1)
         assert expiry.file_id == shard_resource(OUTPUT, 1)
         assert expiry.expires_at == datetime(2026, 12, 24, 1, 2, 3, 123456, UTC)
+        audit = export_batch_provenance("001", store=catalog.root)
+        assert audit.manifest.cut.member_receipt_count == 3
+        assert (
+            export_batch_provenance(
+                "001", store=catalog.root, bundle_id=audit.manifest.bundle_id
+            ).manifest
+            == audit.manifest
+        )
+        assert service.calls().count("create") == 3
 
 
 def test_gemini_file_space_does_not_release_when_processing_finishes(

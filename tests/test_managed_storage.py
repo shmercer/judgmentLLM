@@ -181,6 +181,11 @@ def test_ordinary_batch_storage_advisory_and_recovery(
     reopened = get_batch_status("storage-study", store=catalog.root)
     assert reopened.storage_estimate is not None
     assert reopened.storage_estimate.pending_requests == 0
+    assert reopened.storage_estimate.estimated_retained_growth_bytes > 0
+    assert (
+        reopened.storage_estimate.estimated_peak_additional_bytes
+        > reopened.storage_estimate.estimated_retained_growth_bytes
+    )
     assert {expiry.file_id for expiry in reopened.result_expirations} == {
         "file-output_1",
         "file-error_1",
@@ -192,6 +197,7 @@ def test_ordinary_batch_storage_advisory_and_recovery(
         for expiry in reopened.result_expirations
     )
     with authority_repository(catalog, read_only=True) as repository:
+        run_dir = repository.run_directory("storage-study")
         results = tuple(repository.iter_results("storage-study"))
         assert len(results) == 5
         if explanations:
@@ -204,6 +210,31 @@ def test_ordinary_batch_storage_advisory_and_recovery(
             ("legacy-operation",),
         ).fetchone()
         assert remaining == legacy_balance
+
+    provenance = ["results", "provenance", *control]
+    free = storage.available_storage
+
+    def constrained(path: Path) -> int | None:
+        return 0 if path == run_dir else free(path)
+
+    with monkeypatch.context() as limited:
+        limited.setattr(storage, "available_storage", constrained)
+        failed = runner.invoke(app, provenance)
+    assert failed.exit_code == 1, failed.output
+    shortage = json.loads(failed.stdout)["data"]["storage_failure"]
+    assert shortage["phase"] == "publishing a managed Batch audit companion"
+    assert shortage["location"] == str(run_dir)
+    assert shortage["required_bytes"] > 0 and shortage["available_bytes"] == 0
+    published = runner.invoke(app, provenance)
+    assert published.exit_code == 0, published.output
+    data = json.loads(published.stdout)["data"]["manifest"]
+    assert data["cut"]["member_receipt_count"] == 5
+    named = runner.invoke(app, [*provenance, "--bundle-id", data["bundle_id"]])
+    assert named.exit_code == 0, named.output
+    assert json.loads(named.stdout)["data"]["manifest"] == data
+    settled = get_batch_status("storage-study", store=catalog.root).storage_estimate
+    assert settled is not None and settled.estimated_peak_additional_bytes == 0
+    assert service.events().count(("POST", "/v1/batches")) == 1
 
 
 def test_imminent_storage_preserves_actual_sqlite_full(tmp_path: Path) -> None:

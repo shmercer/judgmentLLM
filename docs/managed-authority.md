@@ -122,8 +122,8 @@ travel separately from the detached catalog copy.
 Validate available bytes at the actual destination for known imminent
 allocation, including upload spools, managed exports and backups. SQLite
 writes consume their existing checked transaction and WAL boundaries.
-A verified, identical backup database object or sealed manifest projection
-can be reused on the destination. A fresh backup still needs a private
+A verified, identical backup database object, sealed manifest projection, or
+Decisions cut object can be reused on the destination. A fresh backup still needs a private
 snapshot beside the catalog. Upload and collection spools that copy retained
 bytes require space for those new copies.
 Space can change between a check and a write. Filesystem exhaustion, quota failures

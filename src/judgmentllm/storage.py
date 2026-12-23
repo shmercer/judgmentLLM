@@ -46,6 +46,7 @@ class StorageWriteError(PersistenceError):
         self.location = str(location.absolute())
         self.available_bytes = available_storage(location)
         self.required_bytes = required_bytes
+        self.cut_id: str | None = None
         available = (
             ""
             if self.available_bytes is None
@@ -121,6 +122,7 @@ def estimate_storage(
     prepared_input_bytes: int | None = None,
     largest_staged_input: int = 0,
     unprepared_input_bytes: int = 0,
+    unpublished_projection: bool = False,
     scope: Literal["run", "selection"] = "run",
 ) -> StorageEstimateV1:
     """Apply short-text fixture rates, with separate WAL and staging allowances."""
@@ -135,11 +137,20 @@ def estimate_storage(
         + pending * (32 * _KIB + (response_bytes if capture == "full" else 0))
         + remaining_tasks * (12 * _KIB + (response_bytes if explanations else 0))
     )
+    projection = tasks * (12 * _KIB + (response_bytes if explanations else 0))
+    if unpublished_projection:
+        retained += projection
     # Allow for one prepared upload or for the collection/publication stage,
     # whichever is larger. The WAL allowance follows measured recycled WAL sizes.
     # Publication can include rows from earlier collection windows.
     wal = max(16 * _MIB, min(144 * _MIB, pending * 6 * _KIB)) if pending else 0
-    scratch = max(largest_staged_input, tasks * 12 * _KIB) if pending else 0
+    scratch = (
+        max(largest_staged_input, tasks * 12 * _KIB)
+        if pending
+        else projection
+        if unpublished_projection
+        else 0
+    )
     peak = retained + wal + scratch
     free = available_storage(location)
     return StorageEstimateV1(
@@ -166,6 +177,7 @@ def estimate_manifest_storage(
     prepared_input_bytes: int | None = None,
     largest_staged_input: int = 0,
     before_preparation: bool = False,
+    unpublished_projection: bool = False,
 ) -> StorageEstimateV1:
     """Use exact saved counts and existing preparation commitments if available."""
     settings = manifest.generation.settings
@@ -179,6 +191,7 @@ def estimate_manifest_storage(
         pending_requests=pending_requests,
         prepared_input_bytes=prepared_input_bytes,
         largest_staged_input=largest_staged_input,
+        unpublished_projection=unpublished_projection,
         unprepared_input_bytes=(
             sum(source.byte_length for source in manifest.sources)
             if before_preparation and manifest.capture == "full"

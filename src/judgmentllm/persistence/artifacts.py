@@ -430,13 +430,8 @@ class ArtifactStore:
         self, chunks: Iterable[bytes], identity: ArtifactIdentity, *, phase: str
     ) -> ArtifactIdentity:
         """Reuse a verified object when the caller already knows the exact bytes."""
-        path = self._path(identity)
-        if path is None:
-            raise ArtifactIntegrityError("expected artifact bytes must be retained")
         with storage_write(phase, self.root):
-            try:
-                path.lstat()
-            except FileNotFoundError:
+            if not self.reuse_expected(identity):
                 with storage_write(
                     phase, self.root, required_bytes=identity.byte_length
                 ):
@@ -446,11 +441,22 @@ class ArtifactStore:
                         expected_sha256=identity.sha256,
                         expected_length=identity.byte_length,
                     )
-            self._sync_directory(path.parent.parent)
-            self._sync_directory(self.root)
-            self._sync_directory(path.parent)
-            self.verify(identity)
         return identity
+
+    def reuse_expected(self, identity: ArtifactIdentity) -> bool:
+        """Verify and sync a present immutable object before reusing it."""
+        path = self._path(identity)
+        if path is None:
+            raise ArtifactIntegrityError("expected artifact bytes must be retained")
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return False
+        self.verify(identity)
+        self._sync_directory(path.parent.parent)
+        self._sync_directory(self.root)
+        self._sync_directory(path.parent)
+        return True
 
     def publish_manifest(self, identity: ArtifactIdentity) -> Path:
         """Publish the fixed manifest name without replacing an earlier file."""

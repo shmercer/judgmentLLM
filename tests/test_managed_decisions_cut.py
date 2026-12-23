@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import json
 import sqlite3
 import subprocess
 import sys
@@ -13,8 +15,10 @@ from pathlib import Path
 
 import pytest
 from test_decisions_lifecycle import native_spec
+from typer.testing import CliRunner
 
 from judgmentllm import storage
+from judgmentllm.cli import app
 from judgmentllm.cli_controls import ControlEnvelope
 from judgmentllm.decisions.handoff import DecisionsHandoffReportV5
 from judgmentllm.decisions.interpretation import interpret_decisions, outcome_vector
@@ -290,6 +294,52 @@ freeze_decisions_cut(ManagedCatalog(sys.argv[1]), sys.argv[2],
     )
     assert report.coverage == earlier.coverage
     assert report.result_high_water_mark == earlier.selection.result_high_water
+    failure_path = root / "full-output"
+    args = [
+        "results",
+        "publish-decisions",
+        "--run",
+        run_id,
+        "--store",
+        str(catalog.root),
+        "--cut-id",
+        earlier.selection.cut_id,
+        "--destination",
+    ]
+    runner = CliRunner()
+    probe_available = storage.available_storage
+
+    def constrain_output(path: Path) -> int | None:
+        return 0 if path in (recovered_path, failure_path) else probe_available(path)
+
+    with monkeypatch.context() as shortage:
+        shortage.setattr(storage, "available_storage", constrain_output)
+        reused = runner.invoke(app, [*args, str(recovered_path), "--json"])
+        blocked = runner.invoke(app, [*args, str(failure_path), "--json"])
+    assert reused.exit_code == 0, reused.output
+    assert ControlEnvelope.model_validate_json(reused.stdout) == envelope
+    assert blocked.exit_code == 1, blocked.output
+    failure = json.loads(blocked.stdout)["data"]["storage_failure"]
+    assert failure["phase"] == "publishing a managed Decisions cut"
+    assert failure["location"] == str(failure_path)
+    assert failure["cut_id"] == earlier.selection.cut_id
+    assert failure["available_bytes"] == 0 and failure["required_bytes"] > 0
+    assert not (failure_path / "handoff.json").exists()
+
+    def filesystem_full(*args: object, **kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "synthetic exhausted output filesystem")
+
+    with monkeypatch.context() as shortage:
+        shortage.setattr(ArtifactStore, "publish_reference", filesystem_full)
+        stopped = runner.invoke(app, [*args, str(failure_path), "--json"])
+    assert stopped.exit_code == 1, stopped.output
+    actual_failure = json.loads(stopped.stdout)["data"]["storage_failure"]
+    assert actual_failure["cut_id"] == earlier.selection.cut_id
+    assert actual_failure["location"] == str(failure_path)
+    assert not (failure_path / "handoff.json").exists()
+    resumed = runner.invoke(app, [*args, str(failure_path), "--json"])
+    assert resumed.exit_code == 0, resumed.output
+    assert json.loads(resumed.stdout)["data"]["handoff_sha256"] == report.handoff_sha256
     assert earlier.results.sha256 == bytes_digest(b"")
     recovered = ArtifactStore(recovered_path, create=False)
     assert recovered.read(earlier.results) == b""

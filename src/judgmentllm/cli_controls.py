@@ -493,6 +493,11 @@ def fail(
             "location": storage_failure.location,
             "available_bytes": storage_failure.available_bytes,
             "required_bytes": storage_failure.required_bytes,
+            **(
+                {"cut_id": storage_failure.cut_id}
+                if storage_failure.cut_id is not None
+                else {}
+            ),
             "accepted_remote_jobs": list(jobs) if jobs is not None else None,
             "accepted_remote_jobs_truncated": truncated,
             "recovery": "Free space on the affected volume and use the original saved run.",

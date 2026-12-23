@@ -475,6 +475,9 @@ A forecast shortage emits a `storage_forecast_shortage` diagnostic during a
 supported preparation, plan or preview. It keeps the normal exit code and a
 single stdout JSON envelope. Local status exposes the current fields on
 request. Collection does not repeatedly warn about the forecast.
+Completed managed Batch status estimates the remaining audit publication
+when the catalog has no named audit for the current result cut, even when
+there are zero pending requests.
 Estimates describe the selected volume and workload and are subject to
 actual response shapes, concurrency, reader lifetimes and filesystem
 behavior. Inspect actual managed catalog, WAL and free-space figures with
@@ -493,6 +496,12 @@ the accepted job's creation time. Anthropic's job `expires_at` is its
 processing deadline. Each date is advisory and availability still depends
 on retrieving the result. Missing metadata leaves expiration unknown.
 [Anthropic Batch retention](https://platform.claude.com/docs/en/build-with-claude/batch-processing#batch-storage-and-privacy)
+
+A managed Decisions publication failure after sealing its cut includes
+`storage_failure.cut_id` and the affected volume. Repeat publication with
+that `--cut-id` against the original store after making space or choosing a
+new destination. Verified objects already present at the destination can be
+reused.
 
 ## Offline prepared-request preview
 
