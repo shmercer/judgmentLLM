@@ -1,0 +1,627 @@
+"""Run-owned Gemini named cache intents, exact bindings, and immutable receipts."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Awaitable, Callable, Generator, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import TypeVar, cast
+
+from pydantic import Field, model_validator
+
+from judgmentllm.batch_models import GeminiCacheUsageV1
+from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.gemini_transport import model_path
+from judgmentllm.models import ID
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
+from judgmentllm.persistence.models import (
+    SHA256,
+    ArtifactIdentity,
+    IntegrityError,
+    OwnershipError,
+)
+from judgmentllm.persistence.receipt_store import ReceiptReader, ReceiptWriter
+from judgmentllm.persistence.repository import Repository
+from judgmentllm.production_transport import CachePrefixV1, split_cache_blocks
+from judgmentllm.providers.protocol import TransportNotSubmitted
+
+_RECORD_BYTES = 16_384
+_RESOURCE = re.compile(r"cachedContents/[A-Za-z0-9_-]{1,200}")
+_MEDIA = "application/vnd.judgmentllm.gemini-cache+json"
+_INTENT_MEDIA = "application/vnd.judgmentllm.gemini-cache-intent+json"
+_CREATE_RECEIPT_BYTES = 65_536
+_Record = TypeVar("_Record", bound=EvidenceModel)
+
+
+class GeminiCacheUnresolved(IntegrityError):
+    """An original create may have incurred a charge and must remain fenced."""
+
+
+class GeminiCacheLifetime(IntegrityError):
+    """A resource is not suitable for the requested dispatch window."""
+
+
+class GeminiCacheCohort(EvidenceModel):
+    run_id: ID
+    manifest_sha256: SHA256
+    credential_binding_sha256: SHA256
+    model: ID
+    prefix_sha256: SHA256
+    representation_sha256: SHA256
+
+    @property
+    def identity(self) -> str:
+        return semantic_digest("gemini-run-cache-cohort-v1", self)
+
+
+class GeminiCacheIntent(EvidenceModel):
+    cohort: GeminiCacheCohort
+    generation: int = Field(gt=0)
+    ttl_seconds: int = Field(gt=0)
+    payload_sha256: SHA256
+
+    @property
+    def identity(self) -> str:
+        return semantic_digest("gemini-cache-create-v1", self)
+
+
+class GeminiCacheReceipt(EvidenceModel):
+    intent_sha256: SHA256
+    remote_id: str = Field(pattern=r"^cachedContents/[A-Za-z0-9_-]{1,200}$")
+    created_at: int = Field(ge=0)
+    expires_at: int = Field(gt=0)
+    total_tokens: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def valid_lifetime(self) -> GeminiCacheReceipt:
+        if self.created_at >= self.expires_at:
+            raise ValueError("Cached resource expiry must follow creation.")
+        return self
+
+    @property
+    def storage_token_seconds(self) -> int | None:
+        if self.total_tokens is None:
+            return None
+        return self.total_tokens * (self.expires_at - self.created_at)
+
+
+class _RejectedCreate(EvidenceModel):
+    intent_sha256: SHA256
+
+
+class GeminiCacheDispatchBinding(EvidenceModel):
+    dispatch_sha256: SHA256
+    original_payload_sha256: SHA256
+    cache_create_sha256: SHA256
+    cache_receipt_sha256: SHA256
+    final_payload_sha256: SHA256
+    final_payload_bytes: int = Field(gt=0)
+
+
+@dataclass(frozen=True)
+class GeminiCachePlan:
+    cohort: GeminiCacheCohort
+    original_payload_sha256: str
+    prefix: str = field(repr=False)
+    suffix: str = field(repr=False)
+
+    def create_body(self, ttl_seconds: int) -> bytes:
+        return _json_wire(
+            {
+                "model": model_path(self.cohort.model),
+                "ttl": f"{ttl_seconds}s",
+                "contents": _user_contents(self.prefix),
+            }
+        )
+
+
+def _json_wire(value: dict[str, object]) -> bytes:
+    return json.dumps(value, ensure_ascii=True, allow_nan=False).encode("utf-8")
+
+
+def _user_contents(text: str) -> list[dict[str, object]]:
+    return [{"parts": [{"text": text}], "role": "user"}]
+
+
+def _object(raw: bytes) -> dict[str, object]:
+    from judgmentllm.output_contracts import decode_assessment_output
+
+    try:
+        value = decode_assessment_output(raw)
+    except (UnicodeError, ValueError, TypeError):
+        raise IntegrityError("Gemini cache wire object is invalid.") from None
+    if not isinstance(value, dict):
+        raise IntegrityError("Gemini cache wire object is invalid.")
+    return cast(dict[str, object], value)
+
+
+def seal_gemini_cache_plan(
+    cohort: GeminiCacheCohort, prompt: str, boundary: CachePrefixV1, original: bytes
+) -> GeminiCachePlan:
+    """Keep the original scientific prompt exact and use its protected boundary."""
+    prefix, suffix = split_cache_blocks(prompt, (boundary,))
+    payload = _object(original)
+    if (
+        cohort.prefix_sha256 != boundary.prefix_sha256
+        or payload.get("contents") != _user_contents(prompt)
+        or set(payload) - {"contents", "generationConfig", "serviceTier"}
+    ):
+        raise IntegrityError(
+            "Gemini cache plan differs from the exact scientific request."
+        )
+    return GeminiCachePlan(cohort, bytes_digest(original), prefix, suffix)
+
+
+def bind_gemini_cache_wire(
+    plan: GeminiCachePlan,
+    original: bytes,
+    intent: GeminiCacheIntent,
+    receipt: GeminiCacheReceipt,
+) -> bytes:
+    """Return the final exact GenerateContent wire bytes for this generation."""
+    if (
+        bytes_digest(original) != plan.original_payload_sha256
+        or intent.cohort != plan.cohort
+        or receipt.intent_sha256 != intent.identity
+    ):
+        raise IntegrityError("Gemini request differs from its original cache binding.")
+    return _named_request(plan, original, receipt.remote_id)
+
+
+def _named_request(plan: GeminiCachePlan, original: bytes, resource: str) -> bytes:
+    values = _object(original)
+    if (
+        values.get("contents") != _user_contents(plan.prefix + plan.suffix)
+        or bytes_digest(plan.prefix.encode("utf-8")) != plan.cohort.prefix_sha256
+        or "cachedContent" in values
+    ):
+        raise IntegrityError("Gemini request differs from its sealed cache plan.")
+    del values["contents"]
+    return _json_wire(
+        {
+            "contents": _user_contents(plan.suffix),
+            "cachedContent": resource,
+            **values,
+        }
+    )
+
+
+def gemini_batch_cache_row(
+    member_key: str,
+    plan: GeminiCachePlan,
+    original: bytes,
+    generation: tuple[GeminiCacheIntent, GeminiCacheReceipt] | None,
+) -> bytes:
+    """With no generation, measure the longest accepted resource encoding."""
+    body = (
+        bind_gemini_cache_wire(plan, original, *generation)
+        if generation is not None
+        else _named_request(plan, original, "cachedContents/" + "A" * 200)
+    )
+    return b'{"key":"' + member_key.encode("ascii") + b'","request":' + body + b"}\n"
+
+
+def _epoch(value: object) -> int:
+    if not isinstance(value, str) or not value.endswith("Z"):
+        raise ValueError("Gemini cache timestamp is invalid.")
+    return int(datetime.fromisoformat(value[:-1] + "+00:00").timestamp())
+
+
+def _create_receipt(intent: GeminiCacheIntent, raw: bytes) -> GeminiCacheReceipt:
+    if len(raw) > _CREATE_RECEIPT_BYTES:
+        raise GeminiCacheUnresolved("Gemini cache acknowledgment exceeds its bound.")
+    try:
+        value = _object(raw)
+        resource = value.get("name")
+        usage = value.get("usageMetadata")
+        if (
+            not isinstance(resource, str)
+            or _RESOURCE.fullmatch(resource) is None
+            or value.get("model") != model_path(intent.cohort.model)
+        ):
+            raise ValueError("Gemini cache fields differ.")
+        tokens = (
+            cast(dict[str, object], usage).get("totalTokenCount")
+            if isinstance(usage, dict)
+            else None
+        )
+        return GeminiCacheReceipt(
+            intent_sha256=intent.identity,
+            remote_id=resource,
+            created_at=_epoch(value.get("createTime")),
+            expires_at=_epoch(value.get("expireTime")),
+            total_tokens=tokens
+            if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0
+            else None,
+        )
+    except (IntegrityError, ValueError, TypeError, OverflowError, OSError):
+        raise GeminiCacheUnresolved(
+            "Gemini cache creation could not be verified. Possible charges remain unresolved."
+        ) from None
+
+
+def _ref(cohort: GeminiCacheCohort, generation: int, suffix: str) -> str:
+    return f"receipts/gemini-cache/{cohort.identity}/{generation}-{suffix}.json"
+
+
+def _read(store: ReceiptReader, path: str, schema: type[_Record]) -> _Record | None:
+    try:
+        raw = store.read_reference(path, max_bytes=_RECORD_BYTES)
+    except FileNotFoundError:
+        return None
+    try:
+        result = schema.model_validate_json(raw)
+        if canonical_bytes(result) != raw:
+            raise ValueError("Noncanonical cache record.")
+        return result
+    except ValueError:
+        raise IntegrityError("Gemini cache generation record differs.") from None
+
+
+def _publish(store: ReceiptWriter[object], name: str, record: EvidenceModel) -> None:
+    store.publish_reference(store.put(canonical_bytes(record), _MEDIA), name)
+
+
+def gemini_cache_generations(
+    store: ReceiptReader, cohort: GeminiCacheCohort
+) -> Iterator[tuple[GeminiCacheIntent, GeminiCacheReceipt | None, bool]]:
+    """Read each generation once, including unresolved or rejected attempts."""
+    generation = 1
+    while intent := _read(store, _ref(cohort, generation, "intent"), GeminiCacheIntent):
+        receipt = _read(store, _ref(cohort, generation, "accepted"), GeminiCacheReceipt)
+        rejection = _read(store, _ref(cohort, generation, "rejected"), _RejectedCreate)
+        if (
+            intent.cohort != cohort
+            or intent.generation != generation
+            or receipt is not None
+            and receipt.intent_sha256 != intent.identity
+            or rejection is not None
+            and rejection.intent_sha256 != intent.identity
+            or receipt is not None
+            and rejection is not None
+        ):
+            raise IntegrityError("Gemini cache generation identity conflicts.")
+        yield intent, receipt, rejection is not None
+        if receipt is None and rejection is None:
+            return
+        generation += 1
+
+
+def iter_original_gemini_caches(
+    repository: Repository, run_id: str
+) -> Iterator[tuple[GeminiCacheIntent, GeminiCacheReceipt | None, bool]]:
+    """Discover validated run-owned cache generations for credential-free status."""
+    rows = repository.connection.execute(
+        "SELECT sha256,byte_length,media_type,relative_path FROM artifacts "
+        "WHERE run_id=? AND media_type=? ORDER BY sha256",
+        (run_id, _INTENT_MEDIA),
+    )
+    cohort_ids: set[str] = set()
+    manifest = repository.get_run(run_id).manifest_sha256
+    if manifest is None:
+        return
+    for row in rows:
+        artifact = ArtifactIdentity.model_validate(dict(row))
+        raw = repository.read_retained_artifact(
+            run_id, artifact, max_bytes=_RECORD_BYTES
+        )
+        try:
+            intent = GeminiCacheIntent.model_validate_json(raw)
+            if canonical_bytes(intent) != raw:
+                raise ValueError("Noncanonical Gemini cache intent.")
+        except ValueError:
+            raise IntegrityError("Registered Gemini cache intent is invalid.") from None
+        cohort = intent.cohort
+        if cohort.run_id != run_id or cohort.manifest_sha256 != manifest:
+            raise IntegrityError("Gemini cache intent differs from its original run.")
+        store = repository.receipt_store(run_id)
+        if (
+            _read(store, _ref(cohort, intent.generation, "intent"), GeminiCacheIntent)
+            != intent
+        ):
+            raise IntegrityError(
+                "Registered Gemini cache intent lacks its original reference."
+            )
+        if cohort.identity not in cohort_ids:
+            cohort_ids.add(cohort.identity)
+            yield from gemini_cache_generations(store, cohort)
+
+
+def gemini_cache_usage(
+    repository: Repository, run_id: str
+) -> GeminiCacheUsageV1 | None:
+    """Aggregate each confirmed named resource once, including prior generations."""
+    creates = unresolved = rejected = reported = prefix_tokens = storage = 0
+    resources: set[str] = set()
+    for _, receipt, was_rejected in iter_original_gemini_caches(repository, run_id):
+        creates += 1
+        if receipt is None:
+            if was_rejected:
+                rejected += 1
+            else:
+                unresolved += 1
+            continue
+        if receipt.remote_id in resources:
+            continue
+        resources.add(receipt.remote_id)
+        if receipt.total_tokens is not None:
+            reported += 1
+            prefix_tokens += receipt.total_tokens
+            assert receipt.storage_token_seconds is not None
+            storage += receipt.storage_token_seconds
+    if not creates:
+        return None
+    return GeminiCacheUsageV1(
+        create_intents=creates,
+        confirmed_resources=len(resources),
+        unresolved_creates=unresolved,
+        rejected_creates=rejected,
+        resources_with_usage=reported,
+        confirmed_prefix_tokens=prefix_tokens if reported else None,
+        estimated_storage_token_seconds=storage if reported else None,
+    )
+
+
+class RunOwnedGeminiCache:
+    """Coordinate a create under the caller's original run lock and authority.
+
+    The route supplies checked repository/owner access, live ownership and
+    credential validation, and the protected SDK forwarding boundary. That
+    boundary must check outbound bytes and screen acknowledgment privacy.
+    """
+
+    def __init__(
+        self,
+        borrow: Callable[[], AbstractContextManager[tuple[Repository, str]]],
+        require_live: Callable[[], None],
+    ) -> None:
+        self._borrow = borrow
+        self._require_live = require_live
+
+    @contextmanager
+    def _local(
+        self, cohort: GeminiCacheCohort
+    ) -> Generator[tuple[Repository, ReceiptWriter[object]]]:
+        self._require_live()
+        with (
+            self._borrow() as (repository, token),
+            repository.execution_transaction(cohort.run_id, token),
+        ):
+            if (
+                repository.get_manifest(cohort.run_id).artifact.sha256
+                != cohort.manifest_sha256
+            ):
+                raise IntegrityError("Gemini cache requires the original sealed run.")
+            yield repository, repository.receipt_store(cohort.run_id)
+
+    def reserve(
+        self,
+        plan: GeminiCachePlan,
+        *,
+        ttl_seconds: int,
+        required_seconds: int,
+        authorize_create: Callable[[GeminiCacheIntent], None],
+        max_creates: int | None = None,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> tuple[GeminiCacheIntent, GeminiCacheReceipt | None]:
+        """Return a usable generation or durably reserve one unsent create."""
+        if (
+            type(ttl_seconds) is not int
+            or type(required_seconds) is not int
+            or not ttl_seconds > required_seconds >= 0
+        ):
+            raise GeminiCacheLifetime(
+                "Choose a cache lifetime beyond the dispatch window."
+            )
+        raw = plan.create_body(ttl_seconds)
+        cohort = plan.cohort
+        with self._local(cohort) as (repository, store):
+            generations = tuple(gemini_cache_generations(store, cohort))
+            if generations:
+                prior, receipt, rejected = generations[-1]
+                if receipt is None and not rejected:
+                    raise GeminiCacheUnresolved(
+                        "Original Gemini cache creation is unresolved. Possible charges remain."
+                    )
+                current = now().timestamp()
+                if receipt is not None and receipt.expires_at > current:
+                    if (
+                        receipt.expires_at <= current + required_seconds
+                        or receipt.expires_at - receipt.created_at > prior.ttl_seconds
+                    ):
+                        raise GeminiCacheLifetime(
+                            "The existing Gemini cache may expire during this dispatch."
+                        )
+                    return prior, receipt
+            if max_creates is not None:
+                count = repository.connection.execute(
+                    "SELECT COUNT(*) FROM artifacts WHERE run_id=? AND media_type=?",
+                    (cohort.run_id, _INTENT_MEDIA),
+                ).fetchone()[0]
+                if count >= max_creates:
+                    raise GeminiCacheLifetime(
+                        "The saved run's Gemini cache creation limit is exhausted."
+                    )
+            intent = GeminiCacheIntent(
+                cohort=cohort,
+                generation=len(generations) + 1,
+                ttl_seconds=ttl_seconds,
+                payload_sha256=bytes_digest(raw),
+            )
+            authorize_create(intent)
+            identity = store.put(canonical_bytes(intent), _INTENT_MEDIA)
+            store.publish_reference(identity, _ref(cohort, intent.generation, "intent"))
+            repository.register_artifact(cohort.run_id, identity)
+        return intent, None
+
+    def record_rejection(self, intent: GeminiCacheIntent) -> None:
+        cohort = intent.cohort
+        with self._local(cohort) as (_, store):
+            self._require_intent(store, intent)
+            if (
+                _read(
+                    store,
+                    _ref(cohort, intent.generation, "accepted"),
+                    GeminiCacheReceipt,
+                )
+                is not None
+            ):
+                raise IntegrityError("Accepted Gemini cache cannot be rejected.")
+            _publish(
+                store,
+                _ref(cohort, intent.generation, "rejected"),
+                _RejectedCreate(intent_sha256=intent.identity),
+            )
+
+    @staticmethod
+    def _require_intent(store: ReceiptReader, intent: GeminiCacheIntent) -> None:
+        if (
+            _read(
+                store,
+                _ref(intent.cohort, intent.generation, "intent"),
+                GeminiCacheIntent,
+            )
+            != intent
+        ):
+            raise IntegrityError(
+                "Gemini cache acknowledgment lacks its original create intent."
+            )
+
+    def record_acceptance(
+        self,
+        intent: GeminiCacheIntent,
+        ack: bytes,
+        *,
+        required_seconds: int,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> GeminiCacheReceipt:
+        """Keep the sanitized original acknowledgment before making it available."""
+        receipt = _create_receipt(intent, ack)
+        cohort = intent.cohort
+        with self._local(cohort) as (repository, store):
+            self._require_intent(store, intent)
+            for existing, found, rejected in iter_original_gemini_caches(
+                repository, cohort.run_id
+            ):
+                if existing == intent and rejected:
+                    raise IntegrityError("Rejected Gemini cache cannot be accepted.")
+                if (
+                    existing != intent
+                    and found is not None
+                    and found.remote_id == receipt.remote_id
+                ):
+                    raise GeminiCacheUnresolved(
+                        "Gemini cache creation returned a prior resource identity. "
+                        "Possible charges remain unresolved."
+                    )
+            _publish(store, _ref(cohort, intent.generation, "accepted"), receipt)
+        if (
+            receipt.expires_at <= now().timestamp() + required_seconds
+            or receipt.expires_at - receipt.created_at > intent.ttl_seconds
+        ):
+            raise GeminiCacheLifetime(
+                "The new Gemini cache lifetime differs from the dispatch policy."
+            )
+        return receipt
+
+    async def obtain(
+        self,
+        plan: GeminiCachePlan,
+        *,
+        ttl_seconds: int,
+        required_seconds: int,
+        authorize_create: Callable[[GeminiCacheIntent], None],
+        create: Callable[[bytes, Callable[[], None]], Awaitable[bytes]],
+        max_creates: int | None = None,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> tuple[GeminiCacheIntent, GeminiCacheReceipt]:
+        """Use the same-thread repository for create and receipt coordination."""
+        intent, receipt = self.reserve(
+            plan,
+            ttl_seconds=ttl_seconds,
+            required_seconds=required_seconds,
+            authorize_create=authorize_create,
+            max_creates=max_creates,
+            now=now,
+        )
+        if receipt is not None:
+            return intent, receipt
+        crossed = False
+
+        def authorize_forward() -> None:
+            nonlocal crossed
+            if crossed:
+                raise OwnershipError(
+                    "The original Gemini cache create permit was spent."
+                )
+            crossed = True
+            self._require_live()
+
+        try:
+            ack = await create(plan.create_body(intent.ttl_seconds), authorize_forward)
+        except TransportNotSubmitted:
+            self.record_rejection(intent)
+            raise
+        if not crossed:
+            raise GeminiCacheUnresolved(
+                "Gemini cache transport did not cross its checked boundary."
+            )
+        return intent, self.record_acceptance(
+            intent,
+            ack,
+            required_seconds=required_seconds,
+            now=now,
+        )
+
+    def seal_dispatch(
+        self,
+        plan: GeminiCachePlan,
+        original: bytes,
+        intent: GeminiCacheIntent,
+        receipt: GeminiCacheReceipt,
+        *,
+        dispatch_sha256: str,
+        max_request_bytes: int,
+    ) -> tuple[bytes, GeminiCacheDispatchBinding]:
+        """Bind one physical dispatch to verified original receipt and final bytes."""
+        payload = bind_gemini_cache_wire(plan, original, intent, receipt)
+        if type(max_request_bytes) is not int or len(payload) > max_request_bytes:
+            raise IntegrityError(
+                "Gemini cache-bound request exceeds the provider size cap."
+            )
+        cohort = plan.cohort
+        binding = GeminiCacheDispatchBinding(
+            dispatch_sha256=dispatch_sha256,
+            original_payload_sha256=plan.original_payload_sha256,
+            cache_create_sha256=intent.identity,
+            cache_receipt_sha256=bytes_digest(canonical_bytes(receipt)),
+            final_payload_sha256=bytes_digest(payload),
+            final_payload_bytes=len(payload),
+        )
+        with self._local(cohort) as (_, store):
+            if (
+                _read(
+                    store, _ref(cohort, intent.generation, "intent"), GeminiCacheIntent
+                )
+                != intent
+                or _read(
+                    store,
+                    _ref(cohort, intent.generation, "accepted"),
+                    GeminiCacheReceipt,
+                )
+                != receipt
+            ):
+                raise IntegrityError(
+                    "Gemini dispatch lacks its verified original cache receipt."
+                )
+            _publish(
+                store, f"receipts/gemini-cache/dispatch/{dispatch_sha256}.json", binding
+            )
+        return payload, binding

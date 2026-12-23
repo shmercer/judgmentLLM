@@ -6,8 +6,8 @@ The event loop holds only bounded queues and a fixed set of provider workers.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Generator, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,7 +20,7 @@ from judgmentllm._bulk_dispatch import (
     BulkPermit,
     BulkTokenBoundError,
 )
-from judgmentllm.config import RunSpecification
+from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.decisions.transport import (
     PreparedDecisionsRequestV1,
     PreparedDecisionsRequestV2,
@@ -30,6 +30,14 @@ from judgmentllm.decisions.transport import (
 from judgmentllm.evidence import ReportedUsageInput
 from judgmentllm.evidence.usage import InvocationFailureCode
 from judgmentllm.execution.durable_evidence import DurableEvidence
+from judgmentllm.execution.gemini_cache import (
+    GeminiCacheCohort,
+    GeminiCacheIntent,
+    GeminiCachePlan,
+    GeminiCacheReceipt,
+    RunOwnedGeminiCache,
+    seal_gemini_cache_plan,
+)
 from judgmentllm.execution.processing import Result, interpret, unsuccessful
 from judgmentllm.execution.retry import (
     DEFAULT_RETRY_POLICY,
@@ -215,7 +223,7 @@ class ExecutionSession:
         self.fault = fault
         self.retry_policy = DEFAULT_RETRY_POLICY
         self.selected_retry_ids = selected_retry_ids
-        self.original_credential_checked = False
+        self.original_credential_binding: str | None = None
         with ReadOnlyRepository(store) as inspection:
             preflight_run_write(inspection, run_id)
         self.bootstrap = Repository(store)
@@ -847,6 +855,102 @@ class ExecutionSession:
         ):
             raise IntegrityError("committed group membership differs from attempt")
 
+    def _require_original_credential(self) -> str:
+        assert self.prepared is not None
+        if self.original_credential_binding is None:
+            credentials = getattr(self.adapter, "original_live_credential", None)
+            if credentials is None:
+                raise IntegrityError(
+                    "original live provider cannot bind the execution credential"
+                )
+            key = _resolve_credentials(self.spec.provider)._api_key()  # pyright: ignore[reportPrivateUsage]
+            self.original_credential_binding = verify_original_live_credential(
+                self.repository,
+                self.prepared.store,
+                self.run_id,
+                self.token,
+                self.spec.provider,
+                self.prepared.manifest_sha256,
+                key,
+            )
+            credentials.bind_original(key)
+        return self.original_credential_binding
+
+    @contextmanager
+    def _gemini_cache_repository(self) -> Generator[tuple[Repository, str]]:
+        yield self.repository, self.token
+
+    def gemini_cache(self) -> RunOwnedGeminiCache:
+        return RunOwnedGeminiCache(self._gemini_cache_repository, self.verify)
+
+    def reserve_gemini_cache(
+        self, work: ExecutionWork
+    ) -> (
+        tuple[GeminiCachePlan, GeminiCacheIntent, GeminiCacheReceipt | None, int] | None
+    ):
+        prepared = work.prepared
+        if (
+            self.cancelled
+            or not isinstance(prepared, gemini_types.PreparedRequestV6)
+            or prepared.named_cache_prefix is None
+        ):
+            return None
+        assert self.prepared is not None
+        attempt = self.repository.get_attempt(self.run_id, work.attempt_id)
+        if attempt.state not in {"prepared", "claimed"} and not (
+            attempt.state == "submitting"
+            and self.repository.has_local_interruption(self.run_id, work.submission_id)
+        ):
+            return None
+        if (
+            self.prepared.manifest.original_live_store_sha256 is None
+            or self.tier_review_required
+            or prepared.output_commitment.named_cache_ttl_seconds is None
+        ):
+            raise IntegrityError(
+                "Gemini named caching requires the ordinary original live run."
+            )
+        if attempt.attempt_number > 1:
+            require_additional_attempts(
+                allows_additional_attempts(self.prepared.manifest)
+            )
+        if unsent_explicit_retry(attempt):
+            require_explicit_retry_account(self.prepared.manifest)
+        readiness = getattr(self.adapter, "validate_credentials", None)
+        if readiness is not None:
+            readiness()
+        credential = self._require_original_credential()
+        cohort = GeminiCacheCohort(
+            run_id=self.run_id,
+            manifest_sha256=self.prepared.manifest_sha256,
+            credential_binding_sha256=credential,
+            model=prepared.model,
+            prefix_sha256=prepared.named_cache_prefix.prefix_sha256,
+            representation_sha256=semantic_digest(
+                "gemini-named-user-text-prefix-v1",
+                [
+                    prepared.output_commitment.context_sha256,
+                    prepared.output_commitment.selection.mechanism,
+                ],
+            ),
+        )
+        plan = seal_gemini_cache_plan(
+            cohort,
+            prepared.rendered_text,
+            prepared.named_cache_prefix,
+            prepared.payload,
+        )
+        required = prepared.output_commitment.request_policy.operation_deadline_seconds
+        assert isinstance(self.spec, RunSpecV3)
+        intent, receipt = self.gemini_cache().reserve(
+            plan,
+            ttl_seconds=prepared.output_commitment.named_cache_ttl_seconds,
+            required_seconds=required,
+            authorize_create=lambda _: None,
+            max_creates=self.spec.prompt.gemini_cache_max_creates,
+        )
+        return plan, intent, receipt, required
+
     def boundary(
         self,
         work: ExecutionWork,
@@ -921,24 +1025,8 @@ class ExecutionSession:
         )
         if check_before_claim and readiness is not None:
             readiness()
-        if original_live and not self.original_credential_checked:
-            credentials = getattr(self.adapter, "original_live_credential", None)
-            if credentials is None:
-                raise IntegrityError(
-                    "original live provider cannot bind the execution credential"
-                )
-            key = _resolve_credentials(self.spec.provider)._api_key()  # pyright: ignore[reportPrivateUsage]
-            verify_original_live_credential(
-                self.repository,
-                self.prepared.store,
-                self.run_id,
-                self.token,
-                self.spec.provider,
-                self.prepared.manifest_sha256,
-                key,
-            )
-            credentials.bind_original(key)
-            self.original_credential_checked = True
+        if original_live:
+            self._require_original_credential()
         if not rearm:
             self.claim(work, attempt)
             self.checkpoint("after_claim", work.prepared.request_uid)

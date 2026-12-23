@@ -57,6 +57,7 @@ from judgmentllm.planning import stable_id
         pytest.param(False, "full", False, 3, False, id="two-expired-retry-waves"),
         pytest.param(False, "full", False, 0, "all", id="provider-capacity-rubric"),
         pytest.param(True, "full", False, 0, "all", id="provider-capacity-comparative"),
+        pytest.param(False, "full", False, 0, "cache-on", id="cache-on-rubric"),
         pytest.param(False, "full", False, 0, "two", id="queue-allowance-rubric"),
         pytest.param(True, "full", False, 0, "two", id="queue-allowance-comparative"),
         pytest.param(False, "full", False, 0, "rate", id="job-creation-rate"),
@@ -134,6 +135,9 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
             ]
         }
     spec = root / "spec.json"
+    if provider_capacity == "cache-on":
+        config["execution"]["cache_policy"] = "explicit"
+        config["prompt"]["cache_breakpoints"] = [{"after": "assessment"}]
     if provider_capacity in ("two", "later-pressure"):
         config["execution"]["batch_capacity"] = {"basis": "available", "amount": 16_384}
     spec.write_text(json.dumps(config), encoding="utf-8")
@@ -239,7 +243,7 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
         return
     accepted = submit_batch("ordinary", store=catalog.root)
     if provider_capacity:
-        admitted = 3 if provider_capacity in ("all", "queue-limit") else 2
+        admitted = 3 if provider_capacity in ("all", "queue-limit", "cache-on") else 2
         assert accepted.batch.accepted_jobs == admitted
         assert (
             service.events()

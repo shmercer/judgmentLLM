@@ -148,10 +148,7 @@ async def run_managed_anthropic_ordinary(
     ):
         with owner.snapshot_repository() as repository:
             manifest = _load_manifest(repository, run_id, unsealed=False)
-            if (
-                not isinstance(manifest, ExecutableRunManifestV14)
-                or manifest.cache_policy_version == 3
-            ):
+            if not isinstance(manifest, ExecutableRunManifestV14):
                 raise LifecycleError(
                     "unsupported_capability",
                     "Managed ordinary Anthropic Batch requires its original direct scope",
@@ -224,7 +221,8 @@ async def run_managed_anthropic_ordinary(
             frozen = require_anthropic_batch(
                 prepared.spec,
                 for_dispatch=(
-                    not manifest.native_comparative
+                    (partition is None or partition.original_admission is None)
+                    and not manifest.native_comparative
                     and (
                         scope == _HAIKU
                         or partition is not None

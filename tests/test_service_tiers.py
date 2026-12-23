@@ -237,18 +237,21 @@ def test_unknown_or_unimplemented_tier_fails_offline(
 
 
 @pytest.mark.parametrize(
-    "provider,endpoint", [route for route in ROUTES if route[0] != "anthropic"]
+    "provider,endpoint", [route for route in ROUTES if route[0] != "gemini"]
 )
-def test_strict_unknown_flex_requires_evidence(
+def test_ordinary_strict_tier_preserves_request_without_study_evidence(
     tmp_path: Path, provider: str, endpoint: str
 ) -> None:
-    with pytest.raises(ValueError):
-        request(tmp_path, provider, endpoint, "flex", strict=True)
+    tier = "auto" if provider == "anthropic" else "flex"
+    wire, *_ = request(tmp_path, provider, endpoint, tier, strict=True)
+    assert json.loads(wire.payload)["service_tier"] == tier
+    assert wire.transport_commitment.service_policy is not None
+    assert wire.transport_commitment.service_policy.requested_tier == tier
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider,endpoint", ROUTES)
-async def test_new_strict_tier_fails_before_credential_readiness(
+async def test_unimplemented_tier_fails_before_credential_readiness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, endpoint: str
 ) -> None:
     from judgmentllm import lifecycle
@@ -256,6 +259,7 @@ async def test_new_strict_tier_fails_before_credential_readiness(
     tier = "auto" if provider == "anthropic" else "flex"
     _, spec, _, _ = request(tmp_path, provider, endpoint, tier)
     spec.execution.grouping = "independent"
+    spec.execution.tier = "not-a-provider-tier"
     spec.strict_capabilities = True
     module = importlib.import_module(f"judgmentllm.providers.{provider}")
 

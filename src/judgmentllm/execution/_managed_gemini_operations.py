@@ -37,6 +37,7 @@ from judgmentllm.execution._batch_processing import (
     retain_provider_pressure,
 )
 from judgmentllm.execution._gemini_study_release import RELEASE
+from judgmentllm.execution._managed_gemini_cache import ManagedGeminiCacheSpool
 from judgmentllm.execution.gemini_batch import (
     _CONFIGURED_BINDING,
     CARRIER,
@@ -79,7 +80,7 @@ from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
 )
-from judgmentllm.persistence.models import IntegrityError
+from judgmentllm.persistence.models import ArtifactIdentity, IntegrityError
 from judgmentllm.persistence.native_batch import (
     fact,
     latest,
@@ -168,12 +169,13 @@ class ManagedGeminiOperations:
             checked = configured_credential_binding(
                 run_id, seal, transport.identity, source, key, binding
             )
+            credential_binding_sha256 = bytes_digest(canonical_bytes(checked))
             expected = GeminiBatchCarrierV1(
                 run_id=run_id,
                 manifest_sha256=seal,
                 route=transport.route,
                 carrier="configured_credential",
-                credential_binding_sha256=bytes_digest(canonical_bytes(checked)),
+                credential_binding_sha256=credential_binding_sha256,
             )
             if carrier is None:
                 put(repository, run_id, checked, reference=_CONFIGURED_BINDING)
@@ -198,9 +200,8 @@ class ManagedGeminiOperations:
             else:
                 require_registered_batch_approval(repository, self.approval)
 
-        def check_credential() -> None:
+        def check_original_credential() -> None:
             owner.require_live()
-            budget.read_ready()
             current_source, current_key = GeminiBatchSession._configured_key()
             if current_source != source or not hmac.compare_digest(current_key, key):
                 raise LifecycleError(
@@ -208,8 +209,25 @@ class ManagedGeminiOperations:
                     "Configured Gemini credential differs from the original submission",
                 )
 
+        def check_credential() -> None:
+            budget.read_ready()
+            check_original_credential()
+
         transport._bind_live_key(key, check_credential)
         self._processing_key = key
+        self.named_cache = (
+            ManagedGeminiCacheSpool(
+                owner,
+                manifest,
+                budget,
+                credential_binding_sha256,
+                key,
+                check_original_credential,
+            )
+            if isinstance(manifest, ExecutableRunManifestV20)
+            and manifest.gemini_cache_binding_version == 1
+            else None
+        )
         transport.bind(
             budget, self._diagnostic, file_version=manifest.gemini_file_version
         )
@@ -278,7 +296,7 @@ class ManagedGeminiOperations:
         payload_sha = (
             bytes_digest(create_body(uploaded.file))
             if uploaded is not None
-            else shard.input.sha256
+            else self._upload_identity(repository, shard, intent.payload_sha256).sha256
         )
         if (
             len(entries) != 1
@@ -359,7 +377,9 @@ class ManagedGeminiOperations:
             if upload is not None and receipt is None:
                 return None, None, True
             uploaded = (
-                self._upload_binding(shard, receipt) if receipt is not None else None
+                self._upload_binding(repository, shard, upload, receipt)
+                if upload is not None and receipt is not None
+                else None
             )
             create, created = self._read_operation(
                 repository, shard, "create", uploaded
@@ -368,21 +388,40 @@ class ManagedGeminiOperations:
             raise IntegrityError("Managed Gemini create receipt has an invalid type")
         return uploaded, created, create is not None and created is None
 
+    def _upload_identity(
+        self,
+        repository: AuthorityRepository,
+        shard: BatchShardV1,
+        payload_sha256: str,
+        *,
+        require_window: bool = False,
+    ) -> ArtifactIdentity:
+        if self.named_cache is None:
+            return shard.input
+        return self.named_cache.read(
+            repository, shard, payload_sha256, require_window=require_window
+        )
+
     def _upload_binding(
-        self, shard: BatchShardV1, receipt: BatchOperationReceiptV1
+        self,
+        repository: AuthorityRepository,
+        shard: BatchShardV1,
+        upload: BatchOperationIntentV1,
+        receipt: BatchOperationReceiptV1,
     ) -> GeminiBatchInputV1:
         model = (
             GeminiStudyBatchInputV1
             if isinstance(self.manifest, ExecutableRunManifestV20)
             else GeminiBatchInputV1
         )
+        identity = self._upload_identity(repository, shard, upload.payload_sha256)
         return model.model_validate(
             dict(
                 upload_intent=receipt.instance_id,
                 upload_receipt=bytes_digest(canonical_bytes(receipt)),
                 file=receipt.remote_id,
-                sha256=shard.input.sha256,
-                size=shard.input.byte_length,
+                sha256=identity.sha256,
+                size=identity.byte_length,
             )
         )
 
@@ -469,9 +508,19 @@ class ManagedGeminiOperations:
                 )
         if uploaded is None:
             self.transport._prepare_upload()
-            with self._input(prepared, shard) as payload:
-                receipt = await self._send(shard, payload)
-            uploaded = self._upload_binding(shard, receipt)
+            if self.named_cache is None:
+                with self._input(prepared, shard) as payload:
+                    await self._send(shard, payload)
+            else:
+                async with self.named_cache.stage(prepared, shard) as payload:
+                    await self._send(shard, payload)
+            with self.owner.repository(read_only=True) as repository:
+                upload, file_receipt = self._read_operation(repository, shard, "upload")
+                if upload is None or file_receipt is None:
+                    raise IntegrityError(
+                        "Gemini Batch File lacks its original upload receipt"
+                    )
+                uploaded = self._upload_binding(repository, shard, upload, file_receipt)
         await self.transport.metadata(
             "input",
             uploaded.upload_intent,
@@ -505,7 +554,7 @@ class ManagedGeminiOperations:
         )
         if isinstance(payload, BatchUpload):
             body = payload.identity
-            if body != shard.input:
+            if self.named_cache is None and body != shard.input:
                 raise IntegrityError(
                     "Managed Gemini upload differs from its sealed input"
                 )
@@ -577,16 +626,30 @@ class ManagedGeminiOperations:
                 raise IntegrityError(
                     "Managed Gemini original lacks its required predecessor evidence"
                 )
+            if kind == "upload" and body != self._upload_identity(
+                repository, shard, body.sha256, require_window=True
+            ):
+                raise IntegrityError(
+                    "Managed Gemini upload differs from its sealed input"
+                )
             if parallel and kind == "upload":
                 reserve_gemini_upload(
-                    repository, intent, self._processing_key, shard.input.byte_length
+                    repository, intent, self._processing_key, body.byte_length
                 )
             if uploaded is not None:
-                _, receipt = self._read_operation(repository, shard, "upload")
-                if receipt is None or uploaded != self._upload_binding(shard, receipt):
+                upload, receipt = self._read_operation(repository, shard, "upload")
+                if (
+                    upload is None
+                    or receipt is None
+                    or uploaded
+                    != self._upload_binding(repository, shard, upload, receipt)
+                ):
                     raise IntegrityError(
                         "Managed Gemini create lacks its original upload"
                     )
+                self._upload_identity(
+                    repository, shard, uploaded.sha256, require_window=True
+                )
                 if parallel:
                     if not isinstance(shard, GeminiStudyExecutionShardV1):
                         raise IntegrityError(
@@ -651,8 +714,8 @@ class ManagedGeminiOperations:
                 fields["remote_id"] = acknowledged_resource(
                     raw,
                     "files",
-                    size=shard.input.byte_length,
-                    digest=bytes.fromhex(shard.input.sha256),
+                    size=body.byte_length,
+                    digest=bytes.fromhex(body.sha256),
                 )
             else:
                 name = acknowledged_resource(raw, "batches")

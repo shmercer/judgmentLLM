@@ -1469,7 +1469,7 @@ def project_managed_decisions_provenance(
     output: ArtifactStore,
     selection: LogicalCutV1,
     *,
-    max_companion_bytes: int,
+    max_companion_bytes: int | None,
     fault: Callable[[str], None] | None = None,
 ) -> DecisionsProvenanceManifestV1:
     """Materialize research provenance from the cut's pinned managed view."""

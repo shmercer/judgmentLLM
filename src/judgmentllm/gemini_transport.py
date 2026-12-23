@@ -16,6 +16,7 @@ from typing import Literal, cast
 
 from pydantic import Field, field_validator, model_validator
 
+from judgmentllm.cache_policy import CacheBreakpoint, CachePolicyVersion
 from judgmentllm.config import (
     GenerationSpec,
     NativeTransportMechanism,
@@ -68,6 +69,7 @@ from judgmentllm.persistence.models import SHA256
 from judgmentllm.planning import PlannedRequest, validate_generation
 from judgmentllm.preparation.session import RequestDependency
 from judgmentllm.presentation import PresentationVersion
+from judgmentllm.production_transport import CachePrefixV1, split_cache_blocks
 from judgmentllm.providers.protocol import PreparedRequest
 from judgmentllm.providers.reasoning import (
     build_reasoning_policy,
@@ -506,7 +508,7 @@ class GeminiRequestPolicyV1(_TransportModel):
     read_timeout_seconds: Literal[60] = 60
     operation_deadline_seconds: Literal[90] = 90
     reasoning_retention: Literal["none"] = "none"
-    cache: Literal["off", "auto_implicit_only"]
+    cache: Literal["off", "auto_implicit_only", "named_explicit"]
 
 
 class GeminiRequestPolicyV2(GeminiRequestPolicyV1):
@@ -524,13 +526,42 @@ class GeminiRequestPolicyV2(GeminiRequestPolicyV1):
         return value
 
 
+GEMINI_BATCH_CACHE_REQUIRED_SECONDS = 25 * 3600
+GEMINI_BATCH_CACHE_DEFAULT_SECONDS = 26 * 3600
+
+
+def named_cache_model_incompatible(model: str) -> bool:
+    """Reject documented implicit-only families before making a cache request."""
+    path = model_path(model)
+    return path in {"models/gemini-4", "models/gemini-helium"} or path.startswith(
+        (
+            "models/gemini-4-",
+            "models/gemini-4.",
+            "models/gemini-helium-",
+            "models/gemini-live-",
+        )
+    )
+
+
 def _request_policy(
     spec: RunSpecV3, service_policy_version: ServicePolicyVersion = 2
 ) -> GeminiRequestPolicyV1 | GeminiRequestPolicyV2:
-    if spec.execution.cache_policy == "explicit":
-        raise ValueError("Gemini Developer explicit caching is unavailable")
     service = resolve_service_policy(spec, service_policy_version)
-    cache = "off" if spec.execution.cache_policy == "off" else "auto_implicit_only"
+    cache: Literal["off", "auto_implicit_only", "named_explicit"]
+    if spec.execution.cache_policy == "explicit":
+        if (
+            spec.cache_policy_version != 3
+            or spec.execution.mode not in {"live", "bulk_live"}
+            or named_cache_model_incompatible(spec.model)
+            or spec.prompt.cache_breakpoints is None
+            or len(spec.prompt.cache_breakpoints) != 1
+        ):
+            raise ValueError(
+                "This Gemini route or model has no supported named cache plan."
+            )
+        cache = "named_explicit"
+    else:
+        cache = "off" if spec.execution.cache_policy == "off" else "auto_implicit_only"
     if service is None:
         return GeminiRequestPolicyV1(cache=cache)
     return GeminiRequestPolicyV2(
@@ -554,6 +585,15 @@ class OutputCommitmentV6(_TransportModel):
 
     commitment_version: Literal[6] = 6
     renderer_version: Literal[3] = 3
+    cache_policy_version: CachePolicyVersion = Field(
+        default=1, exclude_if=lambda value: value == 1
+    )
+    named_cache_boundary: CacheBreakpoint | None = Field(
+        default=None, repr=False, exclude_if=lambda value: value is None
+    )
+    named_cache_ttl_seconds: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
     reasoning_policy: GeminiBatchReasoningPolicyV1 | ReasoningPolicyV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -575,6 +615,15 @@ class OutputCommitmentV6(_TransportModel):
 
     @model_validator(mode="after")
     def exact_representation(self) -> OutputCommitmentV6:
+        named = self.request_policy.cache == "named_explicit"
+        if (
+            (self.cache_policy_version == 3) != named
+            or (self.named_cache_boundary is not None) != named
+            or (self.named_cache_ttl_seconds is not None) != named
+        ):
+            raise ValueError(
+                "Gemini named cache policy differs from its sealed layout."
+            )
         if isinstance(self.reasoning_policy, GeminiBatchReasoningPolicyV1):
             from judgmentllm.gemini_batch_transport import verify_batch_reasoning_policy
 
@@ -699,6 +748,17 @@ def _build_output_commitment_v6(
         contract=contract,
         selection=selection,
         request_policy=_request_policy(spec, service_policy_version),
+        cache_policy_version=3 if spec.cache_policy_version == 3 else 1,
+        named_cache_boundary=(
+            (spec.prompt.cache_breakpoints or [None])[0]
+            if spec.cache_policy_version == 3
+            else None
+        ),
+        named_cache_ttl_seconds=(
+            spec.prompt.gemini_cache_ttl_seconds or 3600
+            if spec.cache_policy_version == 3
+            else None
+        ),
         schema_text=raw.decode("utf-8"),
         schema_sha256=bytes_digest(raw),
         neutral_semantic_sha256=semantic_digest(
@@ -875,6 +935,12 @@ class TransportCommitmentV4(_TransportModel):
     )
     scope: NativeProjectionScopeV1 = Field(repr=False)
     request_policy: GeminiRequestPolicyV1 | GeminiRequestPolicyV2
+    named_cache_prefix: CachePrefixV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    named_cache_ttl_seconds: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
     identity: PhysicalRequestIdentityV1
     configuration_sha256: SHA256
     context_sha256: SHA256
@@ -906,6 +972,7 @@ class TransportCommitmentV4(_TransportModel):
     @model_validator(mode="after")
     def exact_commitment(self) -> TransportCommitmentV4:
         native = self.mechanism != "text"
+        named = self.request_policy.cache == "named_explicit"
         if (
             self.scope.provider != "gemini"
             or self.scope.endpoint != "models.generate_content"
@@ -916,6 +983,10 @@ class TransportCommitmentV4(_TransportModel):
             or self.selection.mechanism != self.mechanism
             or self.selection.requested_mechanism != self.requested_mechanism
             or self.selection.parent_commitment_sha256 != self.parent_commitment_sha256
+            or (self.named_cache_prefix is not None) != named
+            or (self.named_cache_ttl_seconds is not None) != named
+            or self.named_cache_prefix is not None
+            and self.named_cache_prefix.prefix_bytes >= self.prompt_bytes
         ):
             raise ValueError("production receipt selection differs")
         for value in (
@@ -960,6 +1031,7 @@ def _receipt(
     payload: bytes,
     context_kind: GeminiProductionContextKind,
     google_wire_runtime: GoogleWireRuntime | None,
+    named_cache_prefix: CachePrefixV1 | None = None,
 ) -> TransportCommitmentV4:
     projection = output.projection
     native = (
@@ -1008,6 +1080,9 @@ def _receipt(
         values["service_policy"] = output.service_policy.model_dump(mode="json")
     if google_wire_runtime is not None:
         values["google_wire_runtime"] = google_wire_runtime
+    if named_cache_prefix is not None:
+        values["named_cache_prefix"] = named_cache_prefix.model_dump(mode="json")
+        values["named_cache_ttl_seconds"] = output.named_cache_ttl_seconds
     if output.contract.presentation_version == 1:
         values.pop("presentation_version")
     return TransportCommitmentV4.model_validate_json(
@@ -1032,10 +1107,26 @@ class PreparedRequestV6(PreparedRequest, _TransportModel):
     transport_plan: TransportPlanV1
     transport_commitment: TransportCommitmentV4
     rendered_text: str = Field(repr=False)
+    named_cache_prefix: CachePrefixV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def exact_production_body(self) -> PreparedRequestV6:
         output = self.output_commitment
+        if (self.named_cache_prefix is None) != (output.named_cache_boundary is None):
+            raise ValueError(
+                "Gemini named cache prefix differs from its sealed selector."
+            )
+        if self.named_cache_prefix is not None:
+            if (
+                output.named_cache_boundary is None
+                or output.named_cache_boundary.after != self.named_cache_prefix.anchor
+            ):
+                raise ValueError(
+                    "Gemini named cache prefix differs from its sealed selector."
+                )
+            split_cache_blocks(self.rendered_text, (self.named_cache_prefix,))
         plan = self.transport_plan
         receipt = self.transport_commitment
         request = self.logical_request
@@ -1080,6 +1171,7 @@ class PreparedRequestV6(PreparedRequest, _TransportModel):
                 self.payload,
                 receipt.context_kind,
                 receipt.google_wire_runtime,
+                self.named_cache_prefix,
             )
             or receipt.scope != output.scope
         ):
@@ -1234,7 +1326,13 @@ def prepare_production_request(
             parent_commitment_sha256=output.selection.parent_commitment_sha256,
         )
         receipt = _receipt(
-            plan, output, prompt, payload, context.kind, context.google_wire_runtime
+            plan,
+            output,
+            prompt,
+            payload,
+            context.kind,
+            context.google_wire_runtime,
+            rendered.named_cache_prefix,
         )
         if frozen is not None and frozen != receipt:
             raise TransportIntegrityError()
@@ -1255,6 +1353,7 @@ def prepare_production_request(
             transport_commitment=receipt,
             bulk_live=plan.bulk_live,
             rendered_text=rendered.text,
+            named_cache_prefix=rendered.named_cache_prefix,
         )
         if (
             token != _preparation_token(original)

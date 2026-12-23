@@ -38,7 +38,6 @@ def test_unsupported_native_comparative_preparation(tmp_path: Path) -> None:
     run = ("--run", "001", "--store", str(tmp_path / "store"))
     config = tmp_path / "config.json"
     for override in (
-        {"model": "claude-haiku-5-5-other"},
         {"allow_ties": True},
         {"execution": baseline["execution"] | {"explanations": True}},
         {"execution": baseline["execution"] | {"grouping": "grouped"}},

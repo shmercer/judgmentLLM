@@ -75,10 +75,14 @@ Use JudgmentLLM's shared authority connection, lock, checked commit, capacity
 and recovery boundaries. Providers and R clients must not open active
 managed SQLite files, alter journal settings or use visible staged data as
 dispatch authority. Preserve historical readers and original-store checks.
-Qualify each new runtime or filesystem profile with the focused native suite
-before adding it to the allowlist.
-Both R packages must select the same verified backend payload and managed
-runtime profile. Verify detached research data by its pinned receipt and
+Admit runtime and local filesystem profiles with the native fault, recovery,
+publication and equivalence suite. Prefer bounded version and tested capability
+requirements. Startup probes identify compatible installations for a vetted
+profile. Preserve the exact qualified distribution as a supported fallback.
+Both R packages must discover a trusted, compatible backend and give actionable
+setup diagnostics. Record actual runtime and payload provenance internally.
+Verify cross-profile read-only access separately from permission to continue an
+existing original run. Verify detached research data by its pinned receipt and
 keep archive verification independent of the active catalog. Retain checked
 operation capacity through settlement of the whole operation, including all
 members and source cursors for a native Batch job.
@@ -104,8 +108,12 @@ supported public scoring, launch, submission or eligible continuation function
 expresses user intent. Normal provider credentials suffice for supported API-key
 routes. Keep planning, validation, preview, local status and reopening offline.
 
-Describe capability by route, model, mode, schema constructs and applicable
-features and controls. Reuse support across valid scientific inputs. Keep
+Describe capability by provider API, endpoint, mode, supported schema
+constructs and applicable controls. Preserve the exact requested model on the
+wire. A new identifier on a compatible provider contract needs no
+model-specific qualification entry. Distinguish known incompatibility,
+unsupported projection, provider entitlement and missing study evidence. Reuse
+support across valid scientific inputs. Keep
 scientific admission, study qualification, development-agent permissions and
 experimental qualification distinct. Never require a developer grant or billing
 attestation for ordinary supported execution. Preserve optional enforceable
@@ -120,3 +128,14 @@ Implement the complete public researcher workflow in both R integrations.
 Prefer actual installed public R requests for researcher-facing live acceptance.
 Use experimental qualification only for its reviewed scope. Once a capability is
 admitted for ordinary use, expose it through the normal public interfaces.
+
+### Progress and deadlines
+
+Instrument ordinary work that can take around 15 seconds in realistic use.
+Send prompt phase changes and useful counts or heartbeats around every 15
+seconds. Keep progress off machine-readable stdout. Use the existing event
+transport and verify messages arrive before the operation returns. Keep
+internal liveness and safe recovery independent of console verbosity. Preserve
+provider request deadlines, polling windows and caller-selected overall limits
+as separate controls. Avoid arbitrary wall limits on long local operations.
+Distinguish a local interruption from remote expiry or retry eligibility.

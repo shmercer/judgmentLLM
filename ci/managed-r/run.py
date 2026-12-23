@@ -573,6 +573,57 @@ def batch_scheduling_witnesses(
     run_case("anthropic", limited=True)
 
 
+def g2_ordinary_witness(
+    package: str,
+    checkout: Path,
+    stage: Path,
+    source: Path,
+    scratch: Path,
+    rscript: str,
+    env: dict[str, str],
+) -> None:
+    model = runpy.run_path(str(HERE / "fixture.py"))["G2_FIXTURE_MODEL"]
+    driver = checkout / (
+        "scripts/check-g2-ordinary.R"
+        if package == "rubricLLM"
+        else ".github/scripts/check-g2-ordinary.R"
+    )
+
+    def check_route(route: str, expected: int) -> None:
+        work = scratch / f"g2-{route}"
+        work.mkdir(mode=0o700)
+        console = launcher(stage, source, "generative", work)
+        wire = work / "generative-wire.jsonl"
+        environment = {
+            **env,
+            "G2_OFFLINE_R_FIXTURE": "true",
+            "G2_FIXTURE_OPENAI_MODEL": model,
+            "MANAGED_R_CONSOLE": str(console),
+        }
+        if route == "decisions":
+            environment["G2_FIXTURE_DECISIONS"] = "true"
+        execute(rscript, "--vanilla", driver, "prepare", cwd=work, env=environment)
+        assert not wire.exists()
+        execute(
+            rscript,
+            "--vanilla",
+            driver,
+            "execute",
+            cwd=work,
+            timeout=420,
+            env={**environment, "OPENAI_API_KEY": "synthetic-managed-r-generative"},
+        )
+        before = wire.read_bytes()
+        records = [json.loads(line) for line in before.splitlines()]
+        assert sum(record["event"] == "send" for record in records) == expected
+        execute(rscript, "--vanilla", driver, "reopen", cwd=work, env=environment)
+        assert wire.read_bytes() == before
+
+    check_route("cached-live", 2)
+    if package == "pairwiseLLM":
+        check_route("decisions", 4)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", choices=["rubricLLM", "pairwiseLLM"])
@@ -580,6 +631,8 @@ def main() -> None:
         parser.add_argument(name, type=lambda value: Path(value).resolve())
     parser.add_argument("--require-public-generative", action="store_true")
     parser.add_argument("--require-batch-scheduling", action="store_true")
+    parser.add_argument("--require-g2-ordinary", action="store_true")
+    parser.add_argument("--only-g2-ordinary", action="store_true")
     parser.add_argument(
         "--batch-study-scale", choices=["openai", "anthropic", "gemini"]
     )
@@ -666,6 +719,11 @@ def main() -> None:
         env=env,
         timeout=420,
     )
+
+    if options.require_g2_ordinary or options.only_g2_ordinary:
+        g2_ordinary_witness(package, checkout, stage, source, scratch, rscript, env)
+        if options.only_g2_ordinary:
+            return
 
     if options.batch_study_scale:
         batch_scheduling_witnesses(

@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,21 @@ def respond(request: httpx2.Request) -> httpx2.Response:
     assert request.method == "POST"
     if os.environ.get("JUDGMENTLLM_SDK_FIXTURE_CRASH_AFTER_FORWARD") == "1":
         os._exit(97)
+    if request.url.path == "/v1beta/cachedContents":
+        body = json.loads(request.content)
+        now = datetime.now(UTC)
+        expires = now + timedelta(seconds=int(body["ttl"].removesuffix("s")))
+        return httpx2.Response(
+            200,
+            json={
+                "name": "cachedContents/synthetic-original",
+                "model": body["model"],
+                "createTime": now.isoformat().replace("+00:00", "Z"),
+                "expireTime": expires.isoformat().replace("+00:00", "Z"),
+                "usageMetadata": {"totalTokenCount": 1024},
+            },
+            request=request,
+        )
     spec = load_run_spec(Path("run.json"))
     assert isinstance(spec, RunSpecV3)
     if spec.task_kind == "pairwise":

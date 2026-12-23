@@ -23,6 +23,7 @@ from judgmentllm import (
     submit_batch,
 )
 from judgmentllm.batch_models import BatchStatusEvidenceV1
+from judgmentllm.config import RunSpecification
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.ownership import executor_is_active
 from judgmentllm.persistence.repository import ReadOnlyRepository
@@ -153,10 +154,15 @@ async def test_long_wait_rejects_more_than_24_hours_before_opening(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("wait_seconds", [None, 12, 90])
+@pytest.mark.parametrize("quiet", [False, True])
 async def test_started_observer_time_consumes_wait_budget(
-    accepted: Path, monkeypatch: pytest.MonkeyPatch, wait_seconds: float | None
+    accepted: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wait_seconds: float | None,
+    quiet: bool,
 ) -> None:
     original = MockBatchAdapter.status
+    discover = native_batch.discover_store
     events: list[BatchProgressEventV1] = []
     reads: list[float] = []
     # Keep the whole-second display assertion independent of the host clock's origin.
@@ -167,6 +173,12 @@ async def test_started_observer_time_consumes_wait_budget(
             if event.stage == "started":
                 clock.advance(1)
 
+        def discover_quiet(
+            store: str | Path | None, spec: RunSpecification | None = None
+        ) -> Path:
+            clock.advance(1)
+            return discover(store, spec)
+
         async def late(
             adapter: MockBatchAdapter, submission_id: str, remote_id: str
         ) -> BatchStatusEvidenceV1:
@@ -176,19 +188,24 @@ async def test_started_observer_time_consumes_wait_budget(
             return status
 
         monkeypatch.setattr(MockBatchAdapter, "status", late)
+        if quiet:
+            monkeypatch.setattr(native_batch, "discover_store", discover_quiet)
         result = await acollect_batch(
             "001",
             store=accepted,
             wait=True,
             wait_seconds=wait_seconds,
             options=BatchControlOptionsV1(deadline_seconds=12),
-            progress=observe,
+            progress=None if quiet else observe,
         )
         assert reads == [clock.start + 1]
         assert clock.time() == clock.budgets[0].deadline == clock.start + 12
-    assert events[0].stage == "started" and events[0].elapsed_seconds == 0
-    assert events[-1].stage == ("deadline_expired" if wait_seconds == 12 else "partial")
-    assert events[-1].elapsed_seconds == 12
+    if not quiet:
+        assert events[0].stage == "started" and events[0].elapsed_seconds == 0
+        assert events[-1].stage == (
+            "deadline_expired" if wait_seconds == 12 else "partial"
+        )
+        assert events[-1].elapsed_seconds == 12
     assert result.outcome == "partial" and result.batch.missing_members == 2
     with ReadOnlyRepository(accepted) as repository:
         assert (

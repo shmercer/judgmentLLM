@@ -11,6 +11,23 @@ For installed researcher workflows, see [the public R execution guide](study-han
 
 ## Capability and qualification
 
+Use `judgmentllm capabilities --json` for the versioned public execution
+contract. The features describe adapter behavior, including eligible explicit
+cache projection. The backend validates each requested combination against its
+provider API and SDK, then preserves the caller's model and settings on the
+wire. Compatible model identifiers reuse the established route. The provider
+can reject an unavailable model or entitlement. Installed wrappers defer
+route validation to the backend and keep historical preparation and payload
+identity checks for exact saved runs.
+
+OpenAI Responses and Anthropic Messages accept semantic, opt-in cache
+breakpoints with supported native output in ordinary live, managed bulk-live,
+and managed native Batch. Preparation and preview remain offline. Existing
+offline-only Batch seals remain inspectable. Prepare a new ordinary managed
+run for provider execution under the current contract. A study qualification
+entry is separate from execution admission. See [cache policy and exact
+request behavior](prompt-caching.md).
+
 The executable checks support for the provider, endpoint, model, execution
 mode, schema constructs and selected features and controls. Native projectors
 and result validators check each request's rubric membership, category labels
@@ -107,14 +124,19 @@ recorded mount device numbers still require the original assignment.
 
 ## Execution gates by route
 
+Progress is advisory and does not change request admission, timeout, or
+recovery. An interactive CLI reports phase changes and a periodic elapsed-time
+message during extended work. Machine mode keeps control output on stdout and
+streams the requested versioned progress frames on stderr.
+
 | Route | Current public boundary |
 | --- | --- |
-| Ordinary generative live and managed bulk-live | `run` and eligible `resume` use the configured credential on supported V3 routes. The saved original-only V3 workflow also supports explicit `runs start` with the saved local seal. A private credential commitment protects continuation of untouched originals. Route, SDK, model feature, tier, cache and schema checks still apply. Native support is limited to admitted capability profiles, including the private candidate scopes above. |
+| Ordinary generative live and managed bulk-live | `run` and eligible `resume` use the configured credential on supported V3 routes. `runs start` can select the original prepared run and verify its local seal. A private credential commitment protects continuation of untouched originals. Route, SDK, requested features and schema checks still apply. A compatible new model identifier can use the established contract. |
 | OpenAI Decisions V4 | Ordinary `run` supports single and grouped requests in live and managed bulk-live. Prepared rubric runs in either grouping mode use `runs start` or eligible `resume`. The existing bound grouped comparative workflow uses its exact caller-supplied seal. Decisions native Batch and unverified options such as strict context admission remain unsupported. |
 | Gemini Developer Decisions V4 | Ordinary live and managed bulk-live use the route's existing capabilities. Prepared `gemini-decision-1` rubric runs in either grouping mode can start and recover in their original store using the caller-supplied preparation seal. In the original store on supported Linux filesystems, they can publish and reopen a verified settled result cut without credentials. |
 | TypeSafe Jev | Ordinary live and managed bulk-live use the route's existing capabilities. Bound `jev-1.14.0` rubric runs in either grouping mode and comparative runs with explicit pair presentations use the caller-supplied preparation seal to start and recover in the original store. Bound Choice supports grouped live, independent live and independent managed bulk-live. On supported Linux filesystems these runs can publish and reopen a verified settled cut without credentials. |
 | Managed bulk-live limits | The optional `requests_per_minute` cap is enforced against durable physical sends, including across restart. Production token limits fail closed without a supported token bound. OpenAI Decisions reports provider usage when available and has no enforceable monetary cap. |
-| Managed research-package native Batch | New cache-off Responses, Messages and Gemini Developer study runs use the configured provider key and explicit public submit or eligible continuation through rubricLLM, pairwiseLLM or the CLI. Each controller verifies the supported route, model, settings, original content, identity and credential. One invocation can submit multiple eligible originals within its limits as the provider accepts them. Researchers can optionally select a processing allowance during preparation. [Queue and sizing settings](native-batch.md#offline-capacity-wave-selection-issue-221) |
+| Managed research-package native Batch | New Responses, Messages and Gemini Developer runs use the configured provider key and explicit public submit or eligible continuation through rubricLLM, pairwiseLLM or the CLI. Eligible routes accept explicit opt-in caching. Each controller verifies the requested settings, original content, identity and credential. One invocation can submit multiple eligible originals within its limits as the provider accepts them. Researchers can optionally select a processing allowance during preparation. [Queue and sizing settings](native-batch.md#offline-capacity-wave-selection-issue-221) |
 | Generic OpenAI generative Batch V13 | Supported Responses and Chat Completions configurations already expose public submit and eligible resume. The uploaded bytes, original job and result-source roles govern recovery. Explicit-cache Batch remote controls remain unsupported. |
 | Historical sealed OpenAI Responses study Batch V13 | The direct-rubric environment and keyring runners retain their one-job approvals. Comparative first submission on this historical route requires its keyring runner and a trusted budget issuer. Comparative collection remains receipt-backed and uses the original credential binding. |
 | Earlier Anthropic Messages Batch V14 scopes | Ordinary submit and original-job collection cover the [single-member Haiku 5.5 rubric scope](native-batch.md#ordinary-haiku-submission-and-collection) and the [bounded Sonnet 5.5 direct rubric scope](native-batch.md#ordinary-sonnet-submission-and-collection). The historical study fixture retains its original admission, credential binding and receipts. A lost create acknowledgment without an authoritative receipt stays unresolved. |

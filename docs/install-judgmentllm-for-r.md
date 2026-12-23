@@ -2,6 +2,17 @@
 
 ## Set up your study in RStudio
 
+Both R packages can use the same reviewed JudgmentLLM install when it is
+available on PATH and passes their setup check. Run `check_setup()` first.
+On Linux, the supported compatible install uses native x86-64 glibc,
+CPython 3.12.15 or a later 3.12 patch, and SQLite 3.53.1 or a later 3.53
+patch. Use the maintainer's reviewed backend wheel and ordinary provider
+extras in a local virtual environment. Put its bin directory on PATH before
+starting RStudio. The packages check compatibility themselves.
+
+Use the private exact fallback bundle below if there is no compatible
+installation or it cannot be found.
+
 1. Ask the study maintainer for the private bundle for your computer and R
    version. Extract it to a writable folder on the supported local disk. Open
    its project in RStudio.

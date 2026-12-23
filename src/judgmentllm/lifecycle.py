@@ -77,6 +77,11 @@ from judgmentllm.execution.decisions_retry import (
     register_decisions_retry,
 )
 from judgmentllm.execution.exports import export_run
+from judgmentllm.execution.gemini_cache import (
+    GeminiCacheLifetime,
+    GeminiCacheUnresolved,
+    gemini_cache_usage,
+)
 from judgmentllm.execution.retry import (
     authorize_subset_retry,
     require_additional_attempts,
@@ -463,6 +468,8 @@ def _safe_provider_diagnostic(error: BaseException) -> tuple[ErrorCategory, str]
 
     if isinstance(error, BulkTokenBoundError):
         return "validation", str(error)
+    if isinstance(error, (GeminiCacheLifetime, GeminiCacheUnresolved)):
+        return "execution", str(error)
 
     if isinstance(
         error,
@@ -671,7 +678,7 @@ def _require_presentation(spec: RunSpecification) -> None:
     if spec.provider == "gemini" and spec.execution.mode == "batch_native":
         from judgmentllm.gemini_batch_transport import require_gemini_batch
 
-        require_gemini_batch(spec)
+        require_gemini_batch(spec, ordinary=True)
         return
     if isinstance(spec, RunSpecV3) and spec.execution.mode == "batch_native":
         if spec.provider == "anthropic":
@@ -714,7 +721,7 @@ def _profile(
     if spec.provider == "gemini" and spec.execution.mode == "batch_native":
         from judgmentllm.gemini_batch_transport import require_gemini_batch
 
-        require_gemini_batch(spec)
+        require_gemini_batch(spec, ordinary=True)
         if capabilities is not None:
             raise ValueError(
                 "Gemini Batch preparation cannot acquire serving capabilities"
@@ -876,8 +883,6 @@ def _profile(
             spec.endpoint, spec.model, concurrency=spec.execution.concurrency
         )
         profile = adapter.capabilities(spec)
-        if spec.cache_policy_version == 3:
-            return profile
         if allow_invalid and not validate_run(spec, capabilities=profile).valid:
             return profile
         from judgmentllm.providers.openai import OpenAIConfigurationError
@@ -1384,7 +1389,6 @@ async def _arun(
             readiness = getattr(adapter, "validate_credentials", None)
             if (
                 not bulk
-                and spec.cache_policy_version != 3
                 and readiness is not None
                 and (spec.provider, spec.endpoint)
                 not in {
@@ -1657,29 +1661,35 @@ def _run_with_live_progress(
     )
 
     async def execute() -> RunSummary:
-        if common is None:
-            return await operation(reporter, None)
-        heartbeat = asyncio.create_task(common.heartbeat())
+        heartbeats = [
+            asyncio.create_task(active.heartbeat())
+            for active in (reporter, common)
+            if active is not None
+        ]
         try:
             result = await operation(reporter, common)
         except asyncio.CancelledError:
-            common.emit("interrupted")
+            if common is not None:
+                common.emit("interrupted")
             raise
         except Exception:
-            common.emit("failed")
+            if common is not None:
+                common.emit("failed")
             raise
         else:
-            match result.outcome:
-                case "ok":
-                    common.emit("settled", result.decisions_progress)
-                case "partial":
-                    common.emit("partial", result.decisions_progress)
-                case "error":
-                    common.emit("failed", result.decisions_progress)
+            if common is not None:
+                match result.outcome:
+                    case "ok":
+                        common.emit("settled", result.decisions_progress)
+                    case "partial":
+                        common.emit("partial", result.decisions_progress)
+                    case "error":
+                        common.emit("failed", result.decisions_progress)
             return result
         finally:
-            heartbeat.cancel()
-            await asyncio.gather(heartbeat, return_exceptions=True)
+            for heartbeat in heartbeats:
+                heartbeat.cancel()
+            await asyncio.gather(*heartbeats, return_exceptions=True)
 
     try:
         result = asyncio.run(execute())
@@ -2700,7 +2710,21 @@ def _get_run_status(
         _errors(identifier, root),
         status_repository(root, preserve=preserve) as repository,
     ):
-        return inspect_run(repository, identifier, allow_v12_posix_read=True)
+        status = inspect_run(repository, identifier, allow_v12_posix_read=True)
+        if not control_preflight and (status.provider, status.endpoint) == (
+            "gemini",
+            "models.generate_content",
+        ):
+            cache = gemini_cache_usage(repository, identifier)
+            if cache is not None:
+                return status.model_copy(
+                    update={
+                        "gemini_cache_usage": cache,
+                        "recovery_required": status.recovery_required
+                        or cache.unresolved_creates > 0,
+                    }
+                )
+        return status
 
 
 def list_runs(

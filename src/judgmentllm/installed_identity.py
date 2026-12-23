@@ -17,6 +17,7 @@ from judgmentllm.models import StrictModel, VersionedModel
 from judgmentllm.persistence.artifacts import open_regular_file
 from judgmentllm.persistence.authority_runtime import (
     AuthorityRuntimeError,
+    CompatibleAuthorityRuntime,
     require_authority_runtime,
 )
 from judgmentllm.persistence.hashing import semantic_digest
@@ -54,6 +55,22 @@ class ManagedInstallationV1(StrictModel):
     managed_runtime_profile_id: SHA256
     runtime_archive_sha256: SHA256
     runtime_platform: str
+
+
+class ManagedInstallationV2(StrictModel):
+    """Verified wheel payload and admitted compatible managed runtime."""
+
+    managed_installation_version: Literal[2] = 2
+    managed_runtime_contract_version: Literal[1] = 1
+    package_version: str
+    package_payload_sha256: SHA256
+    managed_runtime_profile_id: SHA256
+    runtime_archive_sha256: None = None
+    runtime_platform: str
+    runtime_architecture: str
+    runtime_python_version: str
+    runtime_sqlite_version: str
+    runtime_filesystem: str
 
 
 def _package_hashes(record: str) -> dict[str, str]:
@@ -118,7 +135,7 @@ def read_installed_identity() -> InstalledIdentityV1:
     )
 
 
-def read_managed_installation() -> ManagedInstallationV1:
+def read_managed_installation() -> ManagedInstallationV1 | ManagedInstallationV2:
     """Verify the installed backend payload and loaded managed runtime together."""
     distribution, hashes = _installed_package()
     try:
@@ -148,9 +165,21 @@ def read_managed_installation() -> ManagedInstallationV1:
             "The installed JudgmentLLM payload failed verification. "
             "Install the reviewed offline wheel bundle in a fresh environment.",
         ) from None
+    payload = semantic_digest("judgmentllm-wheel-payload-v1", hashes)
+    if isinstance(runtime, CompatibleAuthorityRuntime):
+        return ManagedInstallationV2(
+            package_version=__version__,
+            package_payload_sha256=payload,
+            managed_runtime_profile_id=runtime.profile_id,
+            runtime_platform=runtime.platform,
+            runtime_architecture=runtime.policy.architecture,
+            runtime_python_version=runtime.python_version,
+            runtime_sqlite_version=runtime.sqlite_version,
+            runtime_filesystem=runtime.policy.filesystem,
+        )
     return ManagedInstallationV1(
         package_version=__version__,
-        package_payload_sha256=semantic_digest("judgmentllm-wheel-payload-v1", hashes),
+        package_payload_sha256=payload,
         managed_runtime_profile_id=runtime.profile_id,
         runtime_archive_sha256=runtime.archive_sha256,
         runtime_platform=runtime.platform,

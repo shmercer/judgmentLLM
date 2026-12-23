@@ -596,7 +596,10 @@ def original_job_page(
     offset: int,
 ) -> tuple[tuple[AnthropicOriginalJobV1, ...], int]:
     """Verify the whole directory but retain only one page and its aggregate."""
-    if manifest.cache_policy_version == 3:
+    if manifest.cache_policy_version == 3 and (
+        manifest.ordinary_partition is None
+        or manifest.ordinary_partition.original_admission != "provider_capacity"
+    ):
         # The unqualified explicit-cache run has a sealed schedule but no
         # authority to issue a create. Inspect its original plan without
         # acquiring a sender or deriving ordinary wave authority.

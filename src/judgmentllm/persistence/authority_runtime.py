@@ -1,4 +1,4 @@
-"""Runtime allowlist for managed execution authority. Historical readers are separate."""
+"""Vetted runtime contracts for active managed execution and the exact fallback."""
 
 from __future__ import annotations
 
@@ -50,6 +50,54 @@ class AuthorityRuntime:
         return semantic_digest("managed-runtime-v1", asdict(self))
 
 
+@dataclass(frozen=True)
+class _RuntimePolicy:
+    platform: str
+    architecture: str
+    filesystem: str
+    minimum_python: tuple[int, int, int]
+    maximum_python: tuple[int, int, int]
+    minimum_sqlite: tuple[int, int, int]
+    maximum_sqlite: tuple[int, int, int]
+
+
+@dataclass(frozen=True)
+class CompatibleAuthorityRuntime:
+    """Loaded runtime evidence for a natively vetted compatibility policy."""
+
+    policy: _RuntimePolicy
+    python_version: str
+    sqlite_version: str
+    vfs: str = "unix"
+
+    @property
+    def platform(self) -> str:
+        return self.policy.platform
+
+    @property
+    def profile_id(self) -> str:
+        policy = self.policy
+        settings = {
+            "platform": policy.platform,
+            "architecture": policy.architecture,
+            "filesystem": policy.filesystem,
+            "minimum_python": list(policy.minimum_python),
+            "maximum_python": list(policy.maximum_python),
+            "minimum_sqlite": list(policy.minimum_sqlite),
+            "maximum_sqlite": list(policy.maximum_sqlite),
+        }
+        return semantic_digest("managed-runtime-compatibility-v1", settings)
+
+
+# Vetted against the exact fallback on local native ext4. Later minor series
+# and new native platforms require their own equivalence evidence.
+_COMPATIBLE_PROFILES = {
+    ("linux", "x86_64"): _RuntimePolicy(
+        "linux", "x86_64", "ext4", (3, 12, 15), (3, 13, 0), (3, 53, 1), (3, 54, 0)
+    ),
+}
+
+
 # Astral python-build-standalone release 20261211, x86-64 install_only.
 # New entries require the native managed-WAL requalification suite.
 _PROFILES = {
@@ -82,9 +130,12 @@ _PROFILES = {
     ),
 }
 _INSTALL = (
-    "Managed run storage requires the qualified JudgmentLLM installation "
-    "with CPython 3.12.16 and SQLite 3.55.0 on a supported x86-64 system."
+    "This runtime is outside JudgmentLLM's qualified managed storage support. "
+    "See the supported local installation instructions or install the qualified "
+    "CPython 3.12.16 and SQLite 3.55.0 fallback for your platform."
 )
+_EXACT_PYTHON = (3, 12, 16)
+_EXACT_SQLITE = (3, 55, 0)
 
 
 class _ConnectionControls(Protocol):
@@ -96,7 +147,9 @@ def configure_connection_controls(connection: sqlite3.Connection) -> None:
     controls = cast(_ConnectionControls, connection)
     for name, enabled in _CONTROL_SETTINGS:
         flag = getattr(sqlite3, name, None)
-        if not isinstance(flag, int):
+        if not isinstance(flag, int) or not (
+            hasattr(connection, "setconfig") and hasattr(connection, "getconfig")
+        ):
             raise AuthorityRuntimeError(_INSTALL)
         controls.setconfig(flag, enabled)
         if controls.getconfig(flag) is not enabled:
@@ -157,15 +210,13 @@ def _windows_module_path(name: str | None) -> Path:
     return Path(path.value)
 
 
-@cache
-def require_authority_runtime() -> AuthorityRuntime:
-    """Verify the loaded stock build once, before any active database is opened."""
+def _require_exact_runtime() -> AuthorityRuntime:
     profile = _PROFILES.get(sys.platform)
     if (
         profile is None
         or not _native_x86_64()
         or sys.implementation.name != "cpython"
-        or sys.version_info[:3] != (3, 12, 16)
+        or sys.version_info[:3] != _EXACT_PYTHON
         or sqlite3.sqlite_version != "3.55.0"
         or not hasattr(sqlite3.Connection, "setconfig")
     ):
@@ -213,3 +264,53 @@ def require_authority_runtime() -> AuthorityRuntime:
     finally:
         probe.close()
     return profile
+
+
+def _require_compatible_runtime() -> CompatibleAuthorityRuntime:
+    policy = _COMPATIBLE_PROFILES.get((sys.platform, platform.machine().lower()))
+    python = sys.version_info[:3]
+    sqlite = sqlite3.sqlite_version_info
+    if (
+        policy is None
+        or sys.implementation.name != "cpython"
+        or sys.version_info.releaselevel != "final"
+        or not policy.minimum_python <= python < policy.maximum_python
+        or not policy.minimum_sqlite <= sqlite < policy.maximum_sqlite
+        or sqlite3.sqlite_version != ".".join(map(str, sqlite))
+        or sqlite3.threadsafety != 3
+    ):
+        raise AuthorityRuntimeError(_INSTALL)
+    if sys.platform == "linux" and platform.libc_ver()[0] != "glibc":
+        raise AuthorityRuntimeError(_INSTALL)
+    try:
+        probe = sqlite3.connect("file:managed-runtime?mode=memory&vfs=unix", uri=True)
+        try:
+            configure_connection_controls(probe)
+            options = {row[0] for row in probe.execute("PRAGMA compile_options")}
+            if options & {
+                "OMIT_WAL",
+                "OMIT_AUTHORIZATION",
+                "OMIT_FOREIGN_KEY",
+                "OMIT_TRIGGER",
+            }:
+                raise AuthorityRuntimeError(
+                    "SQLite lacks required managed storage features."
+                )
+        finally:
+            probe.close()
+    except sqlite3.Error as exc:
+        raise AuthorityRuntimeError(_INSTALL) from exc
+    return CompatibleAuthorityRuntime(
+        policy, platform.python_version(), sqlite3.sqlite_version
+    )
+
+
+@cache
+def require_authority_runtime() -> AuthorityRuntime | CompatibleAuthorityRuntime:
+    """Verify the loaded runtime before contacting any active database."""
+    if (
+        sys.version_info[:3] == _EXACT_PYTHON
+        and sqlite3.sqlite_version_info == _EXACT_SQLITE
+    ):
+        return _require_exact_runtime()
+    return _require_compatible_runtime()

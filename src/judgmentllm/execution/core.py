@@ -24,6 +24,7 @@ from judgmentllm._bulk_dispatch import (
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.decisions.transport import PreparedDecisionsRequestV2
+from judgmentllm.execution.gemini_cache import GeminiCacheUnresolved
 from judgmentllm.execution.retry import DEFAULT_RETRY_POLICY, RetryPolicy
 from judgmentllm.execution.session import ExecutionSession as _Session
 from judgmentllm.execution.session import ExecutionWork as _Work
@@ -32,6 +33,7 @@ from judgmentllm.persistence.decisions_account import (
     OpenAIDecisionsAccountProofV1,
     recording_decisions_account,
 )
+from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import (
     ExecutionModel,
     ExecutionSummary,
@@ -57,6 +59,7 @@ from judgmentllm.providers.protocol import (
 
 if TYPE_CHECKING:
     from judgmentllm._live_progress import LiveProgressReporter
+    from judgmentllm.providers.gemini import GeminiNamedDispatch
 
 
 @dataclass
@@ -294,7 +297,16 @@ async def execute_run(
             await drain_pending(asyncio.create_task(bulk.drain()))
             bulk_drained = True
 
-    async def submit(session: _Session, work: _Work) -> ProviderAcknowledgment:
+    from judgmentllm.gemini_types import PreparedRequestV6
+    from judgmentllm.providers.gemini import (
+        GeminiAdapter,
+        GeminiNamedDispatch,
+        presenting_gemini_cache,
+    )
+
+    async def submit(
+        session: _Session, work: _Work, cached: GeminiNamedDispatch | None = None
+    ) -> ProviderAcknowledgment:
         send = partial(
             adapter.submit,
             work.prepared,
@@ -302,7 +314,8 @@ async def execute_run(
             correlation_id=work.correlation_id,
         )
         if not isinstance(work.prepared, PreparedDecisionsRequestV2):
-            return await send()
+            with presenting_gemini_cache(cached):
+                return await send()
         assert session.prepared is not None
 
         async def record(
@@ -317,12 +330,15 @@ async def execute_run(
             return await send()
 
     async def submit_bulk(
-        session: _Session, permit: BulkPermit, retained: _CancellationWork
+        session: _Session,
+        permit: BulkPermit,
+        retained: _CancellationWork,
+        cached: GeminiNamedDispatch | None,
     ) -> ProviderAcknowledgment:
         work = retained.work
         with presenting(permit):
             permit.owner.require_open()
-            flight = asyncio.create_task(submit(session, work))
+            flight = asyncio.create_task(submit(session, work, cached))
             try:
                 return await asyncio.shield(flight)
             except asyncio.CancelledError:
@@ -419,6 +435,50 @@ async def execute_run(
                 admitted_requests += 1
             return admitted
 
+        named_cache_gate = asyncio.Lock()
+
+        async def gemini_named_dispatch(work: _Work) -> GeminiNamedDispatch | None:
+            async with named_cache_gate:
+                if stop_new_requests or (
+                    max_new_requests is not None
+                    and admitted_requests >= max_new_requests
+                ):
+                    return None
+                if not isinstance(adapter, GeminiAdapter):
+                    raise IntegrityError(
+                        "Named Gemini caching requires its original provider adapter."
+                    )
+                reserved = await call(session.reserve_gemini_cache, work)
+                if reserved is None:
+                    return None
+                plan, intent, receipt, required = reserved
+                cache = session.gemini_cache()
+                if receipt is None:
+                    try:
+                        ack = await adapter.create_named_cache(plan, intent)
+                    except TransportNotSubmitted:
+                        await call(cache.record_rejection, intent)
+                        raise IntegrityError(
+                            "Gemini declined the cache create. Original scoring stays untouched."
+                        ) from None
+                    except SubmissionUncertain:
+                        raise GeminiCacheUnresolved(
+                            "Gemini cache creation is unresolved. Possible charges remain."
+                        ) from None
+                    receipt = await call(
+                        cache.record_acceptance, intent, ack, required_seconds=required
+                    )
+                payload, binding = await call(
+                    cache.seal_dispatch,
+                    plan,
+                    work.prepared.payload,
+                    intent,
+                    receipt,
+                    dispatch_sha256=bytes_digest(work.submission_id.encode("utf-8")),
+                    max_request_bytes=20_000_000,
+                )
+                return GeminiNamedDispatch(binding, receipt, plan.suffix, payload)
+
         def process_result(work: _Work, response: ProviderResponse) -> None:
             nonlocal stop_new_requests
             results = session.process(work, response)
@@ -470,6 +530,12 @@ async def execute_run(
         async def worker() -> None:
             nonlocal stop_new_requests
             while (work := await pending.get()) is not None:
+                cached = None
+                if (
+                    isinstance(work.prepared, PreparedRequestV6)
+                    and work.prepared.named_cache_prefix is not None
+                ):
+                    cached = await gemini_named_dispatch(work)
                 retained = (
                     _CancellationWork(work)
                     if resumable_interrupt
@@ -502,10 +568,10 @@ async def execute_run(
                             assert retained is not None
                             permit = admitted
                             acknowledgment = await submit_bulk(
-                                session, permit, retained
+                                session, permit, retained, cached
                             )
                         else:
-                            acknowledgment = await submit(session, work)
+                            acknowledgment = await submit(session, work, cached)
                         if retained is not None:
                             retained.acknowledgment = acknowledgment
                             retained.invoked = True

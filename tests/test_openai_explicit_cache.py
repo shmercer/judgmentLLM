@@ -300,8 +300,6 @@ def _sdk_fixture(
 
     monkeypatch.setattr(openai, "_resolve_credentials", _synthetic_credentials)
     monkeypatch.setattr(_auth, "_resolve_credentials", _synthetic_credentials)
-    # Tests alone can exercise the exact SDK boundary while the shipped deny is intact.
-    monkeypatch.setattr(openai, "_require_explicit_cache_authority", lambda: None)
     return sdk_calls
 
 
@@ -926,14 +924,16 @@ def test_wire_rejects_damaged_cache_layout_and_scope(tmp_path: Path) -> None:
             with pytest.raises(ValueError):
                 TransportCommitmentV2.model_validate(damaged)
 
-        with pytest.raises(ValueError, match="requires exact Luna Responses"):
+        with pytest.raises(ValueError, match="requires OpenAI Responses SDK"):
             validate_openai_explicit_scope(
                 receipt.scope.model_copy(update={"sdk_version": "3.42.0"})
             )
 
         spec = prepared.spec
         assert isinstance(spec, RunSpecV3) and spec.prompt.cache_breakpoints is not None
-        with pytest.raises(PreparationError, match="requires the OpenAI transport"):
+        with pytest.raises(
+            PreparationError, match="unsupported for this live transport"
+        ):
             prepare_run(
                 spec,
                 store=tmp_path / "foreign-context",
@@ -946,7 +946,7 @@ def test_wire_rejects_damaged_cache_layout_and_scope(tmp_path: Path) -> None:
                 {
                     **dict(prepared.manifest),
                     "execution": spec.execution.model_copy(
-                        update={"mode": "bulk_live"}
+                        update={"mode": "batch_native"}
                     ),
                 }
             )
@@ -973,12 +973,10 @@ def test_wire_rejects_damaged_cache_layout_and_scope(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "setting, value",
     [
-        ("model", "gpt-6.1-terra"),
         ("provider", "anthropic"),
         ("provider", "gemini"),
         ("endpoint", "chat.completions"),
         ("endpoint", "decisions"),
-        ("execution.mode", "bulk_live"),
         ("execution.mode", "batch_native"),
         ("execution.tier", "flex"),
         ("prompt.structured_output", "auto"),
@@ -992,7 +990,7 @@ def test_wire_rejects_damaged_cache_layout_and_scope(tmp_path: Path) -> None:
         ("execution.cache_policy", "auto"),
     ],
 )
-def test_outside_exact_tuple_fails_preflight(
+def test_unsupported_explicit_cache_controls_fail_preflight(
     tmp_path: Path, setting: str, value: Any
 ) -> None:
     config = _config(tmp_path)
@@ -1065,7 +1063,7 @@ def test_unsafe_structures_fail_before_required_seal(
         assert result.stderr == "Error: Explicit cache preview could not be prepared.\n"
 
 
-def test_installed_sdk_mismatch_and_actual_authority_deny(
+def test_installed_sdk_mismatch_and_missing_execution_credential(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from judgmentllm import planning
@@ -1079,6 +1077,12 @@ def test_installed_sdk_mismatch_and_actual_authority_deny(
         bad_sdk.setattr(planning, "version", wrong_sdk)
         _cli(["validate", "--config", str(config)], expected=2)
     _cli(["plan", "--config", str(config)])
+
+    def missing_credential(_provider: str) -> Any:
+        raise ValueError("No configured synthetic credential")
+
+    monkeypatch.setattr(openai, "_resolve_credentials", missing_credential)
+    monkeypatch.setattr(_auth, "_resolve_credentials", missing_credential)
     no_store = tmp_path / "no-store"
     _cli(["run", "--config", str(config), "--store", str(no_store)], expected=2)
     assert not no_store.exists()
@@ -1097,7 +1101,7 @@ def test_installed_sdk_mismatch_and_actual_authority_deny(
     args = ["resume", "--run", _RUN_ID, "--config", str(config), "--store", str(store)]
     _cli(args, expected=2)
     status = lifecycle.get_run(_RUN_ID, store=store)
-    assert status.attempts == 2 and status.run_status == "submitted"
+    assert status.attempts == 2 and not status.executor_active
     assert status.unresolved_submissions == 0
 
 
@@ -1290,7 +1294,7 @@ def test_failed_changed_subset_leaves_no_new_intent(
 
 
 @pytest.mark.asyncio
-async def test_sdk_final_transport_guard_denies_explicit_send(
+async def test_sdk_transport_rejects_changed_explicit_send(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _prepare(_config(tmp_path), tmp_path / "run") as prepared:
@@ -1300,53 +1304,33 @@ async def test_sdk_final_transport_guard_denies_explicit_send(
     )
     identity = wire.transport_commitment.identity
     try:
-        with pytest.raises(
-            openai.OpenAIConfigurationError, match="execution.cache_policy"
-        ):
+        with pytest.raises(openai.ProviderIntegrityError, match="invocation identity"):
             await adapter.submit(
                 wire,
-                submission_id=identity.submission_id,
+                submission_id="different-submission",
                 correlation_id=identity.correlation_id,
             )
         assert adapter._client is None
 
         monkeypatch.setattr(openai, "_resolve_credentials", _synthetic_credentials)
         monkeypatch.setattr(_auth, "_resolve_credentials", _synthetic_credentials)
-        # Exercise the SDK transport directly, leaving the real deny installed.
+        # Exercise the SDK transport directly with a changed sealed request.
         client = await adapter._execution_client()
         state: dict[str, Any] = {"invoked": False}
         invoking = openai._INVOKING.set(wire)
         invocation_state = openai._INVOCATION_STATE.set(state)
         try:
+            body = json.loads(wire.payload)
+            body["model"] = "different-model"
             with pytest.raises(
-                openai.OpenAIConfigurationError, match="execution.cache_policy"
+                openai.ProviderIntegrityError, match="SDK request bytes"
             ):
-                await client.responses.with_raw_response.create(
-                    **json.loads(wire.payload)
-                )
+                await client.responses.with_raw_response.create(**body)
         finally:
             openai._INVOCATION_STATE.reset(invocation_state)
             openai._INVOKING.reset(invoking)
         assert state == {"invoked": False} and adapter.actual_call_count == 0
 
-        deny = openai._require_explicit_cache_authority
-
-        def allow_only_before_serialization() -> None:
-            if openai._INVOKING.get() is not None:
-                deny()
-
-        monkeypatch.setattr(
-            openai, "_require_explicit_cache_authority", allow_only_before_serialization
-        )
-        with pytest.raises(
-            openai.OpenAIConfigurationError, match="execution.cache_policy"
-        ):
-            await adapter.submit(
-                wire,
-                submission_id=identity.submission_id,
-                correlation_id=identity.correlation_id,
-            )
-        assert adapter.actual_call_count == 0
     finally:
         await adapter.aclose()
 
@@ -1388,7 +1372,6 @@ def test_compiled_cold_warm_off_sdk_bytes_and_physical_usage(tmp_path: Path) -> 
     )
     from judgmentllm.providers.evidence import prepare_evidence
 
-    deny = openai._require_explicit_cache_authority
     parser = openai.OpenAIAdapter("responses", "gpt-6-luna")
     store = tmp_path / "explicit"
     off_store = tmp_path / "off"
@@ -1673,9 +1656,6 @@ def test_compiled_cold_warm_off_sdk_bytes_and_physical_usage(tmp_path: Path) -> 
             asyncio.run(exercise())
             assert seen == [wire.payload for _, wire, _, _ in rows]
             assert openai._resolve_credentials is _forbidden
-            assert openai._require_explicit_cache_authority is deny
-            with pytest.raises(openai.OpenAIConfigurationError):
-                deny()
             assert parser.actual_call_count == 0 and parser._client is None
 
     usage: list[ProviderUsage] = []

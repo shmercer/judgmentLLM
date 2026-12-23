@@ -217,13 +217,15 @@ def validate_service_support(
     *,
     strict: bool,
     qualification: bool,
+    provider_entitlement: bool = False,
 ) -> None:
-    """Unknown tier entitlement cannot pass strict ordinary submission preflight."""
+    """Keep legacy evidence gates where the caller cannot project ordinary tier intent."""
     if (
         policy is not None
         and policy.tier != "standard"
         and strict
         and not qualification
+        and not provider_entitlement
         and not qualified_service(policy, scopes)
     ):
         raise ValueError("execution.tier requires reviewed exact-account/tier evidence")

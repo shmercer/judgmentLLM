@@ -26,6 +26,7 @@ from judgmentllm.persistence._authority_io import (
 )
 from judgmentllm.persistence.authority_runtime import (
     AuthorityRuntime,
+    CompatibleAuthorityRuntime,
     configure_connection_controls,
     require_authority_runtime,
 )
@@ -233,7 +234,9 @@ class ManagedCatalog:
         self._database = self.root / _DATABASE
 
     def _connect(
-        self, runtime: AuthorityRuntime, mode: ConnectionMode
+        self,
+        runtime: AuthorityRuntime | CompatibleAuthorityRuntime,
+        mode: ConnectionMode,
     ) -> sqlite3.Connection:
         connection = sqlite3.connect(
             self._database.as_uri() + f"?mode={mode}&vfs={runtime.vfs}",

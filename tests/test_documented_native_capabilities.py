@@ -1,5 +1,6 @@
 """Ordinary transport admission for reusable native scientific schemas."""
 
+import json
 from pathlib import Path
 from types import ModuleType
 from typing import Literal
@@ -141,5 +142,8 @@ def test_ordinary_native_admission_reuses_route_for_new_content(
         prepare()
     spec.account_scope = None
     spec.generation = GenerationSpec(top_p=0.8, max_output_tokens=2048)
-    with pytest.raises((TransportIntegrityError, NativeExecutionScopeUnavailable)):
-        prepare()
+    if provider == "gemini":
+        assert json.loads(prepare().payload)["generationConfig"]["topP"] == 0.8
+    else:
+        with pytest.raises((TransportIntegrityError, NativeExecutionScopeUnavailable)):
+            prepare()

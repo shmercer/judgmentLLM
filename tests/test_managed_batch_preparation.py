@@ -368,6 +368,7 @@ def test_managed_explicit_cache_prepares_and_reopens_without_dispatch(
         )
         assert manifest.cache_policy_version == 3
         assert manifest.ordinary_partition is not None
+        assert manifest.ordinary_partition.original_admission == "provider_capacity"
         assert manifest.batch_shard_count == 2
         for _, (member,) in iter_verified_batch_shards(repository, manifest):
             payload = json.loads(
@@ -382,7 +383,5 @@ def test_managed_explicit_cache_prepares_and_reopens_without_dispatch(
                 marker = "cache_control"
             assert all(marker in block for block in content[:-1])
             assert marker not in content[-1]
-    with pytest.raises(LifecycleError, match="original.*scope|separate qualification"):
-        submit_batch("explicit", store=catalog.root)
     with authority_repository(catalog, read_only=True) as repository:
         assert tuple(repository.iter_submissions("explicit")) == ()

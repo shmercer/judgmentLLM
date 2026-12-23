@@ -1,7 +1,10 @@
 # Prompt caching
 
 New rubric and comparative-judgment runs default to `execution.cache_policy: off`.
-The explicit option has an offline candidate for semantic breakpoints.
+The explicit option uses semantic breakpoints on supported native OpenAI
+Responses and Anthropic Messages requests. Gemini Developer GenerateContent
+uses a run-owned named cache at one semantic boundary per request. The
+ordinary public commands use configured credentials and execution intent.
 [Issue #57](https://github.com/shmercer/judgmentllm/issues/57)
 
 The [study qualification specification](study-qualification.md#prompt-caching-qualification)
@@ -16,7 +19,7 @@ execution:
 
 | Provider | Meaning of OFF for a new run |
 |---|---|
-| OpenAI Responses / Chat Completions | Commit and serialize `prompt_cache_options: {"mode":"explicit"}` with no `prompt_cache_breakpoint`. Only the exact `gpt-6-luna` and `gpt-6.1-terra` routes with OpenAI SDK 3.42.1 are currently covered. Unsupported models/endpoints and missing or different installed SDKs fail shared, credential-free preflight before a run identity is created. |
+| OpenAI Responses / Chat Completions | Commit and serialize `prompt_cache_options: {"mode":"explicit"}` with no `prompt_cache_breakpoint`. The adapter validates the endpoint and SDK wire contract. Exact model identifiers reach the provider, which can reject unsupported settings or unavailable identifiers. |
 | Anthropic Messages | Omit `cache_control`; no application-requested cache writes. |
 | Gemini Developer | Omit explicit `cached_content`. Provider-managed implicit caching cannot be disabled; preflight reports this limitation as a warning, including in strict mode. |
 | Vertex | Omit application-managed cache controls; this change establishes no provider-level disable guarantee. |
@@ -48,14 +51,15 @@ usage semantics 2; read counters retain their documented parent overlap. Zero
 stays zero, missing stays null, and neither counts nor costs are inferred.
 Assessment/result schemas and normalized CSV/R columns remain unchanged.
 
-## Explicit caching offline candidate
+## Explicit semantic breakpoints
 
-Use RunSpec V3 with exact OpenAI `gpt-6-luna`, Responses, installed
-`openai==3.42.1`, ordinary live mode, Standard service and native structured
-output. `validate`, `plan` and `templates preview` can compile this scope.
-Provider submission is blocked pending separately authorized qualification.
-Managed bulk-live (PR #69), Decisions, other tiers and other
-providers are outside this scope.
+Use RunSpec V3 and `prompt.cache_breakpoints` on a supported Responses or
+Messages native structured-output route. `validate`, `plan` and previews
+compile original intent offline. On Messages, `prompt.anthropic_cache_ttl`
+selects `5m` or `1h`, with `5m` as the default. Batch execution uses ordinary
+managed prepare, submit and collect with the original job identity. Older
+offline-only preparations retain their inspection scope. Provider-reported
+cache use, actual charge evidence and study qualification remain distinct.
 
 ```yaml
 schema_version: 3
@@ -96,8 +100,9 @@ qualification. [OpenAI prompt caching guide](https://developers.openai.com/api/d
 
 ### OpenAI Responses native Batch preparation
 
-RunSpec V3 supports offline explicit-cache preparation on exact
-`gpt-6-luna` and `gpt-6.1-terra` Responses with OpenAI SDK 3.42.1.
+RunSpec V3 supports explicit-cache preparation on compatible Responses
+models with the adopted OpenAI SDK. An ordinary managed run can submit the
+sealed Batch and collect its original jobs.
 Use `execution.mode: batch_native`, `execution.cache_policy: explicit`,
 `prompt.structured_output: native`, and
 `prompt.native_mechanism: openai.responses.text.format`. Omit the requested
@@ -118,7 +123,8 @@ prompt:
 native output schema and concatenated prompt match OFF. The 1,024 visible-token
 minimum is a cache eligibility check. An unavailable or short local estimate
 does not establish a hit or invalidate an otherwise admissible request.
-Revision-3 remote controls require separate exact-route qualification.
+Study evidence and provider-reported cache activity are recorded separately
+from ordinary Batch admission.
 
 Across two synthetic essays per condition on both models, the grouped #39
 fixture shares a 7,042-byte marked prefix for scores only and a 7,319-byte
@@ -128,7 +134,7 @@ eligibility, cache activity and economics require separate evidence.
 
 ### Anthropic Messages native Batch preparation
 
-Use `claude-haiku-5-5` or `claude-sonnet-5-5` on Messages with
+Use a compatible model on Messages with
 `execution.mode: batch_native`, `execution.cache_policy: explicit`,
 `prompt.structured_output: native`, and
 `prompt.native_mechanism: anthropic.messages.output_config.format`. The exact
@@ -165,9 +171,56 @@ conclusion is the same for a single write. Compare actual write frequency
 as well as reads. One hour can beat five minutes when a wider processing
 window prevents at least one otherwise full rewrite per one-hour write in
 this simplified case. Use reported usage and exact tier and prompt-length
-rates to estimate actual costs. The SDK tests establish only offline
-serialization. Explicit Batch activity remains gated.
+rates to estimate costs. The offline SDK tests cover serialization and
+original-job recovery. Provider usage establishes actual cache activity.
 [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing#batch-processing)
+
+### Gemini Developer named caches
+
+Use an original-only saved RunSpec V3, `execution.cache_policy: explicit`,
+native GenerateContent, and one protected `prompt.cache_breakpoints`
+boundary per request. Each distinct compatible prefix belongs to the saved
+run and can serve more than one request or eligible original Batch job. The
+prepared preview seals the full original prompt and identifies the reusable
+prefix by digest and byte length. After a verified create acknowledgment,
+the runner seals the exact suffix and bound transport bytes before sending a
+request or uploading a Batch file. Prefix and suffix keep their original order.
+
+Use `prompt.gemini_cache_ttl_seconds` to set the requested resource lifetime.
+The live default is one hour. The Batch default is 26 hours, with at least
+25 hours remaining at new managed upload and job creation. The provider
+documents a 24-hour Batch turnaround target with variable actual timing.
+The margin is an admission policy and needs representative provider evidence.
+An insufficient margin stops new dispatch while the resource is still live.
+A conclusively expired generation can be replaced for eligible untouched
+work in the saved run. An accepted Batch file or job retains its exact binding.
+If an accepted file reaches its cutoff before job creation, the shard stays
+held with that original file. Cache expiry alone does not authorize another
+upload or a scientific retry.
+[Context caching guide](https://aistudio.google.com/docs/caching) ·
+[Batch guide](https://aistudio.google.com/docs/batch-api) ·
+[Batch request reference](https://aistudio.google.com/api-reference/batch-api/batch-generate-content)
+
+Set optional `prompt.gemini_cache_max_creates` to cap resource creation intents
+across every cohort and generation in the saved run. An uncertain or rejected
+create consumes a slot. A usable generation remains reusable when the limit
+has been reached. This limit bounds chargeable creation opportunities. The
+provider's invoice determines actual currency charges. The cached prefix
+must satisfy the selected model's provider minimum. Provider rejection leaves
+original scoring untouched. The compiler keeps the selected prefix intact.
+Ordinary Gemini Developer GenerateContent can compile a compatible model
+identifier without a study qualification entry. Documented implicit-only models
+fail local explicit-cache validation.
+
+A missing original creation acknowledgment places the affected cohort on
+hold with a possible unknown charge. Inspect the saved run's status in R or
+via the CLI. Listing resources, reading metadata, and matching name, model
+or token count cannot establish exact cached bytes or resolve this hold.
+Usage reports count each confirmed resource once and keep the observed prefix
+tokens, estimated storage token-seconds and actual charges as separate fields.
+Apply the effective rate for the exact model and date when estimating charges.
+The published Gemini 3.8 Flash rates change on January 1, 2027.
+[Pricing](https://aistudio.google.com/docs/pricing)
 
 ### Exact prepared preview and privacy
 
@@ -207,9 +260,9 @@ provider's use of reusable content.
 
 | Model and exact endpoint | Applicable study conditions | Explicit cache disposition |
 | --- | --- | --- |
-| `gpt-6-luna` and `gpt-6.1-terra` · Responses native Batch | Grouped and independent rubric, eligible selected traits and exemplars, score and explanation orders, independent native winner-only comparisons | Implemented for offline preparation on these exact routes. Confirm each proposed study prefix, schema, settings, and expected reuse before approval. No accepted cache-on Batch study witness. |
-| `claude-haiku-5-5` and `claude-sonnet-5-5` · Messages native Batch | Same task families within the existing provider-specific native schema and control scope | Documented explicit cache support. New offline projection with five-minute and one-hour classes. Acceptable study cost and native cache-on outcomes still require exact evidence. |
-| `gemini-3.8-flash` and `gemini-3.5-flash-lite` · Developer native Batch | Grouped score and explanation first. Independent and comparative prefixes need their own eligibility and cost evaluation. | Named-resource caching is documented. Exact resource token floors, prompt framing, lifetime and study eligibility are unresolved. Resource implementation and activation require separate approval. OFF can still report provider-managed implicit reads. |
+| `gpt-6-luna` and `gpt-6.1-terra` · Responses native Batch | Grouped and independent rubric, eligible selected traits and exemplars, score and explanation orders, independent native winner-only comparisons | Ordinary managed projection and original-job control. A representative cache-on Batch witness remains due. |
+| `claude-haiku-5-5` and `claude-sonnet-5-5` · Messages native Batch | Same task families within the existing provider-specific native schema and control scope | Ordinary five-minute and one-hour controls. Expected reuse and observed cache usage determine cohort economics. |
+| `gemini-3.8-flash` and `gemini-3.5-flash-lite` · Developer native Batch | Grouped score and explanation first. Independent and comparative prefixes need their own eligibility and cost evaluation. | Candidate named-resource lifecycle. The provider enforces model-specific token floors. Batch lifetime, observed cache activity and study economics remain qualification questions. |
 | `gpt-6-luna` · OpenAI Decisions in the approved ordinary and managed modes | Current native direct scoring and comparative study layouts | Ineligible with current prompts. Only shared input can carry an explicit mark. It contains the essay or ordered pair. The stable rubric or criterion lives in questions, outside the reusable prefix and token calculation. |
 | `gemini-decision-1` · Gemini Decisions and `jev-1.14.0` · TypeSafe Jev Decisions | Approved native Decisions modes and shapes | No verified explicit request control in the exact route. Preserve existing requests and provider-reported usage where available. |
 
@@ -220,13 +273,13 @@ UTF-8 byte measurements for score-only and explanation prefixes. The newer
 OpenAI fixture above measures a different synthetic input. These figures
 do not establish provider-visible token eligibility. Earlier OFF results
 qualify only their observed combinations, and the separate scoped ordinary
-OpenAI live evidence does not qualify native Batch. The gating check for
-the exact requested route remains in force for every public dispatch.
+OpenAI live evidence applies to the live route. Every dispatch verifies the
+prepared route and its requested controls.
 [Study matrix](https://github.com/shmercer/judgmentLLM/issues/112) ·
 [OpenAI Decisions caching](https://developers.openai.com/api/docs/guides/decisions#reuse-shared-input-with-prompt-caching) ·
 [Gemini Batch resource references](https://aistudio.google.com/docs/batch-api#technical-details)
 
-### Scoped transport report and offline verification
+### Historical scoped transport report and offline verification
 
 The owner reported a standalone provider transport smoke on 2026-11-20 for
 requested `gpt-6-luna` / Responses / Standard, in sealed row order 1 → 2 → 8.
@@ -271,12 +324,10 @@ Repeated receipt replay adds no usage fact, and grouped trait membership does
 not multiply physical usage. Invalid usage does not invalidate otherwise valid
 assessment text or authorize another send.
 
-Production explicit caching remains unqualified and denied; OFF remains the
-default. A later enablement decision needs separately reviewed exact returned
-model/served tier, native schema/presentation and requested controls, SDK
-integration and usage evidence, plus scoped authority and negative gate tests.
-The existing qualification context rejects explicit revision 3. This report
-does not authorize changing that boundary, promoting a registry or making a call.
+This historical experiment kept explicit revision-3 execution denied. The
+ordinary paths described above have independent control and recovery tests.
+Study qualification still requires representative provider observations for
+the intended route and use.
 
 ### Advisory prefix estimates
 

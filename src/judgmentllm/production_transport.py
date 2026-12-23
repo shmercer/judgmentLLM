@@ -19,7 +19,6 @@ from pydantic import Field, field_validator, model_validator
 from judgmentllm.cache_policy import (
     OPENAI_CACHE_MECHANISM,
     OPENAI_CACHE_TTL,
-    OPENAI_EXPLICIT_BATCH_ROUTES,
     CacheAnchor,
     CacheBreakpoint,
     CachePolicyVersion,
@@ -553,11 +552,10 @@ class OutputCommitmentV4(_TransportModel):
         if self.cache_policy_version == 3:
             batch = False
             model = self.scope.model
-            if (
-                self.scope.provider,
-                self.scope.endpoint,
-                model,
-            ) in OPENAI_EXPLICIT_BATCH_ROUTES and model is not None:
+            if (self.scope.provider, self.scope.endpoint) == (
+                "openai",
+                "responses",
+            ) and model is not None:
                 from judgmentllm.batch_models import OpenAIBatchContextV1
                 from judgmentllm.openai_batch_transport import (
                     native_responses_authority,
@@ -570,7 +568,7 @@ class OutputCommitmentV4(_TransportModel):
                 batch = (
                     self.context_sha256 == self.selection.authority_sha256 == authority
                 )
-            validate_openai_explicit_scope(self.scope, batch=batch)
+            validate_openai_explicit_scope(self.scope)
             if (
                 self.contract.presentation_version != 2
                 or self.selection.mechanism != OPENAI_CACHE_MECHANISM
@@ -666,6 +664,7 @@ def _build_output_commitment_v4(
         strict=spec.strict_capabilities,
         qualification="qualification" in context.kind
         or context.kind.endswith("-study-candidate-v1"),
+        provider_entitlement=context.kind == "openai-production-v1",
     )
     contract = _contract(
         spec,
@@ -898,8 +897,7 @@ class TransportCommitmentV2(_TransportModel):
         if self.explicit_cache is not None:
             validate_openai_explicit_scope(self.scope)
             if (
-                self.bulk_live
-                or self.presentation_version != 2
+                self.presentation_version != 2
                 or self.context_kind != "openai-production-v1"
                 or self.mechanism != OPENAI_CACHE_MECHANISM
                 or self.selection.policy != "native"
@@ -1121,7 +1119,7 @@ def cache_candidate_capabilities(
         ),
     )
     return CapabilityProfile(
-        modes=("live",),
+        modes=("live", "bulk_live"),
         grouped=True,
         explanations=True,
         ties=True,

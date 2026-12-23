@@ -11,7 +11,7 @@ import stat
 import sys
 import tempfile
 from collections.abc import Callable, Generator, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from functools import partial
 from io import BytesIO
 from itertools import zip_longest
@@ -1298,6 +1298,11 @@ def _verify_snapshot(
     manifest: ExecutableRunManifestV8,
     *,
     read_object: _ReadCutObject | None = None,
+    read_rows: Callable[
+        [Path, ArtifactIdentity], AbstractContextManager[Iterator[bytes]]
+    ]
+    | None = None,
+    verify_companion: Callable[[Path, ArtifactIdentity], None] | None = None,
 ) -> None:
     if read_object is None:
         raw = _provenance_bytes(directory, receipt)
@@ -1345,43 +1350,60 @@ def _verify_snapshot(
     # and named question evidence. Recheck every immutable companion and link
     # canonical results to the exact projected question and result digest.
     for file in bundle.files[1:]:
-        read_object(directory, file.artifact, _ROWS_LIMIT)
+        if verify_companion is None:
+            read_object(directory, file.artifact, _ROWS_LIMIT)
+        else:
+            verify_companion(directory, file.artifact)
     outcomes: dict[tuple[str, str, str], tuple[str, str]] = {}
     questions = bundle.files[0]
-    for line in BytesIO(read_object(directory, questions.artifact, _ROWS_LIMIT)):
-        question = QuestionProvenanceV1.model_validate_json(line)
-        if question.identity.run_id != receipt.run_id:
-            raise IntegrityError("Decisions snapshot question belongs to another run")
-        if question.status is None and question.normalized_result_sha256 is None:
-            continue
-        key = (
-            question.identity.request_uid,
-            question.identity.attempt_id,
-            question.question.task_id,
-        )
-        if (
-            key in outcomes
-            or question.status is None
-            or question.normalized_result_sha256 is None
-        ):
-            raise IntegrityError("Decisions snapshot question outcome differs")
-        outcomes[key] = (question.status, question.normalized_result_sha256)
+    question_rows = (
+        BytesIO(read_object(directory, questions.artifact, _ROWS_LIMIT))
+        if read_rows is None
+        else read_rows(directory, questions.artifact)
+    )
+    with question_rows as lines:
+        for line in lines:
+            question = QuestionProvenanceV1.model_validate_json(line)
+            if question.identity.run_id != receipt.run_id:
+                raise IntegrityError(
+                    "Decisions snapshot question belongs to another run"
+                )
+            if question.status is None and question.normalized_result_sha256 is None:
+                continue
+            key = (
+                question.identity.request_uid,
+                question.identity.attempt_id,
+                question.question.task_id,
+            )
+            if (
+                key in outcomes
+                or question.status is None
+                or question.normalized_result_sha256 is None
+            ):
+                raise IntegrityError("Decisions snapshot question outcome differs")
+            outcomes[key] = (question.status, question.normalized_result_sha256)
     if len(outcomes) != receipt.result_rows:
         raise IntegrityError("Decisions snapshot result count differs")
     admitted: set[str] = set()
     result_type = RubricResult if manifest.task_kind == "rubric" else PairwiseResult
-    for line in BytesIO(read_object(directory, receipt.results, _ROWS_LIMIT)):
-        result = result_type.model_validate_json(line)
-        key = (result.request_uid, result.attempt_id, result.task_id)
-        if (
-            result.run_id != receipt.run_id
-            or result.manifest_sha256 != receipt.source_manifest_sha256
-            or outcomes.pop(key, None)
-            != (result.status, semantic_digest("normalized-result", result))
-        ):
-            raise IntegrityError("Decisions snapshot result link differs")
-        if result.status == "complete":
-            admitted.add(result.task_id)
+    result_rows = (
+        BytesIO(read_object(directory, receipt.results, _ROWS_LIMIT))
+        if read_rows is None
+        else read_rows(directory, receipt.results)
+    )
+    with result_rows as lines:
+        for line in lines:
+            result = result_type.model_validate_json(line)
+            key = (result.request_uid, result.attempt_id, result.task_id)
+            if (
+                result.run_id != receipt.run_id
+                or result.manifest_sha256 != receipt.source_manifest_sha256
+                or outcomes.pop(key, None)
+                != (result.status, semantic_digest("normalized-result", result))
+            ):
+                raise IntegrityError("Decisions snapshot result link differs")
+            if result.status == "complete":
+                admitted.add(result.task_id)
     if outcomes or len(admitted) != receipt.coverage.admitted_assessments:
         raise IntegrityError("Decisions snapshot scientific coverage differs")
 

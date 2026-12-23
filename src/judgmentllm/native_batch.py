@@ -444,6 +444,10 @@ def _prepare_batch(
             )
         root = discover_store(store, spec)
         managed = directory_uses_authority(root)
+        if spec.provider == "gemini" and spec.cache_policy_version == 3 and not managed:
+            raise ValueError(
+                "Gemini Batch named caching requires an original managed store"
+            )
         if (
             not isinstance(spec, RunSpecV4)
             and spec.execution.batch_capacity is not None
@@ -453,6 +457,7 @@ def _prepare_batch(
                 or spec.provider not in ("openai", "anthropic", "gemini")
                 or spec.prompt.structured_output != "native"
                 or spec.execution.cache_policy != "off"
+                and not (spec.provider == "gemini" and spec.cache_policy_version == 3)
                 or job_targets is not None
                 or (
                     openai_job_options is not None
@@ -495,7 +500,9 @@ def _prepare_batch(
             )
 
             if enable_remote:
-                execution_context(spec)
+                execution_context(
+                    spec, ordinary=managed and gemini_study_capacity is not None
+                )
             else:
                 require_gemini_batch(spec)
             if mock is not None:
@@ -1156,6 +1163,15 @@ def _batch_status(
                     else 1
                 ),
             )
+            cache_usage = None
+            if isinstance(manifest, ExecutableRunManifestV20):
+                from judgmentllm.execution.gemini_cache import gemini_cache_usage
+
+                cache_usage = gemini_cache_usage(repository, identifier)
+                if cache_usage is not None and cache_usage.unresolved_creates:
+                    batch_detail = batch_detail.model_copy(
+                        update={"recovery_required": True}
+                    )
             storage_estimate = (
                 _batch_storage_estimate(
                     repository, identifier, manifest, batch_detail.missing_members
@@ -1391,6 +1407,7 @@ def _batch_status(
             original_jobs=original,
             openai_capacity=openai_capacity,
             gemini_capacity=gemini_capacity,
+            gemini_cache_usage=cache_usage,
             anthropic_capacity=anthropic_capacity,
             provider_pressure=provider_pressure,
             original_progress=original_progress,
@@ -1494,6 +1511,8 @@ async def _control_managed_batch(
                     not isinstance(manifest, ExecutableRunManifestV14)
                     or manifest.ordinary_partition is None
                     or manifest.cache_policy_version == 3
+                    and manifest.ordinary_partition.original_admission
+                    != "provider_capacity"
                 ):
                     raise LifecycleError(
                         "unsupported_capability",
@@ -1667,6 +1686,63 @@ async def _control_managed_gemini_batch(
         return status
 
 
+def _ordinary_managed_gemini_seal(
+    action: str,
+    root: Path,
+    run_id: str,
+    *,
+    explicit_seal: str | None,
+    alternate_scope: tuple[object, ...],
+    excluded: tuple[bool, ...],
+) -> str | None:
+    if explicit_seal is not None:
+        return explicit_seal
+    if (
+        action not in ("submit", "poll", "collect", "wait", "resume")
+        or any(excluded)
+        or any(value is not None for value in alternate_scope)
+    ):
+        return None
+    with status_repository(root) as repository:
+        saved = repository.get_run(run_id)
+        if saved.provider != "gemini":
+            return None
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        if (
+            isinstance(manifest, ExecutableRunManifestV20)
+            and manifest.original_admission == "provider_capacity"
+        ):
+            return saved.manifest_sha256
+    return None
+
+
+def _validate_explicit_gemini_control(
+    action: str,
+    seal: str | None,
+    *,
+    store: str | Path | None,
+    alternate_scope: tuple[object, ...],
+    excluded: tuple[bool, ...],
+) -> None:
+    if seal is None:
+        return
+    _require_sha256(seal, "Gemini Developer manifest")
+    if (
+        store is None
+        or any(excluded)
+        or any(value is not None for value in alternate_scope)
+    ):
+        raise LifecycleError(
+            "validation",
+            "Gemini Developer Batch requires an explicit store and its original sealed settings",
+        )
+    if action not in ("submit", "poll", "collect", "wait", "resume"):
+        raise LifecycleError(
+            "unsupported_capability",
+            "Gemini Developer Batch supports only submit and read recovery",
+        )
+
+
 def _control_budget(
     action: str,
     options: BatchControlOptionsV1 | None,
@@ -1779,35 +1855,22 @@ async def _control(
                 "validation",
                 "Gemini download retry requires batch collect without --wait and the original V19 seal",
             )
-        if gemini_developer_seal is not None:
-            _require_sha256(gemini_developer_seal, "Gemini Developer manifest")
-            if (
-                store is None
-                or any(
-                    value is not None
-                    for value in (
-                        gemini_keyring_seal,
-                        anthropic_study_seal,
-                        openai_study_seal,
-                        openai_keyring_seal,
-                        mock,
-                        retry,
-                        expected_create_proof_sha256,
-                        submit_limits,
-                    )
-                )
-                or use_frozen_snapshot
-                or publish_settled_cut
-            ):
-                raise LifecycleError(
-                    "validation",
-                    "Gemini Developer Batch requires an explicit store and its original sealed settings",
-                )
-            if action not in ("submit", "poll", "collect", "wait", "resume"):
-                raise LifecycleError(
-                    "unsupported_capability",
-                    "Gemini Developer Batch supports only submit and read recovery",
-                )
+        _validate_explicit_gemini_control(
+            action,
+            gemini_developer_seal,
+            store=store,
+            alternate_scope=(
+                gemini_keyring_seal,
+                anthropic_study_seal,
+                openai_study_seal,
+                openai_keyring_seal,
+                mock,
+                retry,
+                expected_create_proof_sha256,
+                submit_limits,
+            ),
+            excluded=(use_frozen_snapshot, publish_settled_cut),
+        )
         if publish_settled_cut and (
             action not in ("collect", "wait")
             or expected_create_proof_sha256 is None
@@ -1890,8 +1953,25 @@ async def _control(
             scheduled,
         )
         if directory_uses_authority(selected_store):
+            configured_gemini = _ordinary_managed_gemini_seal(
+                action,
+                selected_store,
+                str(run_id),
+                explicit_seal=gemini_developer_seal,
+                alternate_scope=(
+                    gemini_vertex_seal,
+                    gemini_keyring_seal,
+                    anthropic_study_seal,
+                    openai_study_seal,
+                    mock,
+                    retry,
+                    expected_create_proof_sha256,
+                    submit_limits,
+                ),
+                excluded=(use_frozen_snapshot, publish_settled_cut, original_only),
+            )
             if (
-                gemini_developer_seal is not None
+                configured_gemini is not None
                 and gemini_vertex_seal is None
                 and not gemini_retry_download
                 and not original_only
@@ -1900,7 +1980,7 @@ async def _control(
                     action,
                     str(run_id),
                     selected_store,
-                    gemini_developer_seal,
+                    configured_gemini,
                     entered,
                     spec=spec,
                     options=options,
@@ -3211,7 +3291,7 @@ async def acollect_batch(
             status = await _control(
                 "wait" if wait else "collect",
                 run_id,
-                collection_entered=entered if reporter is not None else None,
+                collection_entered=entered,
                 **kwargs,
             )
         if (
@@ -3283,7 +3363,7 @@ async def _wait_for_batch(
             study_seconds_remaining,
         )
 
-    first_pass_entry = entered if reporter is not None else None
+    first_pass_entry: float | None = entered
 
     async def collect_pass(
         scheduled: CollectWaitPass, options: BatchControlOptionsV1

@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import ConfigDict, Field, model_validator
 
-from judgmentllm.batch_models import BatchDetailV1
+from judgmentllm.batch_models import BatchDetailV1, GeminiCacheUsageV1
 from judgmentllm.cache_advisory import CacheAdvisoryReport
 from judgmentllm.decisions.records import (
     GEMINI_DECISIONS_CONTEXT_WARNING,
@@ -491,6 +491,9 @@ class RunStatus(ExecutionModel):
     executor_active: bool | None
     recovery_required: bool
     usage: UsageSummary = Field(default_factory=UsageSummary)
+    gemini_cache_usage: GeminiCacheUsageV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     artifacts: ArtifactPaths
     output_selection: SchemaSelectionV2 | None = Field(
         default=None, exclude_if=lambda value: value is None

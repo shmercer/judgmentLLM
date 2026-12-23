@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import os
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
+from io import BufferedReader
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -57,6 +61,7 @@ from judgmentllm.persistence.models import (
     PersistenceError,
 )
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation.freezing import FileSignature
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV8,
     parse_executable_manifest,
@@ -65,7 +70,7 @@ from judgmentllm.preparation.store_identity import PreparationIdentity
 from judgmentllm.storage import StorageWriteError, storage_write
 
 _METADATA_LIMIT = 1_048_576
-_ROWS_LIMIT = 16 * 1024**2
+_ROW_LIMIT = 16 * 1024**2
 _RECEIPT_LIMIT = 16_384
 _BLOCK = 65_536
 _CUT_ID = TypeAdapter(SHA256)
@@ -86,7 +91,9 @@ def _prefix(cut_id: SHA256) -> str:
     return f"decisions-cuts/{cut_id}"
 
 
-def _stream(path: Path, *, maximum: int, length: int | None = None) -> Iterator[bytes]:
+def _stream(
+    path: Path, *, maximum: int | None, length: int | None = None
+) -> Iterator[bytes]:
     with open_regular_file(path, byte_length=length, max_bytes=maximum) as stream:
         while block := stream.read(_BLOCK):
             yield block
@@ -105,7 +112,7 @@ def freeze_decisions_cut(
     catalog: ManagedCatalog,
     run_id: str,
     *,
-    max_companion_bytes: int,
+    max_companion_bytes: int | None = None,
     fault: Callable[[str, str], None] | None = None,
 ) -> FrozenDecisionsCut:
     """Select one scientific cut and commit its canonical provenance rows.
@@ -166,7 +173,7 @@ def freeze_decisions_cut(
                     length=identity.byte_length,
                 ),
                 identity.media_type,
-                max_bytes=max_companion_bytes,
+                max_bytes=identity.byte_length,
                 expected_sha256=identity.sha256,
                 expected_length=identity.byte_length,
             )
@@ -207,7 +214,7 @@ def _regenerate_csv(
     *,
     name: str,
     manifest: ExecutableRunManifestV8,
-    max_bytes: int,
+    max_bytes: int | None,
 ) -> None:
     _, physical_type, _ = _provenance_types(
         manifest, manifest.pair_presentations is not None
@@ -238,17 +245,19 @@ def materialize_decisions_cut(
     cut_id: SHA256,
     output: ArtifactStore,
     *,
-    max_companion_bytes: int,
+    max_companion_bytes: int | None = None,
 ) -> tuple[FrozenDecisionsCut, DecisionsProvenanceManifestV1]:
     """Rebuild the selected bytes from the original catalog in a fresh process."""
     require_separate_output(catalog.root, output.root)
     frozen, bundle, bundle_bytes, source, source_bytes = _collect_cut(
-        catalog, run_id, cut_id, None, max_companion_bytes
+        catalog, run_id, cut_id, None
     )
     manifest = _parse_source_seal(source_bytes)
     companions = {file.name: file.artifact for file in bundle.files}
     companions["results.jsonl"] = frozen.results
-    if any(item.byte_length > max_companion_bytes for item in companions.values()):
+    if max_companion_bytes is not None and any(
+        item.byte_length > max_companion_bytes for item in companions.values()
+    ):
         raise IntegrityError("Decisions artifact exceeds its cut byte limit.")
     output.put_expected_stream((source_bytes,), source, phase=_PUBLICATION_PHASE)
     with storage_write(_PUBLICATION_PHASE, output.root):
@@ -265,7 +274,7 @@ def materialize_decisions_cut(
             ) as scratch,
         ):
             paths = Path(scratch)
-            _collect_cut(catalog, run_id, cut_id, paths, max_companion_bytes)
+            _collect_cut(catalog, run_id, cut_id, paths)
             for name, identity in missing.items():
                 path = paths / name
                 if name.endswith(".csv"):
@@ -306,7 +315,6 @@ def _collect_cut(
     run_id: str,
     cut_id: SHA256,
     paths: Path | None,
-    max_companion_bytes: int,
 ) -> tuple[
     FrozenDecisionsCut, DecisionsProvenanceManifestV1, bytes, ArtifactIdentity, bytes
 ]:
@@ -359,7 +367,7 @@ def _collect_cut(
                         repository.connection,
                         file.artifact,
                         stream,
-                        max_bytes=max_companion_bytes,
+                        max_bytes=file.artifact.byte_length,
                     )
         results_path = paths / "results.jsonl"
         result_count = write_results_jsonl(
@@ -374,6 +382,80 @@ def _collect_cut(
 def _portable_bytes(directory: Path, artifact: ArtifactIdentity, limit: int) -> bytes:
     return ArtifactStore(directory, create=False, bounded_reads=True).read(
         artifact, max_bytes=limit
+    )
+
+
+@contextmanager
+def _checked_portable_stream(
+    directory: Path, artifact: ArtifactIdentity
+) -> Generator[tuple[BufferedReader, Callable[[bytes], None]]]:
+    name = f"objects/{artifact.sha256[:2]}/{artifact.sha256}"
+    if artifact.relative_path != name:
+        raise IntegrityError("Decisions snapshot requires a canonical retained object.")
+    store = ArtifactStore(directory, create=False, bounded_reads=True)
+    path = store.reference_path(name)
+    digest = hashlib.sha256()
+    original = FileSignature.from_stat(path.lstat())
+    with open_regular_file(path, byte_length=artifact.byte_length) as stream:
+        if (
+            not original.inode
+            or FileSignature.from_stat(os.fstat(stream.fileno())) != original
+        ):
+            raise IntegrityError("Decisions snapshot object changed while opening.")
+        yield stream, digest.update
+        if (
+            stream.tell() != artifact.byte_length
+            or stream.read(1)
+            or FileSignature.from_stat(os.fstat(stream.fileno())) != original
+            or FileSignature.from_stat(store.reference_path(name).lstat()) != original
+            or digest.hexdigest() != artifact.sha256
+        ):
+            raise IntegrityError("Decisions snapshot differs from its byte commitment.")
+
+
+@contextmanager
+def _portable_rows(
+    directory: Path, artifact: ArtifactIdentity
+) -> Generator[Iterator[bytes]]:
+    """Check the exact consumed managed JSONL without buffering the companion."""
+    with _checked_portable_stream(directory, artifact) as (stream, update_digest):
+        remaining = artifact.byte_length
+
+        def rows() -> Iterator[bytes]:
+            nonlocal remaining
+            while remaining:
+                line = stream.readline(min(_ROW_LIMIT, remaining) + 1)
+                if not line.endswith(b"\n") or len(line) > min(_ROW_LIMIT, remaining):
+                    raise IntegrityError(
+                        "Decisions snapshot contains an invalid JSONL record."
+                    )
+                remaining -= len(line)
+                update_digest(line)
+                yield line
+
+        yield rows()
+
+
+def _verify_portable_companion(directory: Path, artifact: ArtifactIdentity) -> None:
+    with _checked_portable_stream(directory, artifact) as (stream, update_digest):
+        remaining = artifact.byte_length
+        while chunk := stream.read(min(1024 * 1024, remaining)):
+            update_digest(chunk)
+            remaining -= len(chunk)
+
+
+def _verify_managed_snapshot(
+    directory: Path,
+    receipt: DecisionsHandoffV5,
+    manifest: ExecutableRunManifestV8,
+) -> None:
+    _verify_snapshot(
+        directory,
+        receipt,
+        manifest,
+        read_object=_portable_bytes,
+        read_rows=_portable_rows,
+        verify_companion=_verify_portable_companion,
     )
 
 
@@ -410,18 +492,14 @@ def publish_managed_decisions_handoff(
     """Publish a verified research-only receipt after an immutable authority cut."""
     require_separate_output(catalog.root, destination)
     cut_id = (
-        freeze_decisions_cut(
-            catalog, run_id, max_companion_bytes=_ROWS_LIMIT
-        ).selection.cut_id
+        freeze_decisions_cut(catalog, run_id).selection.cut_id
         if cut_id is None
         else _CUT_ID.validate_python(cut_id)
     )
     try:
         with storage_write(_PUBLICATION_PHASE, destination):
             output = ArtifactStore(destination, bounded_reads=True)
-        frozen, bundle = materialize_decisions_cut(
-            catalog, run_id, cut_id, output, max_companion_bytes=_ROWS_LIMIT
-        )
+        frozen, bundle = materialize_decisions_cut(catalog, run_id, cut_id, output)
         selection = frozen.selection
         receipt = DecisionsHandoffV5(
             run_id=run_id,
@@ -437,7 +515,7 @@ def publish_managed_decisions_handoff(
             coverage=frozen.coverage,
         )
         manifest = _read_portable_seal(output, receipt.source_manifest_sha256)
-        _verify_snapshot(output.root, receipt, manifest, read_object=_portable_bytes)
+        _verify_managed_snapshot(output.root, receipt, manifest)
         raw = canonical_bytes(receipt)
         if len(raw) > _RECEIPT_LIMIT:
             raise IntegrityError("Decisions handoff metadata exceeds its limit.")
@@ -520,5 +598,5 @@ def _verify_portable_handoff(
     ):
         raise IntegrityError("Decisions export receipt differs from its object.")
     manifest = _read_portable_seal(output, receipt.source_manifest_sha256)
-    _verify_snapshot(output.root, receipt, manifest, read_object=_portable_bytes)
+    _verify_managed_snapshot(output.root, receipt, manifest)
     return output.root, receipt

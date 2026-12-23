@@ -111,16 +111,6 @@ def ordinary_partition(
     comparative = is_native_comparative(spec)
     if not comparative and spec.task_kind != "rubric":
         return None
-    if spec.model not in ANTHROPIC_BATCH_NATIVE_MODELS or (
-        spec.model == "claude-haiku-5-5"
-        and not comparative
-        and spec.execution.cache_policy == "off"
-        and (
-            spec.generation.reasoning is not None
-            or spec.prompt.output_order != "together"
-        )
-    ):
-        return None
     if spec.generation.max_output_tokens > (2048 if comparative else 8192):
         return None
     max_requests = targets.max_requests if targets else STUDY_DEFAULT_REQUESTS
@@ -207,10 +197,12 @@ def require_anthropic_batch(
             "Anthropic explicit caching is limited to offline Batch preparation"
         )
     native = spec.prompt.structured_output == "native"
-    if native and spec.model not in ANTHROPIC_BATCH_NATIVE_MODELS:
+    if (
+        native
+        and spec.prompt.native_mechanism != "anthropic.messages.output_config.format"
+    ):
         raise ValueError(
-            "Anthropic Batch native output preparation requires "
-            "claude-haiku-5-5 or claude-sonnet-5-5"
+            "Anthropic Batch native output requires Messages output_config.format"
         )
     if is_native_comparative(spec) and (
         spec.prompt.native_mechanism != "anthropic.messages.output_config.format"

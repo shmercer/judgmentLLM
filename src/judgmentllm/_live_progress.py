@@ -17,7 +17,7 @@ from judgmentllm.lifecycle_models import (
 )
 
 _MAX_COUNT = 2**31 - 1
-_SNAPSHOT_INTERVAL_SECONDS = 10
+_SNAPSHOT_INTERVAL_SECONDS = 15
 _DECISIONS_HEARTBEAT_SECONDS = 15
 _OUTCOME_STAGE: dict[str, LiveProgressStage] = {
     "ok": "settled",
@@ -113,15 +113,19 @@ class LiveProgressReporter:
         self.planned_requests: int | None = None
         self.completed_tasks: int | None = None
         self.next_snapshot = 0.0
+        self.stage: LiveProgressStage = "preparing"
+        self.last_emitted = 0.0
 
     def emit(
         self, stage: LiveProgressStage, local: LiveProgressCountsV1 | None = None
     ) -> None:
         try:
-            if stage == "preparing":
+            if stage == "preparing" and self.entered is None:
                 self.entered = monotonic()
             if self.entered is None:
                 return
+            self.stage = stage
+            self.last_emitted = monotonic()
             self.callback(
                 LiveProgressEventV1(
                     mode=self.mode,
@@ -135,6 +139,21 @@ class LiveProgressReporter:
         except Exception:
             # Advisory reporting must not alter execution or its result.
             pass
+
+    async def heartbeat(self) -> None:
+        """Report the current phase even if a provider has no new counts."""
+        while True:
+            until_next = _SNAPSHOT_INTERVAL_SECONDS
+            if self.entered is not None:
+                until_next -= monotonic() - self.last_emitted
+            await asyncio.sleep(max(0, until_next))
+            if self.entered is not None and (
+                monotonic() - self.last_emitted >= _SNAPSHOT_INTERVAL_SECONDS
+            ):
+                if self.stage == "executing":
+                    self._bulk_snapshot(completed=self.completed_tasks)
+                else:
+                    self.emit(self.stage)
 
     def complete(self, summary: RunSummary) -> None:
         if self.entered is not None:

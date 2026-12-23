@@ -791,8 +791,8 @@ def prepare_subset_retry(
         from judgmentllm.cache_advisory import publish_retry_cache_advisory
         from judgmentllm.production_transport import PreparedRequestV4
 
-        assert isinstance(wire, PreparedRequestV4)
-        publish_retry_cache_advisory(prepared_run, wire, dependency, attempt_number)
+        if isinstance(wire, PreparedRequestV4):
+            publish_retry_cache_advisory(prepared_run, wire, dependency, attempt_number)
     checkpoint("after_retry_preparation", request_uid)
     return attempt
 

@@ -23,7 +23,6 @@ from judgmentllm.anthropic_registry import (
 )
 from judgmentllm.batch_models import AnthropicBatchContextV1
 from judgmentllm.cache_policy import (
-    ANTHROPIC_EXPLICIT_BATCH_MODELS,
     AnthropicCacheTTL,
     CacheBreakpoint,
 )
@@ -492,9 +491,12 @@ def _request_policy(
         raise ValueError("Unsupported Anthropic service tier")
     service = resolve_service_policy(spec, service_policy_version)
     cache = spec.execution.cache_policy
-    if cache == "explicit" and spec.cache_policy_version == 2:
-        raise ValueError("Explicit caching is not supported for new runs yet")
-    if cache == "explicit" and spec.model != "claude-sonnet-4-6":
+    semantic = spec.cache_policy_version == 3
+    if (
+        cache == "explicit"
+        and not semantic
+        and (spec.cache_policy_version != 1 or spec.model != "claude-sonnet-4-6")
+    ):
         raise ValueError("Explicit caching requires documented exact-model support")
     limit = spec.generation.max_output_tokens if spec.generation else None
     return AnthropicRequestPolicyV1(
@@ -504,11 +506,14 @@ def _request_policy(
             Literal["auto", "standard_only"] | None,
             spec.execution.tier if service is None else service.wire_tier,
         ),
-        cache="explicit_whole_text_5m"
+        cache="explicit_semantic"
+        if semantic
+        else "explicit_whole_text_5m"
         if cache == "explicit"
         else "off"
         if cache == "off"
         else "auto_uncached",
+        cache_ttl=(spec.prompt.anthropic_cache_ttl or "5m") if semantic else None,
     )
 
 
@@ -560,10 +565,10 @@ class OutputCommitmentV5(_TransportModel):
             semantic != (self.cache_breakpoints is not None)
             or semantic
             and (
-                not is_batch
-                or self.scope.model not in ANTHROPIC_EXPLICIT_BATCH_MODELS
-                or self.selection.policy != "native"
-                or self.selection.authority_kind != "qualification_probe"
+                self.selection.policy != "native"
+                or self.selection.mechanism != "anthropic.messages.output_config.format"
+                or self.selection.authority_kind
+                != ("qualification_probe" if is_batch else "documented")
             )
         ):
             raise ValueError("Anthropic semantic cache scope differs")
@@ -648,6 +653,7 @@ def _build_output_commitment_v5(
         strict=spec.strict_capabilities,
         qualification="qualification" in context.kind
         or context.kind.endswith("-study-candidate-v1"),
+        provider_entitlement=context.kind == "anthropic-production-v1",
     )
     contract = _contract(
         spec,
@@ -675,6 +681,9 @@ def _build_output_commitment_v5(
         contract=contract,
         selection=selection,
         request_policy=_request_policy(spec, service_policy_version),
+        cache_breakpoints=tuple(spec.prompt.cache_breakpoints)
+        if spec.prompt.cache_breakpoints is not None
+        else None,
         schema_text=raw.decode("utf-8"),
         schema_sha256=bytes_digest(raw),
         neutral_semantic_sha256=semantic_digest(
@@ -973,6 +982,9 @@ class PreparedRequestV5(PreparedRequest, _TransportModel):
     transport_plan: TransportPlanV1
     transport_commitment: TransportCommitmentV3
     rendered_text: str = Field(repr=False)
+    cache_prefixes: tuple[CachePrefixV1, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
     @model_validator(mode="after")
     def exact_production_body(self) -> PreparedRequestV5:
@@ -1002,6 +1014,7 @@ class PreparedRequestV5(PreparedRequest, _TransportModel):
                 prompt=self.rendered_text,
                 output=output,
                 generation=self.generation,
+                cache_prefixes=self.cache_prefixes,
             )
             or self.bulk_live != plan.bulk_live
             or plan.identity.request_uid != self.request_uid
@@ -1058,6 +1071,8 @@ def _validate_scope(spec: RunSpecV3, context: AnthropicProductionContext) -> Non
         None,
         "anthropic.messages.output_config.format",
     ):
+        raise TransportIntegrityError()
+    if checked.cache_policy_version == 3 and context.kind != "anthropic-production-v1":
         raise TransportIntegrityError()
     if context.kind == "anthropic-study-candidate-v1":
         from judgmentllm.study.admission import study_generation
@@ -1161,6 +1176,7 @@ def prepare_production_request(
             prompt=rendered.text,
             output=output,
             generation=spec.generation,
+            cache_prefixes=rendered.cache_prefixes,
         )
         plan = TransportPlanV1(
             bulk_live=spec.execution.mode == "bulk_live",
@@ -1196,6 +1212,7 @@ def prepare_production_request(
             transport_commitment=receipt,
             bulk_live=plan.bulk_live,
             rendered_text=rendered.text,
+            cache_prefixes=rendered.cache_prefixes,
         )
         if (
             token != _preparation_token(original)

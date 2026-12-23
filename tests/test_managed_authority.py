@@ -7,6 +7,7 @@ import asyncio
 import errno
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -27,6 +28,7 @@ from judgmentllm.persistence.authority import (
 )
 from judgmentllm.persistence.authority_content import ManagedContent, bind_reference
 from judgmentllm.persistence.authority_runtime import (
+    AuthorityRuntime,
     AuthorityRuntimeError,
     require_authority_runtime,
 )
@@ -44,12 +46,78 @@ _RUN_FIELDS = """INSERT INTO runs
     VALUES (?, 'rubric', 'mock', 'synthetic', 'test', 'full', 'created', '2026-12-20')"""
 
 
+@pytest.mark.serial
+def test_managed_runtime_profiles_reopen_original_store_in_both_directions(
+    managed_parent: Path,
+) -> None:
+    peer = os.environ.get("JUDGMENTLLM_MANAGED_PEER_PYTHON")
+    if not peer:
+        pytest.skip("Cross-profile qualification needs a second vetted runtime")
+    peer = str(Path(peer).absolute())
+    program = """
+import json, os, sys
+from judgmentllm.installed_identity import read_managed_installation
+from judgmentllm.persistence.authority import ManagedCatalog
+
+action, target, insert = sys.argv[1:]
+if action == "identity":
+    print(read_managed_installation().model_dump_json())
+    sys.exit()
+catalog = ManagedCatalog(target)
+if action == "bootstrap":
+    catalog.bootstrap()
+if action == "read":
+    with catalog.snapshot() as database:
+        print(json.dumps([row[0] for row in database.execute(
+            "SELECT run_id FROM runs ORDER BY run_id"
+        )]))
+else:
+    with catalog.session() as session, session.transaction() as database:
+        database.execute(insert, (action,))
+        if action == "uncommitted":
+            os._exit(77)
+"""
+
+    def invoke(python: str, action: str, store: Path, code: int = 0) -> str:
+        child = subprocess.run(
+            [python, "-IB", "-c", program, action, str(store), _RUN_FIELDS],
+            env={"PATH": os.defpath, "HOME": str(managed_parent)},
+            cwd=managed_parent,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert child.returncode == code, child.stderr
+        return child.stdout
+
+    local = sys.executable
+    identities = [
+        json.loads(invoke(python, "identity", managed_parent))
+        for python in (local, peer)
+    ]
+    assert {item["managed_installation_version"] for item in identities} == {1, 2}
+    assert len({item["package_payload_sha256"] for item in identities}) == 1
+
+    for index, (producer, successor) in enumerate(((local, peer), (peer, local))):
+        store = managed_parent / f"original-{index}"
+        invoke(producer, "bootstrap", store)
+        retained = ["authority.sqlite3", "authority.sqlite3-wal"]
+        before_read = [(store / name).read_bytes() for name in retained]
+        assert json.loads(invoke(successor, "read", store)) == ["bootstrap"]
+        assert [(store / name).read_bytes() for name in retained] == before_read
+
+        invoke(producer, "uncommitted", store, code=77)
+        invoke(successor, "continued", store)
+        assert json.loads(invoke(producer, "read", store)) == ["bootstrap", "continued"]
+
+
 @pytest.fixture
 def managed_parent() -> Iterator[Path]:
     try:
         require_authority_runtime()
     except AuthorityRuntimeError:
-        pytest.skip("Managed storage requires the exact qualified native runtime")
+        pytest.skip("Managed storage requires a qualified native runtime")
     with tempfile.TemporaryDirectory(
         prefix=".judgmentllm-authority-", dir=Path.home()
     ) as root:
@@ -78,6 +146,8 @@ def test_managed_runtime_rejects_unqualified_loaded_sqlite(
     managed_parent: Path, monkeypatch: pytest.MonkeyPatch, component: str
 ) -> None:
     profile = require_authority_runtime()
+    if not isinstance(profile, AuthorityRuntime):
+        pytest.skip("This assertion is specific to the exact fallback binary checks")
     assert len(profile.profile_id) == 64
     unqualified = replace(profile, **{component: "0" * 64})
     assert unqualified.profile_id != profile.profile_id

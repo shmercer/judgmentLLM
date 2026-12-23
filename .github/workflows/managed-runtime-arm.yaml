@@ -1,0 +1,174 @@
+name: Managed runtime candidate on Apple Silicon
+
+on:
+  workflow_dispatch:
+    inputs:
+      backend_commit:
+        description: Exact backend candidate commit in this repository (defaults to this ref)
+        type: string
+      rubric_repository:
+        description: Rubric source repository (the runner repository can hold a private candidate)
+        type: string
+        default: shmercer/rubricLLM
+      rubric_commit:
+        description: Exact rubricLLM candidate commit
+        type: string
+        required: true
+      pairwise_repository:
+        description: Pairwise source repository (the runner repository can hold a private candidate)
+        type: string
+        default: shmercer/pairwiseLLM
+      pairwise_commit:
+        description: Exact pairwiseLLM candidate commit
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 55
+    steps:
+      - name: Verify R candidate input and native host
+        shell: bash
+        env:
+          BACKEND_COMMIT: ${{ inputs.backend_commit }}
+          RUBRIC_COMMIT: ${{ inputs.rubric_commit }}
+          PAIRWISE_COMMIT: ${{ inputs.pairwise_commit }}
+        run: |
+          set -euo pipefail
+          [[ -z "$BACKEND_COMMIT" || "$BACKEND_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RUBRIC_COMMIT" =~ ^[0-9a-f]{40}$ && "$PAIRWISE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          test "$(uname -m)" = arm64
+          sw_vers
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.backend_commit || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ inputs.rubric_repository }}
+          ref: ${{ inputs.rubric_commit }}
+          path: rubricllm
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ inputs.pairwise_repository }}
+          ref: ${{ inputs.pairwise_commit }}
+          path: pairwisellm
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          version: '0.13.6'
+          enable-cache: false
+      - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05
+        with:
+          r-version: '4.6.2'
+          use-public-rspm: false
+      - uses: r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05
+        with:
+          working-directory: rubricllm
+          dependencies: 'c("Depends", "Imports", "LinkingTo")'
+          extra-packages: any::filelock, any::testthat, any::withr
+          cache: false
+      - uses: r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05
+        with:
+          working-directory: pairwisellm
+          dependencies: 'c("Depends", "Imports", "LinkingTo")'
+          extra-packages: any::filelock, any::testthat, any::withr
+          cache: false
+      - name: Build a disposable candidate with one shared installed backend
+        id: stage
+        shell: bash
+        env:
+          RUBRIC_COMMIT: ${{ inputs.rubric_commit }}
+          PAIRWISE_COMMIT: ${{ inputs.pairwise_commit }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git -C rubricllm rev-parse HEAD)" = "$RUBRIC_COMMIT"
+          test "$(git -C pairwisellm rev-parse HEAD)" = "$PAIRWISE_COMMIT"
+          git show -s --format='Backend source %H tree %T'
+          stage=$(mktemp -d "$RUNNER_TEMP/jllm-arm.XXXXXXXX")
+          printf 'directory=%s\n' "$stage" >> "$GITHUB_OUTPUT"
+          mkdir "$stage/source"
+          git archive HEAD | tar -x -C "$stage/source"
+          uv python install --no-bin 3.12.15
+          native=$(uv python find 3.12.15)
+          "$native" -IB ci/managed-r/stage-arm-candidate.py "$stage/source" | tee "$stage/policy.json"
+          UV_PROJECT_ENVIRONMENT="$stage/backend" uv sync --directory "$stage/source" \
+            --locked --no-editable --group dev --extra openai --extra anthropic --extra google --python "$native"
+          "$stage/backend/bin/judgmentllm" installed-identity --managed --json | tee "$stage/identity.json"
+          jq -e '.data.managed_installation_version == 2 and .data.runtime_platform == "darwin" and
+            .data.runtime_architecture == "arm64" and .data.runtime_filesystem == "apfs"' "$stage/identity.json"
+          candidate() {
+            jq --slurpfile identity "$stage/identity.json" '
+              .managed_study_backend |
+              .package_payload_sha256 = $identity[0].data.package_payload_sha256 |
+              .version = $identity[0].data.package_version |
+              .ordinary_capability_contract_version = 1 |
+              .managed_runtime_contract_version = 1
+            ' "$1" > "$stage/candidate-pin.json"
+          }
+          rubric_pin=rubricllm/inst/compatibility.json
+          candidate "$rubric_pin"
+          jq --slurpfile candidate "$stage/candidate-pin.json" '
+            .managed_study_backend_g2 = $candidate[0]
+          ' "$rubric_pin" > "$stage/pin.json"
+          cp "$stage/pin.json" "$rubric_pin"
+          pairwise_pin=pairwisellm/inst/judgmentllm-compatibility.json
+          candidate "$pairwise_pin"
+          jq --slurpfile candidate "$stage/candidate-pin.json" '
+            .managed_study_backend_package_g //= .managed_study_backend |
+            .managed_study_backend = $candidate[0]
+          ' "$pairwise_pin" > "$stage/pin.json"
+          cp "$stage/pin.json" "$pairwise_pin"
+      - name: Verify authority and both installed R workflows offline
+        shell: bash
+        env:
+          STAGE: ${{ steps.stage.outputs.directory }}
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d "$HOME/jllm-arm.XXXXXXXX")
+          cat > "$STAGE/network.sb" <<'EOF'
+          (version 1)
+          (allow default)
+          (deny network*)
+          (allow network* (local unix-socket))
+          (allow network* (remote unix-socket))
+          EOF
+          offline() {
+            /usr/bin/sandbox-exec -f "$STAGE/network.sb" env -i HOME="$HOME" PATH="$PATH" \
+              TMPDIR="$scratch" R_LIBS_USER="${R_LIBS_USER:-}" R_LIBS_SITE="${R_LIBS_SITE:-}" "$@"
+          }
+          python="$STAGE/backend/bin/python"
+          filter="$GITHUB_WORKSPACE/ci/managed-r/verify-offline-macos.py"
+          offline "$python" -IB "$filter"
+          offline Rscript --vanilla -e 'stopifnot(R.version$arch %in% c("aarch64", "arm64")); print(R.version)'
+          offline "$python" -m pytest -q tests/test_installed_identity.py tests/test_managed_authority.py \
+            tests/test_managed_storage.py tests/test_export_durability.py | tee "$STAGE/authority.log"
+          offline "$python" -m pytest -q tests/test_bulk_live_sdk.py \
+            tests/test_gemini_cache.py tests/test_gemini_cache_batch.py | tee "$STAGE/cli.log"
+          mkdir "$scratch/rubric" "$scratch/pairwise"
+          driver=ci/managed-r/run.py
+          offline "$python" -IB "$driver" rubricLLM rubricllm "$STAGE" "$scratch/rubric" \
+            rubricllm/scripts/check-managed-installed.R "$filter" \
+            --require-public-generative --require-batch-scheduling \
+            --require-g2-ordinary | tee "$STAGE/rubric.log"
+          offline "$python" -IB "$driver" pairwiseLLM pairwisellm "$STAGE" "$scratch/pairwise" \
+            pairwisellm/.github/scripts/check-managed-installed.R "$filter" \
+            --require-public-generative --require-batch-scheduling \
+            --require-g2-ordinary | tee "$STAGE/pairwise.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ always() && steps.stage.outputs.directory != '' }}
+        with:
+          name: managed-runtime-arm-candidate
+          path: |
+            ${{ steps.stage.outputs.directory }}/identity.json
+            ${{ steps.stage.outputs.directory }}/policy.json
+            ${{ steps.stage.outputs.directory }}/*.log
+          retention-days: 30
+          if-no-files-found: warn

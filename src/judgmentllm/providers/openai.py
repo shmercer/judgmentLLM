@@ -109,11 +109,6 @@ class OpenAIConfigurationError(ProviderError):
         )
 
 
-def _require_explicit_cache_authority() -> None:
-    """Issue #57 has an offline candidate and no serving authority."""
-    raise OpenAIConfigurationError(("execution.cache_policy",))
-
-
 class OpenAIReadinessError(ProviderError):
     """Fixed actionable errors before creating a run or submitting a request."""
 
@@ -302,7 +297,7 @@ class OpenAIAdapter:
             )
 
         from judgmentllm.native_capabilities import (
-            documented_native_grouping,
+            documented_native_rubric,
             openai_native_generation_capabilities,
         )
         from judgmentllm.providers.reasoning import generation_capabilities
@@ -318,12 +313,16 @@ class OpenAIAdapter:
                 spec, self.transport_context.scope
             )
         if (
-            profile.grouped is None
-            and isinstance(spec, RunSpecV3)
+            isinstance(spec, RunSpecV3)
             and self.transport_context.kind == "openai-production-v1"
-            and documented_native_grouping(spec, self.transport_context.scope)
+            and documented_native_rubric(spec, self.transport_context.scope)
         ):
-            profile = profile.model_copy(update={"grouped": True})
+            profile = profile.model_copy(
+                update={
+                    "grouped": profile.grouped is not False,
+                    "explanations": profile.explanations is not False,
+                }
+            )
         return bulk_capabilities(spec, profile).model_copy(
             update={
                 "generation": generation_capabilities(
@@ -341,22 +340,11 @@ class OpenAIAdapter:
             raise ProviderIntegrityError("OpenAI adapter configuration scope differs")
         if spec.schema_version != 3 or spec.execution.mode not in ("live", "bulk_live"):
             raise OpenAIConfigurationError(("schema_version", "execution.mode"))
-        if spec.cache_policy_version == 3:
-            _require_explicit_cache_authority()
-        elif spec.execution.cache_policy not in (None, "auto", "off"):
-            raise OpenAIConfigurationError(
-                tuple(
-                    field
-                    for field, invalid in (
-                        (
-                            "execution.cache_policy",
-                            spec.execution.cache_policy == "explicit",
-                        ),
-                        ("execution.tier", spec.execution.tier is not None),
-                    )
-                    if invalid
-                )
-            )
+        if spec.execution.cache_policy == "explicit" and (
+            spec.cache_policy_version != 3
+            or self.transport_context.kind != "openai-production-v1"
+        ):
+            raise OpenAIConfigurationError(("execution.cache_policy",))
         try:
             service_policy(spec)
         except ValueError:
@@ -398,6 +386,8 @@ class OpenAIAdapter:
                 strict=spec.strict_capabilities,
                 qualification="qualification" in self.transport_context.kind
                 or self.transport_context.kind == "openai-study-candidate-v1",
+                provider_entitlement=self.transport_context.kind
+                == "openai-production-v1",
             )
         except ValueError:
             raise OpenAIConfigurationError(("execution.tier",)) from None
@@ -505,8 +495,6 @@ class OpenAIAdapter:
                     else float(policy.read_timeout_seconds),
                 }
                 adapter.serialization_seconds += time.perf_counter() - started
-                if prepared.transport_commitment.explicit_cache is not None:
-                    _require_explicit_cache_authority()
                 adapter._check_authority()
                 if adapter._submission_guard is not None:
                     adapter._submission_guard(prepared)
@@ -579,8 +567,6 @@ class OpenAIAdapter:
                 "OpenAI submission requires its sealed production request"
             )
         prepared = PreparedRequestV4.model_validate(dict(prepared))
-        if prepared.transport_commitment.explicit_cache is not None:
-            _require_explicit_cache_authority()
         from judgmentllm.production_transport import production_context_digest
 
         if (

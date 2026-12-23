@@ -25,6 +25,7 @@ from judgmentllm.cli_controls import (
     present_auth_status,
     progress,
     select_scoring_receipt,
+    terminal_progress_enabled,
 )
 from judgmentllm.config import RunSpecV2, RunSpecV3, RunSpecV4, load_run_spec
 from judgmentllm.decisions.handoff import DecisionsDeliveryKind
@@ -67,6 +68,7 @@ from judgmentllm.lifecycle import (
     verify_managed_backup,
 )
 from judgmentllm.native_batch import export_batch_provenance
+from judgmentllm.native_capabilities import ExecutionCapabilitiesV1
 from judgmentllm.planning import validate_run
 from judgmentllm.prepared_preview import (
     preview_original_live_request,
@@ -334,6 +336,12 @@ def installed_identity(
         perform(read_installed_identity)
 
 
+@app.command("capabilities")
+def execution_capabilities(json_output: JsonOption = False) -> None:
+    """Report the installed public execution contract without contacting providers."""
+    perform(ExecutionCapabilitiesV1)
+
+
 @auth_app.command("status")
 def auth_status(
     require: Annotated[
@@ -485,7 +493,9 @@ def run_command(
             ),
             on_mode=on_mode,
             progress_jsonl=live_progress
-            if progress_jsonl and (not scoring_receipt or os.name == "posix")
+            if terminal_progress_enabled()
+            or progress_jsonl
+            and (not scoring_receipt or os.name == "posix")
             else None,
             grouped_progress_only=scoring_receipt,
             run_id=run_id,
@@ -593,7 +603,9 @@ def resume_command(
             progress=progress,
             expected_manifest_sha256=expected_manifest_sha256,
             max_new_requests=max_new_requests,
-            progress_jsonl=live_progress if progress_jsonl else None,
+            progress_jsonl=live_progress
+            if progress_jsonl or terminal_progress_enabled()
+            else None,
             decisions_progress=decisions_progress if progress_v2 else None,
             mock=_mock(
                 mock_ledger, mock_fixture, mock_no_retrieval, mock_no_reconciliation
@@ -743,10 +755,14 @@ def runs_start(
             return resume_run(
                 run,
                 store=store,
-                expected_manifest_sha256=preparation_seal,
+                expected_manifest_sha256=(
+                    preparation_seal or status.generative_run.source_manifest_sha256
+                ),
                 max_new_requests=max_new_requests,
                 progress=progress,
-                progress_jsonl=live_progress if progress_jsonl else None,
+                progress_jsonl=live_progress
+                if progress_jsonl or terminal_progress_enabled()
+                else None,
             )
         if max_new_requests is not None:
             raise LifecycleError(
@@ -760,7 +776,9 @@ def runs_start(
             progress_jsonl=live_progress
             if progress_jsonl and os.name == "posix"
             else None,
-            decisions_progress=decisions_progress if progress_v2 else None,
+            decisions_progress=decisions_progress
+            if progress_v2 or terminal_progress_enabled()
+            else None,
         )
 
     perform(operation, processing=True)
@@ -771,8 +789,9 @@ def runs_preview(
     run: Annotated[str, typer.Option("--run", help="Original prepared run ID.")],
     store: Annotated[Path, typer.Option("--store", help="Original V3 store.")],
     expected_seal: Annotated[
-        str, typer.Option(help="Original generative preparation seal.")
-    ],
+        str | None,
+        typer.Option(help="Optionally check the saved generative preparation seal."),
+    ] = None,
     item_id: Annotated[str | None, typer.Option(help="Rubric response ID.")] = None,
     trait_id: Annotated[
         str | None, typer.Option("--trait", help="Trait identifying the request group.")
@@ -783,16 +802,21 @@ def runs_preview(
     json_output: JsonOption = False,
 ) -> None:
     """Inspect the exact screened payload of a sealed generative preparation."""
-    perform(
-        lambda: preview_original_live_request(
+
+    def operation():
+        status = _get_run_status(run, store=store, control_preflight=True)
+        if status.generative_run is None:
+            raise LifecycleError("validation", "Select a prepared generative run.")
+        return preview_original_live_request(
             run,
             store=store,
-            seal=expected_seal,
+            seal=expected_seal or status.generative_run.source_manifest_sha256,
             item_id=item_id,
             trait_id=trait_id,
             pair_uid=pair_uid,
         )
-    )
+
+    perform(operation)
 
 
 @runs_app.command("list")
