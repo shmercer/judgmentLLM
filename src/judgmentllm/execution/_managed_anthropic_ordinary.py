@@ -11,6 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryFile
 
+from judgmentllm._batch_progress import start_managed_collection
 from judgmentllm.anthropic_batch_transport import (
     batch_capabilities,
     batch_source_id,
@@ -18,7 +19,6 @@ from judgmentllm.anthropic_batch_transport import (
     ordinary_result_limits,
     require_anthropic_batch,
 )
-from judgmentllm._batch_progress import start_managed_collection
 from judgmentllm.batch_models import (
     AnthropicBatchCreateReceiptV1,
     AnthropicBatchReadyV1,

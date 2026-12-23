@@ -289,9 +289,11 @@ def _write_machine_stderr(
     if stream is None or stream.closed:
         return
     progress = not isinstance(record, Diagnostic)
-    windows_progress = isinstance(
-        record, (DecisionsProgressEventV1, LiveProgressEventV1)
-    ) or isinstance(record, BatchProgressEventV1) and record.collection is not None
+    windows_progress = (
+        isinstance(record, (DecisionsProgressEventV1, LiveProgressEventV1))
+        or isinstance(record, BatchProgressEventV1)
+        and record.collection is not None
+    )
     frame = _stderr_frame(record)
     limit = 1024 if isinstance(record, DecisionsProgressEventV1) else 512
     if progress and len(frame) > limit:

@@ -178,7 +178,9 @@ class BatchProgressReporter:
         )
 
 
-_reporter: ContextVar[BatchProgressReporter | None] = ContextVar("batch_reporter", default=None)
+_reporter: ContextVar[BatchProgressReporter | None] = ContextVar(
+    "batch_reporter", default=None
+)
 
 
 @contextmanager
@@ -211,7 +213,9 @@ def start_managed_collection(repository: Repository, run: str) -> None:
 class ManagedCollectionProgress:
     """One initial snapshot followed by counts reported by the checked writer."""
 
-    def __init__(self, reporter: BatchProgressReporter, repository: Repository, run: str) -> None:
+    def __init__(
+        self, reporter: BatchProgressReporter, repository: Repository, run: str
+    ) -> None:
         connection = repository.connection
         self.reporter = reporter
         self.expected = connection.execute(
@@ -231,7 +235,8 @@ class ManagedCollectionProgress:
         ).fetchone()[0]
         self.accepted = connection.execute(
             "SELECT count(*) FROM submissions WHERE run_id=? AND batch_uid IS NOT NULL "
-            "AND certainty='accepted'", (run,)
+            "AND certainty='accepted'",
+            (run,),
         ).fetchone()[0]
         self.ready = {
             job

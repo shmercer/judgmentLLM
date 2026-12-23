@@ -881,7 +881,10 @@ def commit_screened_batch_row(
 
         if admission_scope is not None:
             return admission_scope.admit(
-                charged, admit, len(original), admitted if progress is not None else None
+                charged,
+                admit,
+                len(original),
+                admitted if progress is not None else None,
             )
         if scope is not None:
             repository.checkpoint_batch_collection()

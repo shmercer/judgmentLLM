@@ -557,8 +557,14 @@ def test_managed_progress_seeds_once_and_updates_from_durable_members():
                 progress = managed_collection_progress()
                 assert progress is not None
                 assert progress.details().model_dump(exclude_none=True) == {
-                    "phase": "waiting", "expected": 4, "saved": 1, "new": 0,
-                    "failed": 1, "jobs": 1, "accepted": 1, "ready": 1,
+                    "phase": "waiting",
+                    "expected": 4,
+                    "saved": 1,
+                    "new": 0,
+                    "failed": 1,
+                    "jobs": 1,
+                    "accepted": 1,
+                    "ready": 1,
                 }
                 start_managed_collection(repository, "run")
                 assert len(frames) == 2
