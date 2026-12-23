@@ -92,6 +92,9 @@ class CompatibleAuthorityRuntime:
 # Vetted against the exact fallback on local native ext4. Later minor series
 # and new native platforms require their own equivalence evidence.
 _COMPATIBLE_PROFILES = {
+    ("darwin", "arm64"): _RuntimePolicy(
+        "darwin", "arm64", "apfs", (3, 12, 15), (3, 13, 0), (3, 53, 1), (3, 54, 0)
+    ),
     ("linux", "x86_64"): _RuntimePolicy(
         "linux", "x86_64", "ext4", (3, 12, 15), (3, 13, 0), (3, 53, 1), (3, 54, 0)
     ),

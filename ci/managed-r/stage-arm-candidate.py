@@ -23,11 +23,16 @@ def main() -> None:
         '        "darwin", "arm64", "apfs", (3, 12, 15), (3, 13, 0), (3, 53, 1), (3, 54, 0)\n'
         "    ),\n"
     )
-    if text.count(marker) != 1 or '("darwin", "arm64"):' in text:
+    if text.count(marker) != 1:
         parser.error(
             "The candidate policy no longer matches the reviewed staging point."
         )
-    runtime.write_text(text.replace(marker, marker + entry), encoding="utf-8")
+    if entry not in text:
+        if '("darwin", "arm64"):' in text:
+            parser.error("The installed arm64 policy differs from this witness.")
+        runtime.write_text(text.replace(marker, marker + entry), encoding="utf-8")
+    elif text.count(entry) != 1:
+        parser.error("The reviewed arm64 policy must occur once.")
     print(json.dumps({"candidate_policy": entry.strip(), "runtime_file": runtime.name}))
 
 

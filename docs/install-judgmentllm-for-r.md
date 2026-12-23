@@ -4,9 +4,9 @@
 
 Both R packages can use the same reviewed JudgmentLLM install when it is
 available on PATH and passes their setup check. Run `check_setup()` first.
-On Linux, the supported compatible install uses native x86-64 glibc,
-CPython 3.12.15 or a later 3.12 patch, and SQLite 3.53.1 or a later 3.53
-patch. Use the maintainer's reviewed backend wheel and ordinary provider
+Use native x86-64 glibc Linux or Apple Silicon with CPython 3.12.15 or a
+later 3.12 patch and SQLite 3.53.1 or a later 3.53 patch. Use the
+maintainer's reviewed backend wheel and ordinary provider
 extras in a local virtual environment. Put its bin directory on PATH before
 starting RStudio. The packages check compatibility themselves.
 
@@ -41,7 +41,7 @@ project, and follow the steps in that example.
 ## Try a local study
 
 Start with the package's installed offline example and invented inputs. Use a
-private folder on local ext4 with barriers (Linux), APFS (Intel macOS), or a
+private folder on local ext4 with barriers (Linux), local APFS (macOS), or a
 fixed local NTFS volume (Windows) for the active run. You can keep your RStudio
 project and inputs elsewhere. Keep the original run reference and directory
 for status and continuation. Save the result receipt or reference with its

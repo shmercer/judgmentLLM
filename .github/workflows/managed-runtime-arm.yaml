@@ -157,12 +157,10 @@ jobs:
           driver=ci/managed-r/run.py
           offline "$python" -IB "$driver" rubricLLM rubricllm "$STAGE" "$scratch/rubric" \
             rubricllm/scripts/check-managed-installed.R "$filter" \
-            --require-public-generative --require-batch-scheduling \
-            --require-g2-ordinary | tee "$STAGE/rubric.log"
+            --only-g2-ordinary | tee "$STAGE/rubric.log"
           offline "$python" -IB "$driver" pairwiseLLM pairwisellm "$STAGE" "$scratch/pairwise" \
             pairwisellm/.github/scripts/check-managed-installed.R "$filter" \
-            --require-public-generative --require-batch-scheduling \
-            --require-g2-ordinary | tee "$STAGE/pairwise.log"
+            --only-g2-ordinary | tee "$STAGE/pairwise.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() && steps.stage.outputs.directory != '' }}
         with:

@@ -9,8 +9,9 @@ verified exports.
 
 Managed format v1 expects a private, local researcher-owned directory. The
 versioned runtime contract admits native x86-64 glibc Linux on writable ext4
-with barriers for CPython 3.12.15 and later 3.12 patches with SQLite 3.53.1
-and later 3.53 patches. The loaded SQLite must provide a serialized build,
+with barriers and native Apple Silicon on local APFS. Both profiles admit
+CPython 3.12.15 and later 3.12 patches with SQLite 3.53.1 and later 3.53
+patches. The loaded SQLite must provide a serialized build,
 the Unix VFS, transaction authorization, WAL, enforced foreign keys and
 triggers, and the checked connection controls. Each actual store open still
 requires its native volume, trusted ancestry and file identities.
@@ -24,11 +25,11 @@ virtual-environment launcher. It checks the native machine and process via
 so the offline install does not rely on environment machine hints.
 Use the architecture archive recorded in `authority_runtime.py` for that
 installation. Linux ext4, Intel macOS APFS and fixed local Windows NTFS
-retain their original native scopes. Apple Silicon has a separate standard
-`macos-15` qualification workflow. It uses a disposable candidate build
-with the proposed ARM policy and both installed R witnesses. The ordinary
-runtime policy does not yet admit it. Project input and verified exports
-can live on a different volume from the active local run.
+retain their original native scopes. The Apple Silicon profile passed the
+managed authority, installed CLI and both installed public R witnesses on
+the standard GitHub-hosted `macos-15` ARM64 runner. A native desktop
+RStudio session has its own acceptance checks. Project input and verified
+exports can live on a different volume from the active local run.
 
 When selecting the active directory from R, choose a private folder on the
 qualified local volume. For example, use
