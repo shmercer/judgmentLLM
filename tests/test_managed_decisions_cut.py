@@ -392,7 +392,16 @@ freeze_decisions_cut(ManagedCatalog(sys.argv[1]), sys.argv[2],
     assert adapter.ledger.acceptance_count() == 1
     status = get_run(run_id, store=catalog.root)
     assert status.decisions is not None and status.attempts == 1 and status.results == 3
-    assert list_runs(store=catalog.root).runs == (status,)
+    (listed,) = list_runs(store=catalog.root).runs
+    assert listed.storage_estimate is not None and status.storage_estimate is not None
+    assert (
+        listed.storage_estimate.pending_requests
+        == status.storage_estimate.pending_requests
+        == 0
+    )
+    assert listed.model_copy(update={"storage_estimate": None}) == status.model_copy(
+        update={"storage_estimate": None}
+    )
 
     def authorize(*, allow_completed: bool = False) -> AttemptRecord:
         return authorize_subset_retry(
