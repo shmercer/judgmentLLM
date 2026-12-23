@@ -152,9 +152,13 @@ async def collect_openai_sources(
             )
             if ready is None or not source_done(repository, run_id, ready):
                 return
+        # The result's foreign key binds it to an attempt task. Start there so
+        # both lookups use the existing keys, including for grouped attempts.
         missing = repository.connection.execute(
             "SELECT 1 FROM batch_members AS m WHERE m.run_id=? AND m.batch_uid=? AND "
-            "NOT EXISTS (SELECT 1 FROM results AS r WHERE r.run_id=m.run_id AND r.attempt_id=m.attempt_id) LIMIT 1",
+            "NOT EXISTS (SELECT 1 FROM attempt_tasks AS a CROSS JOIN results AS r "
+            "WHERE a.run_id=m.run_id AND a.attempt_id=m.attempt_id "
+            "AND r.run_id=a.run_id AND r.task_id=a.task_id AND r.attempt_id=a.attempt_id) LIMIT 1",
             (run_id, shard.shard_id),
         ).fetchone()
         if missing is None:
