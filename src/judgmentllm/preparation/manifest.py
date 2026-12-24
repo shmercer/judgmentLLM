@@ -1549,8 +1549,21 @@ class ExecutableRunManifestV20(ExecutableRunManifestV16):
             raise ValueError("Gemini Batch named-cache seal differs from its scope")
         return self
 
+    native_batch_retry_version: Literal[1] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
     def with_provider_capacity(self) -> Self:
-        return self.model_copy(update={"original_admission": "provider_capacity"})
+        from judgmentllm.gemini_batch_transport import GEMINI_BATCH_NATIVE_MODELS
+
+        return self.model_copy(
+            update={
+                "original_admission": "provider_capacity",
+                "native_batch_retry_version": (
+                    1 if self.generation.model in GEMINI_BATCH_NATIVE_MODELS else None
+                ),
+            }
+        )
 
     @property
     def expanded_file_route(self) -> Literal["developer_configured_v1"]:

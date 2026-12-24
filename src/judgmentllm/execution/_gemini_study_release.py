@@ -2,19 +2,141 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from judgmentllm.batch_models import BatchCursorV1, BatchMemberReceiptV1
+from judgmentllm.gemini_batch_models import (
+    GeminiBatchCreateReceiptV1,
+    GeminiStudyBatchCreateReceiptV1,
+    GeminiStudyBatchJobV1,
+)
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import fact, latest
 
 if TYPE_CHECKING:
     from judgmentllm.batch_models import BatchShardV1, BatchStatusEvidenceV1
+    from judgmentllm.execution.batch_exports import BatchAuditCutV1
     from judgmentllm.execution.native_batch import BatchSession
     from judgmentllm.persistence.models import SubmissionRecord
+    from judgmentllm.persistence.repository import Repository
+    from judgmentllm.preparation.manifest import ExecutableRunManifestV20
 
 RELEASE = "gemini-wave-release:"
+
+ManagedGeminiSettlement = Literal["file", "no_output"]
+
+
+def managed_job_settlement(
+    repository: Repository,
+    run_id: str,
+    receipt: GeminiBatchCreateReceiptV1,
+    *,
+    through_fact: int | None = None,
+) -> ManagedGeminiSettlement | None:
+    """Read the retained File release or authoritative terminal absence."""
+    job = receipt.instance_id
+    if receipt.outcome != "accepted":
+        return None
+    release = latest(
+        repository,
+        run_id,
+        "cursor",
+        RELEASE + job,
+        BatchCursorV1,
+        require_retained=True,
+        through_fact=through_fact,
+    )
+    if release is not None:
+        if not release.exhausted or (
+            release.run_id,
+            release.submission_id,
+            release.position,
+        ) != (run_id, job, receipt.member_count):
+            raise IntegrityError(
+                "Gemini retry settlement differs from its accepted job"
+            )
+        return "file"
+    status = latest(
+        repository,
+        run_id,
+        "status",
+        job,
+        GeminiStudyBatchJobV1,
+        require_retained=True,
+        through_fact=through_fact,
+    )
+    if status is None or status.state not in ("failed", "cancelled"):
+        return None
+    if (
+        status.submission_id,
+        status.remote_id,
+        status.input_file,
+        status.model,
+        status.member_count,
+    ) != (
+        job,
+        receipt.remote_id,
+        receipt.input.file,
+        receipt.model,
+        receipt.member_count,
+    ):
+        raise IntegrityError("Gemini terminal absence differs from its accepted job")
+    return "no_output" if status.output_file is None else None
+
+
+def managed_original_settlements(
+    repository: Repository,
+    manifest: ExecutableRunManifestV20,
+    cut: BatchAuditCutV1 | None = None,
+) -> dict[str, ManagedGeminiSettlement]:
+    """Read settled sealed originals accepted within the requested evidence cut."""
+    from judgmentllm.preparation.batch import iter_verified_gemini_study_shards
+
+    run = manifest.run_id
+    through_event = cut.event_high_water_mark if cut is not None else None
+    through_fact = cut.fact_high_water_mark if cut is not None else None
+    settled: dict[str, ManagedGeminiSettlement] = {}
+    for shard in iter_verified_gemini_study_shards(repository, manifest):
+        jobs = repository.connection.execute(
+            "SELECT s.submission_id,s.remote_id FROM submissions s "
+            "WHERE s.run_id=? AND s.batch_uid=? AND s.certainty='accepted' "
+            "AND EXISTS(SELECT 1 FROM events e WHERE e.run_id=s.run_id "
+            "AND e.entity_kind='submission' AND e.entity_id=s.submission_id "
+            "AND e.kind='transition' AND e.new_state='acknowledged' "
+            "AND (? IS NULL OR e.event_seq<=?))",
+            (run, shard.shard_id, through_event, through_event),
+        ).fetchall()
+        if not jobs:
+            continue
+        if len(jobs) != 1:
+            raise IntegrityError("Gemini original has multiple accepted jobs")
+        ((job, remote_id),) = jobs
+        create = latest(
+            repository,
+            run,
+            "operation",
+            job,
+            GeminiStudyBatchCreateReceiptV1,
+            require_retained=True,
+            through_fact=through_fact,
+        )
+        if create is None:
+            continue
+        if (create.instance_id, create.remote_id, create.member_count) != (
+            job,
+            remote_id,
+            shard.member_count,
+        ):
+            raise IntegrityError(
+                "Gemini original settlement differs from its sealed job"
+            )
+        state = managed_job_settlement(
+            repository, run, create, through_fact=through_fact
+        )
+        if state is not None:
+            settled[shard.shard_id] = state
+    return settled
 
 
 def verified_release(

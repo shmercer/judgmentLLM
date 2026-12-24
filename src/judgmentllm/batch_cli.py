@@ -3,12 +3,15 @@
 import os
 import re
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
+from pydantic import TypeAdapter, ValidationError
 
+from judgmentllm._batch_progress import synchronous_heartbeat
 from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
@@ -27,10 +30,11 @@ from judgmentllm.cli_controls import (
     terminal_progress_enabled,
 )
 from judgmentllm.config import load_run_spec
+from judgmentllm.execution.native_retry_inspection import inspect_managed_retry_page
 from judgmentllm.gemini_batch_models import GEMINI_BATCH_CREDENTIAL_SELECTOR
 from judgmentllm.gemini_batch_preflight import verify_gemini_batch_preparation
 from judgmentllm.lifecycle_models import LifecycleError, RetrySelection
-from judgmentllm.models import StrictModel
+from judgmentllm.models import ID, StrictModel
 from judgmentllm.native_batch import (
     MAX_COLLECT_WAIT_SECONDS,
     BatchContinuationV1,
@@ -49,9 +53,11 @@ from judgmentllm.native_batch import (
     get_batch_crosswalk,
     get_batch_result_cut,
     get_batch_status,
+    get_managed_batch_result_cut,
     inspect_anthropic_batch_retry,
     inspect_gemini_batch_retry,
     inspect_openai_batch_retry,
+    managed_batch_retry,
     poll_batch,
     prepare_batch,
     resume_batch,
@@ -138,6 +144,37 @@ def _read_retry_request_uids(path: Path, study_limit: Callable[[], int]) -> list
     return requested
 
 
+def _read_research_ids(path: Path) -> list[str]:
+    """Read a portable, bounded selector without passing its IDs as arguments."""
+    validate = TypeAdapter(ID)
+    identifiers: list[str] = []
+    try:
+        with open_regular_file(path) as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if not 0 < size <= 32 * 1024**2:
+                raise ValueError
+            remaining = size
+            while remaining:
+                line = stream.readline(min(remaining, 65537))
+                if not line or len(line) > 65536 or len(identifiers) == 250_000:
+                    raise ValueError
+                remaining -= len(line)
+                if remaining and not line.endswith(b"\n"):
+                    raise ValueError
+                identifiers.append(
+                    validate.validate_python(
+                        line.removesuffix(b"\n").removesuffix(b"\r").decode()
+                    )
+                )
+            if stream.read(1):
+                raise ValueError
+    except (OSError, ArtifactIntegrityError, UnicodeError, ValidationError, ValueError):
+        raise LifecycleError(
+            "validation", "Use a readable file with one research ID per line."
+        ) from None
+    return identifiers
+
+
 class _SubmitApproval(StrictModel):
     run_id: str
     approved: Literal[True] = True
@@ -197,8 +234,11 @@ def register_commands(app: typer.Typer) -> None:
         run: Annotated[str, typer.Option("--run")],
         store: Annotated[Path, typer.Option("--store")],
         bundle_id: Annotated[
-            str, typer.Option(help="ID of the verified original Batch audit.")
-        ],
+            str | None,
+            typer.Option(
+                help="ID of a verified original Batch audit for a historical selector."
+            ),
+        ] = None,
         expected_create_proof_sha256: Annotated[
             str | None,
             typer.Option(
@@ -216,6 +256,15 @@ def register_commands(app: typer.Typer) -> None:
                 "--request-uid-file", help="Read one original request UID per line."
             ),
         ] = None,
+        action: Annotated[
+            Literal["retry", "new", "resume", "outcome"], typer.Option("--action")
+        ] = "retry",
+        item_id: Annotated[list[str] | None, typer.Option("--item-id")] = None,
+        pair_uid: Annotated[list[str] | None, typer.Option("--pair-uid")] = None,
+        item_id_file: Annotated[Path | None, typer.Option("--item-id-file")] = None,
+        pair_uid_file: Annotated[Path | None, typer.Option("--pair-uid-file")] = None,
+        page_size: Annotated[int, typer.Option("--page-size", min=1, max=256)] = 128,
+        cursor: Annotated[str | None, typer.Option("--cursor")] = None,
         config: Annotated[Path | None, typer.Option("--config")] = None,
         inspect: Annotated[
             bool, typer.Option("--inspect", help="Read eligibility offline.")
@@ -233,7 +282,7 @@ def register_commands(app: typer.Typer) -> None:
         progress_jsonl: Annotated[bool, typer.Option("--progress-jsonl")] = False,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
-        """Inspect or retry verified failures in an ordinary Responses or Messages Batch."""
+        """Inspect or retry verified failures in ordinary managed native Batch."""
 
         def selected_request_uids() -> list[str] | None:
             if not request_uid_file:
@@ -247,6 +296,113 @@ def register_commands(app: typer.Typer) -> None:
                 request_uid_file[0],
                 lambda: _study_retry_selection_limit(run, store),
             )
+
+        if bundle_id is None:
+            if (
+                retry_id is not None
+                or expected_create_proof_sha256 is not None
+                or config is not None
+            ):
+                fail(
+                    "validation",
+                    "Omit historical retry inputs for a saved managed run.",
+                )
+                return
+            if progress_jsonl and not json_output:
+                fail("validation", "--progress-jsonl requires --json")
+                return
+            if (item_id and item_id_file) or (pair_uid and pair_uid_file):
+                fail(
+                    "validation",
+                    "Provide the research IDs either directly or in one file.",
+                )
+                return
+            if inspect:
+                if (
+                    any(
+                        value is not None
+                        for value in (
+                            item_id,
+                            item_id_file,
+                            pair_uid,
+                            pair_uid_file,
+                            request_uid,
+                            request_uid_file,
+                            wait_seconds,
+                        )
+                    )
+                    or action != "retry"
+                    or progress_jsonl
+                ):
+                    fail(
+                        "validation",
+                        "Inspect using the saved run and optional page controls.",
+                    )
+                    return
+                perform(
+                    lambda: inspect_managed_retry_page(
+                        run, store.resolve(), page_size=page_size, cursor=cursor
+                    ),
+                    inspect_on_error=False,
+                )
+                return
+            if page_size != 128 or cursor is not None:
+                fail("validation", "Use page controls with retry inspection.")
+                return
+
+            def dispatch_managed():
+                show_progress = progress_jsonl or terminal_progress_enabled()
+                if show_progress:
+                    diagnostic(
+                        "checking", "Checking the saved Batch retry.", progress=True
+                    )
+                heartbeat = (
+                    synchronous_heartbeat(
+                        lambda elapsed: diagnostic(
+                            "heartbeat",
+                            f"Checking Batch retry evidence ({int(elapsed)}s elapsed).",
+                            progress=True,
+                        )
+                    )
+                    if show_progress
+                    else nullcontext()
+                )
+                with heartbeat:
+                    reply = managed_batch_retry(
+                        run,
+                        store=store,
+                        action=action,
+                        item_ids=_read_research_ids(item_id_file)
+                        if item_id_file
+                        else item_id,
+                        pair_uids=_read_research_ids(pair_uid_file)
+                        if pair_uid_file
+                        else pair_uid,
+                        request_uids=selected_request_uids(),
+                        wait_seconds=wait_seconds,
+                    )
+                if show_progress and isinstance(reply, BatchRunStatusV1):
+                    diagnostic(
+                        "saved",
+                        "Batch retry evidence checked. "
+                        f"{reply.batch.accepted_jobs} accepted jobs, "
+                        f"{reply.batch.unresolved_operations} unresolved operations.",
+                        progress=True,
+                    )
+                return reply
+
+            perform(dispatch_managed, processing=True, inspect_on_error=False)
+            return
+        if (
+            any(
+                value is not None
+                for value in (item_id, pair_uid, item_id_file, pair_uid_file, cursor)
+            )
+            or page_size != 128
+            or action != "retry"
+        ):
+            fail("validation", "Omit the named audit for a managed research selector.")
+            return
 
         if inspect:
             if (
@@ -397,11 +553,15 @@ def register_commands(app: typer.Typer) -> None:
         run: Annotated[str, typer.Option("--run")],
         store: Annotated[Path, typer.Option("--store")],
         bundle_id: Annotated[
-            str, typer.Option(help="ID of the published Batch audit.")
-        ],
+            str | None, typer.Option(help="ID of the published Batch audit.")
+        ] = None,
         reader_sha256: Annotated[
-            str, typer.Option(help="Pinned installed wheel payload SHA-256.")
-        ],
+            str | None, typer.Option(help="Pinned installed wheel payload SHA-256.")
+        ] = None,
+        scope: Annotated[
+            Literal["original", "cumulative"] | None,
+            typer.Option(help="Reopen a verified cut using the saved managed run."),
+        ] = None,
         audit_manifest_sha256: Annotated[
             str | None,
             typer.Option(help="Exact audit manifest SHA-256 for a saved cut."),
@@ -412,7 +572,30 @@ def register_commands(app: typer.Typer) -> None:
         ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
-        """Verify a named comparative Batch result cut and existing crosswalk offline."""
+        """Reopen a saved Batch cut or verify an exact named comparative cut."""
+        if scope is not None:
+            if any(
+                value is not None
+                for value in (
+                    bundle_id,
+                    reader_sha256,
+                    audit_manifest_sha256,
+                    crosswalk_store,
+                )
+            ):
+                fail(
+                    "validation",
+                    "Choose either the saved scope or the exact named cut.",
+                )
+                return
+            perform(
+                lambda: get_managed_batch_result_cut(run, store=store, scope=scope),
+                inspect_on_error=False,
+            )
+            return
+        if bundle_id is None or reader_sha256 is None:
+            fail("validation", "Supply a saved scope or both named-cut identities.")
+            return
         perform(
             lambda: get_batch_result_cut(
                 run,
@@ -578,6 +761,7 @@ def register_commands(app: typer.Typer) -> None:
                 help="Stream bounded Batch preparation progress on stderr (requires --json).",
             ),
         ] = False,
+        automatic_retry: Annotated[bool, typer.Option("--automatic-retry")] = False,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         if progress_jsonl and not json_output:
@@ -611,6 +795,7 @@ def register_commands(app: typer.Typer) -> None:
                 gemini_expanded_result_file=gemini_expanded_result_file,
                 gemini_stream_result_file=gemini_stream_result_file,
                 job_size=job_size,
+                automatic_retry=automatic_retry,
                 openai_job_options=OpenAIJobOptionsV1.model_validate(job_values)
                 if job_values and job_size is None
                 else None,

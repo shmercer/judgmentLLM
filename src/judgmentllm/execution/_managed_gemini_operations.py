@@ -37,6 +37,7 @@ from judgmentllm.execution._batch_processing import (
     retain_provider_pressure,
 )
 from judgmentllm.execution._gemini_study_release import RELEASE
+from judgmentllm.execution._gemini_study_retry import require_managed_retry_partition
 from judgmentllm.execution._managed_gemini_cache import ManagedGeminiCacheSpool
 from judgmentllm.execution.gemini_batch import (
     _CONFIGURED_BINDING,
@@ -110,7 +111,7 @@ class ManagedGeminiOperations:
         seal: str,
         fault: Fault | None,
         *,
-        dispatch: Literal["submit", "advance"] | None,
+        dispatch: Literal["submit", "advance", "retry"] | None,
     ) -> None:
         if (
             transport.route != CONFIGURED_DEVELOPER_ROUTE
@@ -129,7 +130,7 @@ class ManagedGeminiOperations:
         self.model = model_path(transport.context().model)
         self.seal = seal
         self.fault = fault
-        self.dispatch: Literal["submit", "advance"] | None = dispatch
+        self.dispatch: Literal["submit", "advance", "retry"] | None = dispatch
         run_id, token = owner.run_id, owner.owner.token
         with (
             owner.repository() as repository,
@@ -157,7 +158,7 @@ class ManagedGeminiOperations:
                 raise IntegrityError(
                     "Managed Gemini operation lacks its original account"
                 )
-            if carrier is None and dispatch is None:
+            if carrier is None and dispatch in (None, "retry"):
                 raise LifecycleError(
                     "validation", "Gemini Developer Batch has no configured submission"
                 )
@@ -316,6 +317,8 @@ class ManagedGeminiOperations:
             or canonical_bytes(intent) != raw.encode()
             or read_registered_metadata(repository, run_id, digest) != raw.encode()
             or read_batch_dispatch(repository, intent).approval != self.approval
+            or (read_batch_dispatch(repository, intent).action == "retry")
+            != (shard.ordinal >= self.manifest.batch_shard_count)
         ):
             raise IntegrityError(
                 "Managed Gemini operation differs from its original intent"
@@ -506,13 +509,26 @@ class ManagedGeminiOperations:
                     capacity=self.manifest.execution.batch_capacity,
                     job_limit=None,
                 )
+
+        def verify_retry() -> None:
+            with self.owner.repository(read_only=True) as repository:
+                require_managed_retry_partition(
+                    repository, self.approval, shard, check=self.budget.read_ready
+                )
+
+        if self.dispatch == "retry":
+            verify_retry()
         if uploaded is None:
             self.transport._prepare_upload()
             if self.named_cache is None:
                 with self._input(prepared, shard) as payload:
                     await self._send(shard, payload)
             else:
-                async with self.named_cache.stage(prepared, shard) as payload:
+                async with self.named_cache.stage(
+                    prepared,
+                    shard,
+                    verify_retry=verify_retry if self.dispatch == "retry" else None,
+                ) as payload:
                     await self._send(shard, payload)
             with self.owner.repository(read_only=True) as repository:
                 upload, file_receipt = self._read_operation(repository, shard, "upload")
@@ -622,7 +638,13 @@ class ManagedGeminiOperations:
                     (run_id, shard.ordinal, RELEASE),
                 )
             ).fetchone()
-            if blocked is not None:
+            if action == "retry":
+                require_managed_retry_partition(
+                    repository, self.approval, shard, check=self.budget.read_ready
+                )
+            elif (
+                shard.ordinal >= self.manifest.batch_shard_count or blocked is not None
+            ):
                 raise IntegrityError(
                     "Managed Gemini original lacks its required predecessor evidence"
                 )

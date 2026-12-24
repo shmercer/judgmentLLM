@@ -123,6 +123,7 @@ class AnthropicBatchRetrySelectionV1(EvidenceModel):
     source_manifest_sha256: SHA256
     create_proof_sha256: SHA256
     requests: tuple[AnthropicBatchRetryRequestV1, ...]
+    sources_settled: bool = Field(default=True, exclude=True)
 
 
 class AnthropicBatchRetryStatusV1(BatchRunStatusV1):
@@ -145,6 +146,10 @@ class RetryCommand(EvidenceModel):
     bundle_id: SHA256
     request_uids: tuple[ID, ...] | None
     create_proof_sha256: SHA256 | None
+    automatic: bool = Field(default=False, exclude_if=lambda value: not value)
+    concurrent_partitions: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 OriginalCreates = (
@@ -166,6 +171,12 @@ class RetrySelectionPlan(EvidenceModel):
     audit_manifest_sha256: SHA256
     eligible_requests: int = Field(gt=0)
     request_uids: tuple[ID, ...] = Field(min_length=1)
+    first_ordinal: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
+    first_position: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
     @property
     def originals(self) -> tuple[AnthropicBatchCreateIdentityV1, ...]:
@@ -201,6 +212,9 @@ class RetryPlanReference(EvidenceModel):
 
 class RetryStaging(EvidenceModel):
     selector_sha256: SHA256
+    operation_id: ID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class RetryMemberPage(EvidenceModel):
@@ -236,18 +250,81 @@ def _requested_uids(request_uids: Sequence[str] | None) -> tuple[str, ...] | Non
     return tuple(sorted(request_uids))
 
 
-def read_plan(
+def _retry_rows(
+    repository: Repository,
+    run_id: str,
+    retry_id: str | None,
+    through_event: int | None,
+) -> Iterator[tuple[str, str, int]]:
+    for row in repository.connection.execute(
+        "SELECT r.operation_id,r.selector_sha256,r.allow_completed FROM retry_operations r "
+        "WHERE r.run_id=? AND (? IS NULL OR r.operation_id=?) AND EXISTS "
+        "(SELECT 1 FROM artifacts a WHERE a.run_id=r.run_id AND a.sha256=r.selector_sha256) "
+        "AND (? IS NULL OR EXISTS (SELECT 1 FROM events e WHERE e.run_id=r.run_id "
+        "AND e.kind='artifact_registered' AND e.entity_kind='artifact' "
+        "AND e.entity_id=r.selector_sha256 AND e.event_seq<=?)) ORDER BY r.rowid",
+        (run_id, retry_id, retry_id, through_event, through_event),
+    ):
+        yield row[0], row[1], row[2]
+
+
+def read_plans(
     repository: Repository, run_id: str, *, through_event: int | None = None
+) -> tuple[RetryAuthorizationPlan, ...]:
+    plans = tuple(
+        _read_plan(repository, run_id, record, through_event)
+        for record in _retry_rows(repository, run_id, None, through_event)
+    )
+    if len(plans) > 1:
+        if not repository.managed_authority or any(
+            plan.first_ordinal is None or plan.first_position is None
+            for plan in plans[1:]
+        ):
+            raise IntegrityError("Anthropic Batch has conflicting retry registrations")
+        first = plans[0]
+        next_ordinal = first.shards[-1].ordinal + 1
+        next_position = (
+            first.first_position + len(first.request_uids)
+            if first.first_position is not None
+            else None
+        )
+        for plan in plans[1:]:
+            if (
+                plan.originals != first.originals
+                or plan.first_ordinal != next_ordinal
+                or next_position is not None
+                and plan.first_position != next_position
+            ):
+                raise IntegrityError(
+                    "Anthropic Batch retry registrations differ from their directory"
+                )
+            next_ordinal += len(plan.shards)
+            assert plan.first_position is not None
+            next_position = plan.first_position + len(plan.request_uids)
+    return plans
+
+
+def read_plan(
+    repository: Repository,
+    run_id: str,
+    retry_id: str | None = None,
+    *,
+    through_event: int | None = None,
 ) -> RetryAuthorizationPlan | None:
-    rows = repository.connection.execute(
-        "SELECT r.operation_id,r.selector_sha256,r.allow_completed FROM retry_operations r WHERE r.run_id=? AND EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id=r.run_id AND a.sha256=r.selector_sha256) LIMIT 2",
-        (run_id,),
-    ).fetchall()
-    if not rows:
-        return None
-    if len(rows) != 1:
-        raise IntegrityError("Anthropic Batch has conflicting retry registrations")
-    retry_id, digest, allow_completed = rows[0]
+    if retry_id is None:
+        plans = read_plans(repository, run_id, through_event=through_event)
+        return plans[-1] if plans else None
+    record = next(_retry_rows(repository, run_id, retry_id, through_event), None)
+    return _read_plan(repository, run_id, record, through_event) if record else None
+
+
+def _read_plan(
+    repository: Repository,
+    run_id: str,
+    row: tuple[str, str, int],
+    through_event: int | None,
+) -> RetryAuthorizationPlan:
+    retry_id, digest, allow_completed = row
     metadata = read_registered_metadata(repository, run_id, digest)
     try:
         reference = RetryPlanReference.model_validate_json(metadata)
@@ -271,18 +348,31 @@ def read_plan(
     else:
         body = metadata
     plan = _PLAN.validate_json(body)
+    child_shards = plan.shards
+    if not child_shards:
+        raise IntegrityError("Anthropic Batch retry lacks its prepared jobs")
     if (
         allow_completed
         or canonical_bytes(plan) != body
         or plan.command.retry_id != retry_id
         or not plan.originals
+        or (plan.first_ordinal is None) != (plan.first_position is None)
+        or plan.first_ordinal is not None
+        and (
+            not repository.managed_authority or plan.first_ordinal < len(plan.originals)
+        )
         or any(job.run_id != run_id for job in plan.originals)
         or any(
             (shard.run_id, shard.shard_id, shard.ordinal)
             != (
                 run_id,
                 retry_shard_id(run_id, retry_id, index),
-                len(plan.originals) + index,
+                (
+                    plan.first_ordinal
+                    if plan.first_ordinal is not None
+                    else len(plan.originals)
+                )
+                + index,
             )
             for index, shard in enumerate(plan.shards)
         )
@@ -316,7 +406,7 @@ def read_plan(
         through_event is not None
         and repository.connection.execute(
             "WITH child AS (SELECT shard_id,receipt_sha256 FROM batch_preparations "
-            "WHERE run_id=? AND ordinal>=?), expected(digest) AS (SELECT ? UNION ALL "
+            "WHERE run_id=? AND ordinal>=? AND ordinal<=?), expected(digest) AS (SELECT ? UNION ALL "
             "SELECT receipt_sha256 FROM child UNION ALL SELECT m.receipt_sha256 "
             "FROM batch_prepared_members m JOIN child c USING(shard_id) WHERE m.run_id=?) "
             "SELECT 1 FROM expected WHERE NOT EXISTS ("
@@ -324,7 +414,8 @@ def read_plan(
             "AND kind='artifact_registered' AND entity_id=expected.digest AND event_seq<=?) LIMIT 1",
             (
                 run_id,
-                len(plan.originals),
+                child_shards[0].ordinal,
+                child_shards[-1].ordinal,
                 digest,
                 run_id,
                 run_id,
@@ -477,6 +568,7 @@ def inspect(
     request_uids: Sequence[str] | None = None,
     expected_create_proof_sha256: str | None = None,
     retry_id: str | None = None,
+    visit: Callable[[Repository, AnthropicBatchRetryRequestV1], None] | None = None,
 ) -> tuple[AnthropicBatchRetrySelectionV1, OriginalCreates]:
     run_id = manifest.run_id
     if ordinary_batch_scope(manifest) is None:
@@ -550,15 +642,16 @@ def inspect(
             "validation", "Anthropic Batch retry requires the original-only audit"
         )
     plan = read_plan(repository, run_id)
-    slot_used = plan is not None and plan.command.retry_id != retry_id
     partition = manifest.ordinary_partition
     study = partition is not None and partition.envelope_version == 2
+    disjoint = study and repository.managed_authority
+    slot_used = not disjoint and plan is not None and plan.command.retry_id != retry_id
     members = _audit_rows(
         artifacts, report, "members", AnthropicBatchMemberProvenanceV1
     )
     requests: list[AnthropicBatchRetryRequestV1] = []
     all_settled = True
-    count = 0
+    count = selected_count = 0
     for job, proof in zip(jobs, originals, strict=True):
         group = tuple(islice(members, job.preparation.member_count))
         if len(group) != job.preparation.member_count or any(
@@ -592,7 +685,16 @@ def inspect(
                 and binding.category == "server_error"
             ):
                 reason = "other_provider_outcome"
-            elif slot_used:
+            elif slot_used or (
+                disjoint
+                and (
+                    prior := repository.get_attempt_for_request(
+                        run_id, prepared.request_uid, attempt_number=2
+                    )
+                )
+                is not None
+                and prior.authorization_id != retry_id
+            ):
                 reason = "retry_slot_used"
             elif receipt.source_id == source and _verified_failure(
                 repository, manifest, member, tasks
@@ -604,15 +706,18 @@ def inspect(
                 )
             else:
                 reason = "original_source_unverified"
-            requests.append(
-                AnthropicBatchRetryRequestV1(
-                    request_uid=prepared.request_uid,
-                    task_ids=tasks,
-                    original_attempt_id=prepared.attempt_id,
-                    member_key=prepared.member_key,
-                    reason=reason,
-                )
+            row = AnthropicBatchRetryRequestV1(
+                request_uid=prepared.request_uid,
+                task_ids=tasks,
+                original_attempt_id=prepared.attempt_id,
+                member_key=prepared.member_key,
+                reason=reason,
             )
+            selected_count += 1
+            if visit is None:
+                requests.append(row)
+            else:
+                visit(repository, row)
     if count != manifest.batch_member_count or next(members, None) is not None:
         raise IntegrityError(
             "Anthropic Batch retry audit differs from original membership"
@@ -624,7 +729,7 @@ def inspect(
             else row
             for row in requests
         ]
-    if wanted is not None and len(requests) != len(wanted):
+    if wanted is not None and selected_count != len(wanted):
         raise ValueError(
             "Retry selection contains a request UID outside the original audit"
         )
@@ -635,6 +740,7 @@ def inspect(
         audit_manifest_sha256=bytes_digest(canonical_bytes(report.manifest)),
         create_proof_sha256=create_commitment(original),
         requests=tuple(requests),
+        sources_settled=all_settled,
     ), original
 
 
@@ -780,7 +886,30 @@ def _register_staging(
 ) -> str:
     repository, run_id = session.repository, session.run_id
     reference = "batch/anthropic-study-retry-staging.json"
+    if repository.managed_authority:
+        prefix = "batch/anthropic-study-retry-staging/"
+        reference = (
+            prefix
+            + semantic_digest("anthropic-retry-operation-v1", command.retry_id)
+            + ".json"
+        )
+        for (pending,) in repository.connection.execute(
+            "SELECT relative_name FROM authority_references WHERE run_id=? AND "
+            "relative_name LIKE ? AND relative_name<>?",
+            (run_id, prefix + "%", reference),
+        ):
+            staged = read_reference(repository, run_id, pending, RetryStaging)
+            if (
+                staged is None
+                or staged.operation_id is None
+                or read_plan(repository, run_id, staged.operation_id) is None
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Resume the staged Anthropic Batch retry selection first.",
+                )
     claim = RetryStaging(
+        operation_id=command.retry_id if repository.managed_authority else None,
         selector_sha256=semantic_digest(
             "anthropic-study-retry-selection-v2",
             [
@@ -789,7 +918,7 @@ def _register_staging(
                 selection.audit_manifest_sha256,
                 [candidate.request_uid for candidate in selected],
             ],
-        )
+        ),
     )
     saved = read_reference(
         repository, run_id, reference, RetryStaging, bounded_reads=True
@@ -879,6 +1008,7 @@ def _prepare_shard(
     expected_bytes: int,
     *,
     staging: str | None,
+    first_ordinal: int,
 ) -> tuple[AnthropicBatchShardV1, Callable[[], Iterable[PreparedRetryMember]]]:
     prepared = session.prepared
     assert prepared is not None
@@ -981,7 +1111,7 @@ def _prepare_shard(
     shard = AnthropicBatchShardV1(
         run_id=run_id,
         shard_id=shard_id,
-        ordinal=manifest.batch_shard_count + index,
+        ordinal=first_ordinal + index,
         context=context,
         input=source,
         member_count=len(selected),
@@ -1008,8 +1138,16 @@ def prepare(
     selected = tuple(
         row for row in candidates if requested is None or row.request_uid in requested
     )
-    if not selected or (
-        command.request_uids is not None and len(selected) != len(command.request_uids)
+    if (
+        not selected
+        or (
+            command.request_uids is not None
+            and len(selected) != len(command.request_uids)
+        )
+        or (
+            command.automatic
+            and any(row.reason != "verified_expiration" for row in selected)
+        )
     ):
         raise LifecycleError(
             "validation",
@@ -1040,6 +1178,17 @@ def prepare(
     prefix, separator, suffix, _ = shard_framing(context)
     overhead = len(prefix) + len(suffix)
     study = partition is not None and partition.envelope_version == 2
+    disjoint = study and repository.managed_authority
+    first_ordinal, first_position = (
+        manifest.batch_shard_count,
+        manifest.batch_member_count,
+    )
+    if disjoint:
+        first_ordinal, first_position = repository.connection.execute(
+            "SELECT (SELECT coalesce(max(ordinal),-1)+1 FROM batch_preparations WHERE run_id=?), "
+            "(SELECT coalesce(max(position),-1)+1 FROM batch_prepared_members WHERE run_id=?)",
+            (run_id, run_id),
+        ).fetchone()
     staging = (
         _register_staging(session, command, original, selection, selected)
         if study
@@ -1072,9 +1221,10 @@ def prepare(
                     selected[start:index],
                     parents,
                     len(prepared_jobs),
-                    manifest.batch_member_count + start,
+                    first_position + start,
                     size,
                     staging=staging,
+                    first_ordinal=first_ordinal,
                 )
             )
             start, size = index, overhead
@@ -1087,9 +1237,10 @@ def prepare(
             selected[start:],
             parents,
             len(prepared_jobs),
-            manifest.batch_member_count + start,
+            first_position + start,
             size,
             staging=staging,
+            first_ordinal=first_ordinal,
         )
     )
     selection_plan = RetrySelectionPlan(
@@ -1098,6 +1249,8 @@ def prepare(
         audit_manifest_sha256=selection.audit_manifest_sha256,
         eligible_requests=len(candidates),
         request_uids=tuple(row.request_uid for row in selected),
+        first_ordinal=first_ordinal if disjoint else None,
+        first_position=first_position if disjoint else None,
     )
     shards = tuple(shard for shard, _ in prepared_jobs)
     plan = (
@@ -1117,7 +1270,8 @@ def prepare(
             )
         plan_artifact = put(repository, run_id, plan)
     with repository.execution_transaction(run_id, session.token):
-        if stopped(repository, run_id) or read_plan(repository, run_id) is not None:
+        existing = read_plan(repository, run_id, command.retry_id if disjoint else None)
+        if stopped(repository, run_id) or existing is not None:
             raise IntegrityError("Anthropic Batch retry slot is unavailable")
         if body is not None:
             register(repository, run_id, body)
@@ -1182,10 +1336,20 @@ def verify_retry_members(
     members: tuple[BatchMemberV1, ...],
 ) -> None:
     run_id = manifest.run_id
-    plan = read_plan(repository, run_id)
+    operation_id = (
+        repository.get_attempt(run_id, members[0].attempt_id).authorization_id
+        if members
+        else None
+    )
+    plan = read_plan(repository, run_id, operation_id) if operation_id else None
     seal = repository.get_run(run_id).manifest_sha256
     partition = manifest.ordinary_partition
-    index = shard.ordinal - manifest.batch_shard_count
+    first_ordinal = (
+        plan.first_ordinal
+        if plan is not None and plan.first_ordinal is not None
+        else manifest.batch_shard_count
+    )
+    index = shard.ordinal - first_ordinal
     if (
         plan is None
         or not 0 <= index < len(plan.shards)
@@ -1221,9 +1385,12 @@ def verify_retry_members(
             "Anthropic Batch retry request order differs from its plan"
         )
     originals = {job.submission_id: job.shard_id for job in plan.originals}
-    for position, member in enumerate(
-        members, start=manifest.batch_member_count + offset
-    ):
+    first_position = (
+        plan.first_position
+        if plan.first_position is not None
+        else manifest.batch_member_count
+    )
+    for position, member in enumerate(members, start=first_position + offset):
         attempt = repository.get_attempt(run_id, member.attempt_id)
         parent = repository.get_attempt_for_request(
             run_id, member.request_uid, attempt_number=1

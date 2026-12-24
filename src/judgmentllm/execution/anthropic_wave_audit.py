@@ -35,7 +35,7 @@ from judgmentllm.execution.anthropic_batch import (
     ordinary_batch_scope,
     withheld_result_digest,
 )
-from judgmentllm.execution.anthropic_batch_retry import read_plan
+from judgmentllm.execution.anthropic_batch_retry import read_plans
 from judgmentllm.execution.batch_exports import (
     AnthropicBatchControlProvenanceV1,
     AnthropicBatchJobProvenanceV1,
@@ -404,11 +404,16 @@ def inspect_anthropic_wave_cut(
         raise IntegrityError(
             "Anthropic rubric audit jobs differ from the historical cut"
         )
-    plan = None
     combined = job_count > manifest.batch_shard_count
+    plans = (
+        read_plans(repository, run_id, through_event=cut.event_high_water_mark)
+        if combined
+        else ()
+    )
     if combined:
-        plan = read_plan(repository, run_id, through_event=cut.event_high_water_mark)
-        if plan is None or job_count != manifest.batch_shard_count + len(plan.shards):
+        if not plans or job_count != manifest.batch_shard_count + sum(
+            len(plan.shards) for plan in plans
+        ):
             raise IntegrityError("Anthropic rubric audit lacks its retry authorization")
 
     _verify_controls(repository, directory, run_id, cut, files["controls.jsonl"])
@@ -417,7 +422,7 @@ def inspect_anthropic_wave_cut(
         manifest,
         cut.source_manifest_sha256,
         event_cut=cut.event_high_water_mark,
-        plan=plan,
+        plans=plans,
     )
     store = ArtifactStore(directory, create=False, bounded_reads=True)
     original_accepted = receipt_count = result_count = member_count = 0

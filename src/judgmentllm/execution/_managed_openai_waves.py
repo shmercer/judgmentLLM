@@ -43,7 +43,13 @@ from judgmentllm.execution._openai_batch_admission import (
     DirectSender,
     _direct_store_identity,
 )
-from judgmentllm.execution._openai_batch_retry_dispatch import OpenAIBatchRetryCommand
+from judgmentllm.execution._openai_batch_retry_dispatch import (
+    OpenAIBatchRetryCommand,
+    RegisteredRetryPreparation,
+    read_plan,
+    retry_jobs,
+    retry_journal,
+)
 from judgmentllm.execution._openai_batch_wave import require_collector_eof
 from judgmentllm.execution._openai_original_waves import (
     ACCOUNT,
@@ -57,7 +63,9 @@ from judgmentllm.execution._openai_original_waves import (
     _owned_fact,
     _read_jobs,
 )
+from judgmentllm.execution.managed_batch_exports import export_managed_batch_audit
 from judgmentllm.execution.native_batch import Fault, InvocationBudget
+from judgmentllm.execution.native_retry_public import read_active_selection
 from judgmentllm.execution.openai_batch import (
     extend_result_prefix,
     result_prefix,
@@ -65,6 +73,7 @@ from judgmentllm.execution.openai_batch import (
     source_id,
     verify_ready_role,
 )
+from judgmentllm.execution.openai_batch_retry import select_managed_openai_batch_retry
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.authority_batch import (
     register_batch_approval,
@@ -78,6 +87,7 @@ from judgmentllm.persistence.native_batch import (
     read_registered_metadata,
     stopped,
 )
+from judgmentllm.planning import stable_id
 from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 
 if TYPE_CHECKING:
@@ -349,7 +359,11 @@ async def _drive_provider_capacity(
             pending = pending[1:]
     if budget.scheduled is not None:
         budget.scheduled.pending = bool(pending)
-    if action != "submit":
+    managed_retry = (
+        manifest.ordinary_partition is not None
+        and manifest.ordinary_partition.envelope_version == 3
+    )
+    if action != "submit" or managed_retry:
         originals: list[tuple[OpenAIBatchShardV1, BatchOperationReceiptV1]] = []
         for job in accepted_jobs:
             receipt = await collect_original(
@@ -367,21 +381,124 @@ async def _drive_provider_capacity(
             if receipt is not None:
                 originals.append((job.shard, receipt))
         if len(originals) == len(jobs):
-            result = await drive_managed_openai_retry(
-                action,
-                owner,
-                budget,
-                adapter,
-                prepared,
-                manifest,
-                approval,
-                tuple(originals),
-                retry_command,
-                fault,
+            advancing_retry = managed_retry and (
+                action in ("submit", "resume") or budget.advances_original_waves
             )
+            saved = None
+            if retry_command is None and advancing_retry:
+                with owner.repository(read_only=True) as repository:
+                    active = read_active_selection(repository, manifest)
+                    if active is not None and not stopped(repository, owner.run_id):
+                        saved = OpenAIBatchRetryCommand(
+                            retry_id=active.operation_id,
+                            bundle_id=active.bundle_id,
+                            request_uids=active.uids,
+                            automatic=active.automatic,
+                            concurrent_partitions=active.concurrent_partitions,
+                        )
+                if saved is None and manifest.execution.automatic_retry:
+                    saved = _automatic_retry_command(
+                        owner, manifest, budget, tuple(originals)
+                    )
+            if action != "submit" or saved is not None:
+                result = await drive_managed_openai_retry(
+                    "resume" if saved is not None and action == "submit" else action,
+                    owner,
+                    budget,
+                    adapter,
+                    prepared,
+                    manifest,
+                    approval,
+                    tuple(originals),
+                    retry_command or saved,
+                    fault,
+                )
+            else:
+                result = None
             if retry_command is not None:
                 return result
     return accepted
+
+
+def _automatic_retry_command(
+    owner: ManagedExecutor,
+    manifest: ExecutableRunManifestV13,
+    budget: InvocationBudget,
+    originals: tuple[tuple[OpenAIBatchShardV1, BatchOperationReceiptV1], ...],
+) -> OpenAIBatchRetryCommand | None:
+    run = owner.run_id
+    retry_id = stable_id("openai-batch-automatic-retry-v1", run)
+    bundle_id = None
+    with owner.repository(read_only=True) as repository:
+        if stopped(repository, run):
+            return None
+        seal = repository.get_manifest(run).artifact.sha256
+        if any(
+            verified_openai_wave_release(
+                repository, manifest, seal, shard, receipt, budget
+            )
+            is None
+            for shard, receipt in originals
+        ):
+            return None
+        prior = read_plan(repository, run, retry_id)
+        if prior is not None:
+            if not prior.command.automatic:
+                raise IntegrityError(
+                    "OpenAI automatic retry identity conflicts with an explicit selection."
+                )
+            return prior.command
+        for (existing,) in repository.connection.execute(
+            "SELECT operation_id FROM retry_operations WHERE run_id=? ORDER BY rowid",
+            (run,),
+        ):
+            explicit = read_plan(repository, run, existing)
+            if explicit is None:
+                raise IntegrityError("OpenAI retry has no registered plan.")
+            child_jobs = retry_jobs(explicit)
+            if not child_jobs or (
+                isinstance(explicit, RegisteredRetryPreparation)
+                and not explicit.complete
+            ):
+                return None
+            for child in child_jobs:
+                intents = retry_journal(repository, child)
+                if len(intents) != 2:
+                    return None
+                created = latest(
+                    repository,
+                    run,
+                    "operation",
+                    intents[-1].instance_id,
+                    BatchOperationReceiptV1,
+                    require_retained=True,
+                )
+                if (
+                    created is None
+                    or created.outcome != "accepted"
+                    or (
+                        verified_openai_wave_release(
+                            repository, manifest, seal, child.shard, created, budget
+                        )
+                        is None
+                    )
+                ):
+                    return None
+            bundle_id = explicit.command.bundle_id
+    budget.remaining()
+    if bundle_id is None:
+        bundle_id = export_managed_batch_audit(
+            run, owner.root, bundle_id=None
+        ).manifest.bundle_id
+    with owner.repository(read_only=True) as repository:
+        selection = select_managed_openai_batch_retry(
+            repository, run, bundle_id=bundle_id, request_uids=None
+        )
+        if not selection.candidates:
+            return None
+    return OpenAIBatchRetryCommand(
+        retry_id=retry_id, bundle_id=bundle_id, request_uids=None, automatic=True
+    )
 
 
 async def _submit_original_wave(

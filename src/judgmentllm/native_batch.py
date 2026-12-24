@@ -50,6 +50,7 @@ from judgmentllm.batch_models import (
 from judgmentllm.config import RunSpecification, RunSpecV3, RunSpecV4
 from judgmentllm.execution._openai_batch_retry_dispatch import OpenAIBatchRetryStatusV1
 from judgmentllm.execution.anthropic_batch_retry import (
+    AnthropicBatchRetryRequestV1,
     AnthropicBatchRetrySelectionV1,
     AnthropicBatchRetryStatusV1,
     RetryCommand,
@@ -86,7 +87,9 @@ from judgmentllm.execution.native_batch import (
     GeminiInvocationBudget,
     InvocationBudget,
 )
+from judgmentllm.execution.native_retry_public import NativeRetryUnsettledV1
 from judgmentllm.execution.openai_batch_retry import (
+    OpenAIBatchRetryRequest,
     OpenAIBatchRetrySelection,
     select_openai_batch_retry_candidates,
 )
@@ -145,6 +148,7 @@ if TYPE_CHECKING:
         StudyBatchFixtureAdmission,
     )
     from judgmentllm.execution._gemini_batch_retry_evidence import (
+        GeminiBatchRetryCandidateV1,
         GeminiBatchRetryInspectionV1,
     )
     from judgmentllm.execution._openai_batch_admission import StudyLimits
@@ -344,6 +348,7 @@ def prepare_batch(
     openai_job_options: OpenAIJobOptionsV1 | None = None,
     job_size: BatchJobSizeV1 | None = None,
     progress: BatchProgress | None = None,
+    automatic_retry: bool = False,
 ) -> BatchRunStatusV1:
     """Freeze all members and shards offline, with optional advisory progress."""
     return _prepare_batch(
@@ -357,6 +362,7 @@ def prepare_batch(
         openai_job_options=openai_job_options,
         job_size=job_size,
         progress=progress,
+        automatic_retry=automatic_retry,
     )
 
 
@@ -373,6 +379,7 @@ def _prepare_batch(
     openai_job_options: OpenAIJobOptionsV1 | None = None,
     job_size: BatchJobSizeV1 | None = None,
     progress: BatchProgress | None = None,
+    automatic_retry: bool = False,
     _legacy_gemini_fixture: bool = False,
 ) -> BatchRunStatusV1:
     """Allow targeted partitions only for developer-staged preparation."""
@@ -444,6 +451,48 @@ def _prepare_batch(
             )
         root = discover_store(store, spec)
         managed = directory_uses_authority(root)
+        configured_retry = (
+            not isinstance(spec, RunSpecV4) and spec.execution.automatic_retry
+        )
+        if automatic_retry or configured_retry:
+            from judgmentllm.anthropic_batch_transport import (
+                ANTHROPIC_BATCH_NATIVE_MODELS,
+            )
+            from judgmentllm.cache_policy import OPENAI_RESPONSES_BATCH_NATIVE_MODELS
+            from judgmentllm.gemini_batch_transport import GEMINI_BATCH_NATIVE_MODELS
+
+            if (
+                not managed
+                or not isinstance(spec, RunSpecV3)
+                or spec.execution.mode != "batch_native"
+                or not (
+                    spec.provider == "gemini"
+                    and spec.endpoint == "models.generate_content"
+                    and spec.model in GEMINI_BATCH_NATIVE_MODELS
+                    and gemini_study_capacity is not None
+                    and gemini_study_capacity.backend == "developer"
+                    or openai
+                    and spec.endpoint == "responses"
+                    and spec.model in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
+                    and job_targets is None
+                    or spec.provider == "anthropic"
+                    and spec.endpoint == "messages"
+                    and spec.model in ANTHROPIC_BATCH_NATIVE_MODELS
+                    and job_targets is None
+                )
+            ):
+                raise ValueError(
+                    "Automatic retry requires a supported ordinary managed native Batch run."
+                )
+            if not configured_retry:
+                spec = spec.model_copy(
+                    update={
+                        "execution": spec.execution.model_copy(
+                            update={"automatic_retry": True}
+                        ),
+                    }
+                )
+                spec_or_path = spec
         if spec.provider == "gemini" and spec.cache_policy_version == 3 and not managed:
             raise ValueError(
                 "Gemini Batch named caching requires an original managed store"
@@ -721,6 +770,9 @@ async def aretry_gemini_batch(
     spec: RunSpecification | None = None,
     options: BatchControlOptionsV1 | None = None,
     wait_seconds: float | None = None,
+    _require_first: bool = False,
+    _resume: bool = False,
+    _essay_scope: bool = False,
 ) -> BatchRunStatusV1:
     from judgmentllm.execution._gemini_batch_retry_evidence import (
         inspect_terminal_candidates,
@@ -732,9 +784,50 @@ async def aretry_gemini_batch(
     entered = asyncio.get_running_loop().time()
     with _errors(run_id, root):
         if directory_uses_authority(root):
-            raise LifecycleError(
-                "unsupported_capability",
-                "Managed Gemini selected-member retry is unavailable",
+            with status_repository(root) as repository:
+                manifest = _load_manifest(repository, run_id, unsealed=False)
+                seal = repository.get_manifest(run_id).artifact.sha256
+            if (
+                not isinstance(manifest, ExecutableRunManifestV20)
+                or manifest.native_batch_retry_version != 1
+            ):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Managed Gemini selected-member retry is unavailable on this saved seal",
+                )
+            _require_sha256(bundle_id, "Gemini study Batch audit ID")
+
+            async def managed_pass(
+                scheduled: CollectWaitPass | None, control: BatchControlOptionsV1
+            ) -> BatchRunStatusV1:
+                return await _control_managed_gemini_batch(
+                    "wait"
+                    if scheduled is not None
+                    else "resume"
+                    if _resume
+                    else "submit",
+                    run_id,
+                    root,
+                    seal,
+                    entered if scheduled is None else asyncio.get_running_loop().time(),
+                    spec=spec,
+                    options=control,
+                    scheduled=scheduled,
+                    fault=None,
+                    retry=(retry_id, bundle_id, request_uids),
+                    require_first=_require_first,
+                    essay_scope=_essay_scope,
+                )
+
+            if wait_seconds is None:
+                return await managed_pass(None, options or BatchControlOptionsV1())
+            return await _schedule_batch_wait(
+                managed_pass,
+                wait_seconds,
+                entered=entered,
+                options=options,
+                advance_retry=True,
+                long_pass=True,
             )
         backend = _gemini_study_retry_backend(run_id, root)
         if backend is None:
@@ -814,6 +907,232 @@ async def aretry_gemini_batch(
             advance_retry=True,
             long_pass=True,
         )
+
+
+def managed_batch_retry(
+    run_id: str,
+    *,
+    store: Path,
+    action: Literal["retry", "new", "resume", "outcome"] = "retry",
+    inspect: bool = False,
+    item_ids: Sequence[str] | None = None,
+    pair_uids: Sequence[str] | None = None,
+    request_uids: Sequence[str] | None = None,
+    wait_seconds: float | None = None,
+    _visit: Callable[
+        [
+            Repository,
+            GeminiBatchRetryCandidateV1
+            | OpenAIBatchRetryRequest
+            | AnthropicBatchRetryRequestV1,
+        ],
+        None,
+    ]
+    | None = None,
+) -> (
+    BatchRunStatusV1
+    | GeminiBatchRetryInspectionV1
+    | OpenAIBatchRetrySelection
+    | AnthropicBatchRetrySelectionV1
+    | NativeRetryUnsettledV1
+):
+    """Retry a managed Batch using the saved run and its research identities."""
+    from judgmentllm.execution._gemini_batch_retry_evidence import (
+        inspect_terminal_candidates,
+    )
+    from judgmentllm.execution._gemini_study_release import managed_original_settlements
+    from judgmentllm.execution._gemini_study_retry import (
+        managed_retry_plan,
+        managed_retry_ready,
+        managed_retry_selector,
+        retry_shards,
+    )
+    from judgmentllm.execution.batch_retry_selection import (
+        essay_retry_scope,
+        research_request_uids,
+    )
+    from judgmentllm.execution.managed_batch_exports import (
+        export_managed_batch_audit,
+        find_managed_original_audit,
+    )
+    from judgmentllm.execution.native_retry_disposition import partition_disposition
+    from judgmentllm.execution.native_retry_public import (
+        managed_responses_or_messages_retry,
+        retry_disposition,
+    )
+    from judgmentllm.persistence.authority_repository import AuthorityRepository
+    from judgmentllm.planning import stable_id
+
+    root = store.resolve()
+    with _errors(run_id, root):
+        if not directory_uses_authority(root):
+            raise LifecycleError(
+                "unsupported_capability", "Use the saved managed Batch run."
+            )
+        if sum(value is not None for value in (item_ids, pair_uids, request_uids)) > 1:
+            raise LifecycleError("validation", "Choose one kind of retry selector.")
+        if (inspect or action in ("resume", "outcome")) and any(
+            value is not None for value in (item_ids, pair_uids, request_uids)
+        ):
+            raise LifecycleError(
+                "validation", "Inspect or reopen the retry using the saved run."
+            )
+        if (inspect or action == "outcome") and wait_seconds is not None:
+            raise LifecycleError(
+                "validation", "Offline retry inspection does not take a wait window."
+            )
+        with status_repository(root) as repository:
+            assert isinstance(repository, AuthorityRepository)
+            manifest = _load_manifest(repository, run_id, unsealed=False)
+            if (
+                isinstance(manifest, ExecutableRunManifestV20)
+                and manifest.native_batch_retry_version != 1
+            ):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "This saved Gemini Developer seal lacks checked selected-member retry authority. "
+                    "Original recovery and named candidate inspection remain available.",
+                )
+            other_route = isinstance(
+                manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
+            )
+            if not other_route and (
+                not isinstance(manifest, ExecutableRunManifestV20)
+                or manifest.native_batch_retry_version != 1
+            ):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "This saved run does not support the managed selector.",
+                )
+            essay_retry_id = None
+            if item_ids is not None:
+                essay_retry_id, request_uids = essay_retry_scope(
+                    repository, run_id, item_ids
+                )
+            if pair_uids is not None:
+                request_uids = research_request_uids(
+                    repository, run_id, "pair_uid", pair_uids
+                )
+            if request_uids is not None and (
+                not request_uids or len(set(request_uids)) != len(request_uids)
+            ):
+                raise LifecycleError(
+                    "validation", "Select distinct original Batch requests."
+                )
+            retry_id = essay_retry_id or stable_id(
+                "native-batch-retry-selector",
+                run_id,
+                None if request_uids is None else tuple(sorted(request_uids)),
+            )
+            plan = None
+            shards = ()
+            original_cut = None
+            settled = False
+            if isinstance(manifest, ExecutableRunManifestV20):
+                plan = managed_retry_plan(
+                    repository,
+                    run_id,
+                    None if action in ("resume", "outcome") else retry_id,
+                )
+                if plan is None and not inspect:
+                    original_cut = find_managed_original_audit(
+                        repository, manifest, newest=True
+                    )
+                settled = False
+                if plan is not None:
+                    retry_id = plan.retry_id
+                    request_uids = managed_retry_selector(repository, plan)
+                    shards = tuple(
+                        retry_shards(repository, manifest, retry_id=retry_id)
+                    )
+                    settled = managed_retry_ready(repository, plan, shards) and all(
+                        partition_disposition(repository, shard).closed
+                        for shard in shards
+                    )
+        if isinstance(manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)):
+            return managed_responses_or_messages_retry(
+                root,
+                manifest,
+                retry_id,
+                action=action,
+                inspect=inspect,
+                request_uids=request_uids,
+                wait_seconds=wait_seconds,
+                visit=_visit,
+                essay_scope=item_ids is not None,
+            )
+        if inspect:
+            return inspect_terminal_candidates(run_id, root, None, None, visit=_visit)
+        if action == "outcome" or settled or (action == "resume" and plan is None):
+            status = get_batch_status(run_id, store=root)
+            if plan is None:
+                return status
+            with status_repository(root) as repository:
+                assert isinstance(repository, AuthorityRepository)
+                return retry_disposition(
+                    repository,
+                    status,
+                    retry_id,
+                    plan.bundle_id,
+                    automatic=plan.automatic,
+                    partitions=shards,
+                    settled=settled,
+                    empty=plan.member_count == 0,
+                )
+        if plan is None and original_cut is None:
+            assert isinstance(manifest, ExecutableRunManifestV20)
+            with status_repository(root) as repository:
+                if (
+                    len(managed_original_settlements(repository, manifest))
+                    != manifest.batch_shard_count
+                ):
+                    raise LifecycleError(
+                        "validation",
+                        "Collect and verify the original Gemini Batch sources.",
+                    )
+        bundle_id = (
+            plan.bundle_id
+            if plan is not None
+            else original_cut.bundle_id
+            if original_cut is not None
+            else export_managed_batch_audit(
+                run_id, root, bundle_id=None
+            ).manifest.bundle_id
+        )
+        _no_event_loop("managed_batch_retry")
+        status = asyncio.run(
+            aretry_gemini_batch(
+                run_id,
+                store=root,
+                bundle_id=bundle_id,
+                retry_id=retry_id,
+                request_uids=request_uids,
+                wait_seconds=wait_seconds,
+                _require_first=action == "retry",
+                _resume=plan is not None,
+                _essay_scope=item_ids is not None and plan is None,
+            )
+        )
+
+        with status_repository(root) as repository:
+            assert isinstance(repository, AuthorityRepository)
+            plan = managed_retry_plan(repository, run_id, retry_id)
+            if plan is None:
+                return status
+            shards = tuple(retry_shards(repository, manifest, retry_id=retry_id))
+            settled = managed_retry_ready(repository, plan, shards) and all(
+                partition_disposition(repository, shard).closed for shard in shards
+            )
+            return retry_disposition(
+                repository,
+                status,
+                retry_id,
+                plan.bundle_id,
+                automatic=plan.automatic,
+                partitions=shards,
+                settled=settled,
+                empty=plan.member_count == 0,
+            )
 
 
 def get_batch_create_proof(
@@ -953,6 +1272,25 @@ def export_batch_crosswalk(
 
 def _batch_verification_scratch(root: Path) -> Path:
     return verification_scratch_directory(root, reject_internal_config=True)
+
+
+def get_managed_batch_result_cut(
+    run_id: str, *, store: Path, scope: Literal["original", "cumulative"]
+) -> BatchAuditReportV1:
+    """Verify the saved original or latest cumulative named Batch audit offline."""
+    from judgmentllm.execution.managed_batch_exports import (
+        read_scoped_managed_batch_audit,
+    )
+
+    root = store.resolve()
+    with _errors(run_id, root):
+        if not directory_uses_authority(root):
+            raise LifecycleError(
+                "unsupported_capability", "Use a saved managed Batch run."
+            )
+        return read_scoped_managed_batch_audit(
+            run_id, root, original=scope == "original"
+        )
 
 
 def get_batch_result_cut(
@@ -1122,6 +1460,8 @@ def _batch_status(
     original_job_offset: int = 0,
     include_storage: bool = False,
 ) -> BatchRunStatusV1:
+    from judgmentllm.persistence.authority_repository import AuthorityRepository
+
     with (
         _errors(identifier, root),
         status_repository(root, preserve=preserve_files) as repository,
@@ -1163,6 +1503,18 @@ def _batch_status(
                     else 1
                 ),
             )
+            if (
+                isinstance(repository, AuthorityRepository)
+                and isinstance(manifest, ExecutableRunManifestV20)
+                and manifest.native_batch_retry_version == 1
+            ):
+                from judgmentllm.execution._gemini_study_retry import (
+                    gemini_retry_batch_detail,
+                )
+
+                batch_detail = gemini_retry_batch_detail(
+                    repository, manifest, batch_detail
+                )
             cache_usage = None
             if (
                 isinstance(manifest, ExecutableRunManifestV20)
@@ -1600,7 +1952,43 @@ async def _control_managed_batch(
             status = status.model_copy(update={"outcome": "partial"})
         if original_only:
             return _managed_original_anthropic_audit(identifier, root, budget, status)
+        if seal is None and action in ("collect", "resume", "wait") and not interrupted:
+            _retain_managed_retry_audit(root, status)
         return status
+
+
+def _retain_managed_retry_audit(root: Path, status: BatchRunStatusV1) -> None:
+    """Retain the original and settled cumulative cuts through ordinary collection."""
+    from judgmentllm.execution.managed_batch_exports import (
+        export_managed_batch_audit,
+        has_unpublished_batch_projection,
+    )
+    from judgmentllm.persistence.authority_repository import AuthorityRepository
+
+    if status.batch.recovery_required or status.batch.local_stop:
+        return
+    run_id = status.run_id
+    with status_repository(root) as repository:
+        assert isinstance(repository, AuthorityRepository)
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        eligible_scope = (
+            isinstance(manifest, ExecutableRunManifestV20)
+            and manifest.native_batch_retry_version == 1
+        ) or (
+            isinstance(manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14))
+            and manifest.ordinary_partition is not None
+            and manifest.ordinary_partition.original_admission == "provider_capacity"
+        )
+        if (
+            not isinstance(manifest, NativeBatchManifest)
+            or not eligible_scope
+            or status.batch.jobs < manifest.batch_shard_count
+            or status.batch.accepted_jobs + status.batch.fenced_retry_jobs
+            != status.batch.jobs
+            or not has_unpublished_batch_projection(repository, run_id, manifest)
+        ):
+            return
+    export_managed_batch_audit(run_id, root, bundle_id=None)
 
 
 def _managed_original_anthropic_audit(
@@ -1650,6 +2038,9 @@ async def _control_managed_gemini_batch(
     options: BatchControlOptionsV1 | None,
     scheduled: CollectWaitPass | None,
     fault: Fault | None,
+    retry: tuple[str, str, Sequence[str] | None] | None = None,
+    require_first: bool = False,
+    essay_scope: bool = False,
 ) -> BatchRunStatusV1:
     from judgmentllm.execution._managed_gemini import run_managed_gemini
 
@@ -1664,6 +2055,9 @@ async def _control_managed_gemini_batch(
             options=options,
             scheduled=scheduled,
             fault=fault,
+            retry=retry,
+            require_first=require_first,
+            essay_scope=essay_scope,
         )
         if (progress := managed_collection_progress()) is not None:
             progress.verifying()
@@ -1674,6 +2068,8 @@ async def _control_managed_gemini_batch(
                 status.provider_pressure
                 and not status.batch.accepted_collection_pending
             )
+        if not pending and action in ("collect", "resume", "wait"):
+            _retain_managed_retry_audit(root, status)
         if failed:
             return status.model_copy(update={"outcome": "error"})
         if status.outcome == "ok" and (
@@ -1681,7 +2077,8 @@ async def _control_managed_gemini_batch(
             and action != "poll"
             or status.batch.unresolved_operations
             or action != "poll"
-            and status.batch.accepted_jobs < status.batch.jobs
+            and status.batch.accepted_jobs + status.batch.fenced_retry_jobs
+            < status.batch.jobs
             or action in ("collect", "wait", "resume")
             and status.batch.recovery_required
         ):
@@ -3612,6 +4009,7 @@ def inspect_anthropic_batch_retry(
     bundle_id: str,
     request_uids: Sequence[str] | None = None,
     expected_create_proof_sha256: str | None = None,
+    _visit: Callable[[Repository, AnthropicBatchRetryRequestV1], None] | None = None,
 ) -> AnthropicBatchRetrySelectionV1:
     """Inspect verified original Messages Batch expirations without credentials."""
     from judgmentllm.execution.anthropic_batch_retry import inspect
@@ -3645,6 +4043,7 @@ def inspect_anthropic_batch_retry(
                 bundle_id=bundle_id,
                 request_uids=request_uids,
                 expected_create_proof_sha256=expected_create_proof_sha256,
+                visit=_visit,
             )[0]
     identifier, root, scratch = _retry_scope(run_id, store, bundle_id)
     legacy = ReadOnlyRepository(root, preserve_files=True, scratch_directory=scratch)
@@ -3680,6 +4079,9 @@ async def aretry_anthropic_batch(
     options: BatchControlOptionsV1 | None = None,
     wait_seconds: float | None = None,
     _fault: Fault | None = None,
+    _concurrent_partitions: bool = False,
+    _resume: bool = False,
+    _automatic: bool = False,
 ) -> AnthropicBatchRetryStatusV1:
     """Submit a retry job or wait and advance a registered Messages wave retry."""
     entered = asyncio.get_running_loop().time()
@@ -3698,6 +4100,9 @@ async def aretry_anthropic_batch(
             pass_options,
             _fault,
             scheduled,
+            concurrent_partitions=_concurrent_partitions,
+            resume=_resume,
+            automatic=_automatic,
         )
 
     if wait_seconds is None:
@@ -3723,6 +4128,10 @@ async def _retry_anthropic_batch_pass(
     options: BatchControlOptionsV1,
     fault: Fault | None,
     scheduled: CollectWaitPass | None,
+    *,
+    concurrent_partitions: bool = False,
+    resume: bool = False,
+    automatic: bool = False,
 ) -> AnthropicBatchRetryStatusV1:
     selected = discover_store(store)
     if directory_uses_authority(selected):
@@ -3737,6 +4146,9 @@ async def _retry_anthropic_batch_pass(
             options,
             fault,
             scheduled,
+            concurrent_partitions=concurrent_partitions,
+            resume=resume,
+            automatic=automatic,
         )
     from judgmentllm.execution._anthropic_original_waves import control_original_waves
     from judgmentllm.execution.anthropic_batch import (
@@ -3848,6 +4260,10 @@ async def _retry_managed_anthropic_batch_pass(
     options: BatchControlOptionsV1,
     fault: Fault | None,
     scheduled: CollectWaitPass | None,
+    *,
+    concurrent_partitions: bool = False,
+    resume: bool = False,
+    automatic: bool = False,
 ) -> AnthropicBatchRetryStatusV1:
     from judgmentllm.execution._managed_anthropic_ordinary import (
         run_managed_anthropic_ordinary,
@@ -3856,7 +4272,14 @@ async def _retry_managed_anthropic_batch_pass(
 
     with _errors(run_id, root):
         _require_sha256(bundle_id, "Batch audit bundle ID")
-        retry = command(retry_id, bundle_id, request_uids, expected_create_proof_sha256)
+        retry = command(
+            retry_id, bundle_id, request_uids, expected_create_proof_sha256
+        ).model_copy(
+            update={
+                "concurrent_partitions": concurrent_partitions,
+                "automatic": automatic,
+            }
+        )
         with status_repository(root) as repository:
             manifest = _load_manifest(repository, run_id, unsealed=False)
         if not isinstance(manifest, ExecutableRunManifestV14):
@@ -3870,6 +4293,7 @@ async def _retry_managed_anthropic_batch_pass(
                 "Retry wait requires ordinary Anthropic Messages Batch waves",
             )
         budget = _anthropic_retry_budget(manifest, options, scheduled)
+        budget.resume_existing_retry = resume
         receipt = None
         interrupted = False
         try:
@@ -3913,7 +4337,7 @@ def _anthropic_retry_report(
     from judgmentllm.execution.anthropic_batch_retry import create_commitment, read_plan
 
     identifier, retry_id, bundle_id = manifest.run_id, retry.retry_id, retry.bundle_id
-    plan = read_plan(repository, identifier)
+    plan = read_plan(repository, identifier, retry_id)
     if plan is None or plan.command != retry:
         raise LifecycleError(
             "partial_completion",
@@ -3930,11 +4354,12 @@ def _anthropic_retry_report(
         (identifier, retry_id),
     ).fetchone()[0]
     retried = repository.connection.execute(
-        "SELECT coalesce(sum(json_extract(p.record_json,'$.member_count')),0) "
-        "FROM batch_preparations p WHERE p.run_id=? AND p.ordinal>=? "
-        "AND EXISTS (SELECT 1 FROM submissions s WHERE s.run_id=p.run_id "
-        "AND s.batch_uid=p.shard_id AND s.certainty='accepted')",
-        (identifier, manifest.batch_shard_count),
+        "SELECT count(*) FROM batch_members m JOIN attempts a "
+        "ON a.run_id=m.run_id AND a.attempt_id=m.attempt_id "
+        "WHERE m.run_id=? AND a.authorization_id=? "
+        "AND EXISTS (SELECT 1 FROM submissions s WHERE s.run_id=m.run_id "
+        "AND s.batch_uid=m.batch_uid AND s.certainty='accepted')",
+        (identifier, retry_id),
     ).fetchone()[0]
     selected = len(plan.request_uids)
     return AnthropicBatchRetryStatusV1.model_validate(
@@ -3968,6 +4393,9 @@ def retry_anthropic_batch(
     spec: RunSpecification | None = None,
     options: BatchControlOptionsV1 | None = None,
     wait_seconds: float | None = None,
+    _concurrent_partitions: bool = False,
+    _resume: bool = False,
+    _automatic: bool = False,
 ) -> AnthropicBatchRetryStatusV1:
     _no_event_loop("retry_anthropic_batch")
     return asyncio.run(
@@ -3981,6 +4409,9 @@ def retry_anthropic_batch(
             spec=spec,
             options=options,
             wait_seconds=wait_seconds,
+            _concurrent_partitions=_concurrent_partitions,
+            _resume=_resume,
+            _automatic=_automatic,
         )
     )
 
@@ -3991,6 +4422,7 @@ def inspect_openai_batch_retry(
     store: str | Path,
     bundle_id: str,
     request_uids: Sequence[str] | None = None,
+    _visit: Callable[[Repository, OpenAIBatchRetryRequest], None] | None = None,
 ) -> OpenAIBatchRetrySelection:
     """Read the evidence for all or selected original requests without credentials."""
     with _errors():
@@ -4010,6 +4442,7 @@ def inspect_openai_batch_retry(
                     str(run_id),
                     bundle_id=bundle_id,
                     request_uids=request_uids,
+                    visit=_visit,
                 )
         scratch = _batch_verification_scratch(Path(store).resolve())
         identifier, root = resolve_run_for_inspection(
@@ -4038,13 +4471,21 @@ async def aretry_openai_batch(
     spec: RunSpecification | None = None,
     options: BatchControlOptionsV1 | None = None,
     wait_seconds: float | None = None,
+    _concurrent_partitions: bool = False,
+    _resume: bool = False,
+    _automatic: bool = False,
 ) -> OpenAIBatchRetryStatusV1:
     """Submit one job or explicitly wait and advance a saved retry selection."""
     from judgmentllm.execution._openai_batch_retry_dispatch import retry_command
 
     entered = asyncio.get_running_loop().time()
     with _errors():
-        command = retry_command(retry_id, bundle_id, request_uids)
+        command = retry_command(retry_id, bundle_id, request_uids).model_copy(
+            update={
+                "concurrent_partitions": _concurrent_partitions,
+                "automatic": _automatic,
+            }
+        )
         spec = _checked_spec(spec) if spec is not None else None
         selected = discover_store(store, spec)
         managed = directory_uses_authority(selected)
@@ -4059,7 +4500,7 @@ async def aretry_openai_batch(
     ) -> OpenAIBatchRetryStatusV1:
         if managed:
             return await _retry_managed_openai_batch_pass(
-                identifier, root, command, spec, pass_options, scheduled
+                identifier, root, command, spec, pass_options, scheduled, resume=_resume
             )
         assert scratch is not None
         return await _retry_openai_batch_pass(
@@ -4080,6 +4521,8 @@ async def _retry_managed_openai_batch_pass(
     spec: RunSpecification | None,
     options: BatchControlOptionsV1,
     scheduled: CollectWaitPass | None,
+    *,
+    resume: bool = False,
 ) -> OpenAIBatchRetryStatusV1:
     from judgmentllm.execution._managed_openai_ordinary import (
         run_managed_openai_ordinary,
@@ -4107,6 +4550,7 @@ async def _retry_managed_openai_batch_pass(
                     "Retry wait requires ordinary OpenAI Responses Batch waves",
                 )
         budget = InvocationBudget(options, waiting=scheduled is not None)
+        budget.resume_existing_retry = resume
         if scheduled is not None:
             budget.schedule_pass(scheduled)
         interrupted = False
@@ -4463,6 +4907,9 @@ def retry_openai_batch(
     spec: RunSpecification | None = None,
     options: BatchControlOptionsV1 | None = None,
     wait_seconds: float | None = None,
+    _concurrent_partitions: bool = False,
+    _resume: bool = False,
+    _automatic: bool = False,
 ) -> OpenAIBatchRetryStatusV1:
     _no_event_loop("retry_openai_batch")
     return asyncio.run(
@@ -4475,6 +4922,9 @@ def retry_openai_batch(
             spec=spec,
             options=options,
             wait_seconds=wait_seconds,
+            _concurrent_partitions=_concurrent_partitions,
+            _resume=_resume,
+            _automatic=_automatic,
         )
     )
 

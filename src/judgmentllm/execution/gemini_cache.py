@@ -51,6 +51,23 @@ class GeminiCacheLifetime(IntegrityError):
     """A resource is not suitable for the requested dispatch window."""
 
 
+class GeminiCacheCreateLimit(GeminiCacheLifetime):
+    """The count of checked cache creation intents reached the sealed cap."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        super().__init__("The saved run's Gemini cache creation limit is exhausted.")
+
+
+def gemini_cache_intent_count(repository: Repository, run_id: str) -> int:
+    return int(
+        repository.connection.execute(
+            "SELECT count(*) FROM artifacts WHERE run_id=? AND media_type=?",
+            (run_id, _INTENT_MEDIA),
+        ).fetchone()[0]
+    )
+
+
 class GeminiCacheCohort(EvidenceModel):
     run_id: ID
     manifest_sha256: SHA256
@@ -70,6 +87,10 @@ class GeminiCacheIntent(EvidenceModel):
     ttl_seconds: int = Field(gt=0)
     payload_sha256: SHA256
     forwarding_version: Literal[1] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    batch_retry_partition: ID | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -407,7 +428,10 @@ def iter_original_gemini_caches(
 
 
 def gemini_cache_usage(
-    repository: Repository, run_id: str
+    repository: Repository,
+    run_id: str,
+    *,
+    retry_partitions: tuple[str, ...] | None = None,
 ) -> GeminiCacheUsageV1 | None:
     """Aggregate each confirmed named resource once, including prior generations."""
     creates = unresolved = rejected = unsent = reported = prefix_tokens = storage = 0
@@ -416,6 +440,11 @@ def gemini_cache_usage(
     for intent, receipt, was_rejected in iter_original_gemini_caches(
         repository, run_id
     ):
+        if (
+            retry_partitions is not None
+            and intent.batch_retry_partition not in retry_partitions
+        ):
+            continue
         creates += 1
         if receipt is None:
             if was_rejected:
@@ -488,6 +517,7 @@ class RunOwnedGeminiCache:
         authorize_create: Callable[[GeminiCacheIntent], None],
         max_creates: int | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        batch_retry_partition: str | None = None,
     ) -> tuple[GeminiCacheIntent, GeminiCacheReceipt | None]:
         """Return a usable generation or durably reserve one unsent create."""
         if (
@@ -501,18 +531,18 @@ class RunOwnedGeminiCache:
         raw = plan.create_body(ttl_seconds)
         cohort = plan.cohort
         with self._local(cohort) as (repository, store):
+            if batch_retry_partition is not None and not repository.managed_authority:
+                raise IntegrityError(
+                    "Gemini cache retry requires managed Batch authority."
+                )
 
             def require_create_slot() -> None:
-                if max_creates is None:
-                    return
-                count = repository.connection.execute(
-                    "SELECT COUNT(*) FROM artifacts WHERE run_id=? AND media_type=?",
-                    (cohort.run_id, _INTENT_MEDIA),
-                ).fetchone()[0]
-                if count >= max_creates:
-                    raise GeminiCacheLifetime(
-                        "The saved run's Gemini cache creation limit is exhausted."
-                    )
+                if (
+                    max_creates is not None
+                    and gemini_cache_intent_count(repository, cohort.run_id)
+                    >= max_creates
+                ):
+                    raise GeminiCacheCreateLimit(max_creates)
 
             generations = tuple(gemini_cache_generations(store, cohort))
             if generations:
@@ -521,6 +551,10 @@ class RunOwnedGeminiCache:
                     if not _create_unsent(repository, store, prior):
                         raise GeminiCacheUnresolved(
                             "Original Gemini cache creation is unresolved. Possible charges remain."
+                        )
+                    if prior.batch_retry_partition not in (None, batch_retry_partition):
+                        raise GeminiCacheUnresolved(
+                            "Resume the original Gemini Batch cache creation."
                         )
                     if (prior.ttl_seconds, prior.payload_sha256) != (
                         ttl_seconds,
@@ -543,14 +577,23 @@ class RunOwnedGeminiCache:
                     return prior, None
                 current = now().timestamp()
                 if receipt is not None and receipt.expires_at > current:
-                    if (
-                        receipt.expires_at <= current + required_seconds
-                        or receipt.expires_at - receipt.created_at > prior.ttl_seconds
-                    ):
+                    if receipt.expires_at - receipt.created_at > prior.ttl_seconds:
+                        raise GeminiCacheLifetime(
+                            "The existing Gemini cache exceeds its sealed lifetime."
+                        )
+                    if receipt.expires_at > current + required_seconds:
+                        return prior, receipt
+                    if batch_retry_partition is None:
                         raise GeminiCacheLifetime(
                             "The existing Gemini cache may expire during this dispatch."
                         )
-                    return prior, receipt
+            if batch_retry_partition is not None and any(
+                prior.batch_retry_partition == batch_retry_partition
+                for prior, _, _ in generations
+            ):
+                raise GeminiCacheLifetime(
+                    "The Gemini Batch retry cache successor cannot cover dispatch."
+                )
             require_create_slot()
             intent = GeminiCacheIntent(
                 cohort=cohort,
@@ -558,6 +601,7 @@ class RunOwnedGeminiCache:
                 ttl_seconds=ttl_seconds,
                 payload_sha256=bytes_digest(raw),
                 forwarding_version=1,
+                batch_retry_partition=batch_retry_partition,
             )
             authorize_create(intent)
             identity = store.put(canonical_bytes(intent), _INTENT_MEDIA)

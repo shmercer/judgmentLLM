@@ -322,7 +322,8 @@ synthetic fixture checks the archived native winner schema, reversed and
 repeated occurrences, original receipt recovery and R exports. The comparative
 scope on those seals has no keyring or remote operation admission. Managed
 ordinary Developer Batch uses its admitted original-job controller. Selected-member
-retry retains its separate qualification gate.
+retry on newly sealed managed runs uses the saved-run contract. Authentic
+selected-member replay remains a separate evidence requirement.
 [Gemini comparative Batch scope](native-batch.md#native-comparative-preparation)
 
 OpenAI has scoped offline Batch compilers for strict native output and explicit

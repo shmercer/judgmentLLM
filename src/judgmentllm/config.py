@@ -153,6 +153,7 @@ class ExecutionSpec(StrictModel):
         default=None, exclude_if=lambda value: value is None
     )
     original_only: bool = Field(default=False, exclude_if=lambda value: not value)
+    automatic_retry: bool = Field(default=False, exclude_if=lambda value: not value)
     batch_capacity: BatchProcessingCapacity | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -163,6 +164,8 @@ class ExecutionSpec(StrictModel):
             raise ValueError("execution.bulk_limits requires mode: bulk_live")
         if self.batch_capacity is not None and self.mode != "batch_native":
             raise ValueError("execution.batch_capacity requires mode: batch_native")
+        if self.automatic_retry and self.mode != "batch_native":
+            raise ValueError("execution.automatic_retry requires mode: batch_native")
         if self.groups is not None and self.grouping != "grouped":
             raise ValueError("execution.groups requires grouping: grouped")
         return self

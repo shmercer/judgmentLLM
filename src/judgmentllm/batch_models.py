@@ -294,6 +294,7 @@ class BatchDetailV1(EvidenceModel):
     cancel_all: bool
     jobs: int = Field(ge=0)
     accepted_jobs: int = Field(ge=0)
+    fenced_retry_jobs: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
     unresolved_operations: int = Field(ge=0)
     missing_members: int = Field(ge=0)
     conflicts: int = Field(ge=0)
@@ -459,7 +460,42 @@ class GeminiCacheUsageV1(EvidenceModel):
     actual_charge_usd: float | None = None
 
 
+class BatchRetryOutcomeV1(EvidenceModel):
+    """Operation-scoped result and observed usage for a saved Batch retry."""
+
+    operation_id: ID
+    original_bundle_id: SHA256
+    origin: Literal["explicit", "automatic"]
+    disposition: Literal["pending", "settled", "no_eligible_members"]
+    authorized_requests: int = Field(ge=0)
+    settled_requests: int = Field(ge=0)
+    verified_member_receipts: int = Field(ge=0)
+    complete_scientific_units: int = Field(ge=0)
+    planned_partitions: int = Field(ge=0)
+    accepted_requests: int = Field(ge=0)
+    unsent_requests: int = Field(ge=0)
+    failed_requests: int = Field(ge=0)
+    uncertain_requests: int = Field(ge=0)
+    fenced_requests: int = Field(ge=0)
+    fence_reasons: dict[str, int] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+    unknown_usage_requests: int = Field(ge=0)
+    cache_resources: GeminiCacheUsageV1 | None = None
+    bound_cache_resources: int = Field(ge=0)
+    reused_cache_resources: int = Field(ge=0)
+    unused_cache_resources: int = Field(ge=0)
+    known_input_tokens: int | None
+    known_output_tokens: int | None
+    known_cache_read_tokens: int | None
+    known_cache_write_tokens: int | None
+    actual_charge_usd: float | None = None
+
+
 class BatchRunStatusV1(EvidenceModel):
+    retry_operation: BatchRetryOutcomeV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     result_expirations: tuple[BatchResultExpiryV1, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )

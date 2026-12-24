@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Literal, Self
+from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -16,6 +16,10 @@ from judgmentllm.persistence.models import SHA256
 
 GeminiBackend = Literal["developer", "vertex"]
 GeminiRetryCandidateCode = Literal[13, 14]
+
+
+if TYPE_CHECKING:
+    from judgmentllm.persistence.repository import Repository
 
 
 class GeminiBatchSettledSourceV1(EvidenceModel):
@@ -69,7 +73,7 @@ class GeminiBatchRetryInspectionV1(EvidenceModel):
     bundle_id: SHA256
     backend: GeminiBackend
     candidates: tuple[GeminiBatchRetryCandidateV1, ...]
-    dispatch_qualified: Literal[False] = False
+    dispatch_qualified: bool = False
 
 
 def partition_retry_inputs(
@@ -145,10 +149,13 @@ def require_gemini_retry_qualification(backend: GeminiBackend) -> None:
 def inspect_terminal_candidates(
     run_id: str,
     root: Path,
-    bundle_id: str,
+    bundle_id: str | None,
     request_uids: Sequence[str] | None,
     *,
     existing_retry: str | None = None,
+    visit: Callable[[Repository, GeminiBatchRetryCandidateV1], None] | None = None,
+    essay_scope: bool = False,
+    require_original_settlement: bool = False,
 ) -> GeminiBatchRetryInspectionV1:
     from judgmentllm._lifecycle_store import status_repository
     from judgmentllm.batch_models import (
@@ -161,6 +168,7 @@ def inspect_terminal_candidates(
         GeminiStudyCursorV1,
         GeminiStudyMediaV1,
     )
+    from judgmentllm.execution._gemini_study_release import managed_original_settlements
     from judgmentllm.execution._vertex_batch_results import SOURCE as VERTEX_SOURCE
     from judgmentllm.execution.batch_exports import (
         BatchAuditReportV5,
@@ -168,13 +176,22 @@ def inspect_terminal_candidates(
         _study_member_source,  # pyright: ignore[reportPrivateUsage]
         export_batch_audit,
     )
+    from judgmentllm.execution.batch_retry_selection import verified_essay_subset
     from judgmentllm.execution.gemini_batch import SOURCE
-    from judgmentllm.execution.managed_batch_exports import inspect_managed_batch_audit
+    from judgmentllm.execution.managed_batch_exports import (
+        _current_cut,  # pyright: ignore[reportPrivateUsage]
+        inspect_managed_batch_audit,
+    )
     from judgmentllm.execution.native_batch import members_for_manifest
+    from judgmentllm.execution.native_retry_disposition import original_source_disputed
     from judgmentllm.persistence.artifacts import ArtifactStore
     from judgmentllm.persistence.authority import directory_uses_authority
     from judgmentllm.persistence.authority_repository import AuthorityRepository
-    from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+    from judgmentllm.persistence.hashing import (
+        bytes_digest,
+        canonical_bytes,
+        semantic_digest,
+    )
     from judgmentllm.persistence.models import IntegrityError
     from judgmentllm.persistence.native_batch import read_registered_metadata
     from judgmentllm.persistence.repository import ReadOnlyRepository
@@ -202,6 +219,10 @@ def inspect_terminal_candidates(
             "Gemini retry selection must contain unique original request UIDs",
         )
     candidates: list[GeminiBatchRetryCandidateV1] = []
+    dispositions: dict[str, bool] = {}
+    selected_candidates: set[str] = set()
+    settled_sources = 0
+    require_all_sources = require_original_settlement and request_uids is None
     reader = (
         status_repository(root)
         if managed
@@ -216,21 +237,50 @@ def inspect_terminal_candidates(
                 "Gemini study retry inspection has a different original seal"
             )
         backend = manifest.batch_context.study_capacity.backend
+        dispatch_qualified = (
+            managed
+            and isinstance(manifest, ExecutableRunManifestV20)
+            and manifest.native_batch_retry_version == 1
+        )
         vertex = backend == "vertex"
         store = ArtifactStore(
             repository.run_directory(run_id), create=False, bounded_reads=managed
         )
-        report = (
-            inspect_managed_batch_audit(repository, store, manifest, bundle_id)
-            if isinstance(repository, AuthorityRepository)
-            else historical_audit
-        )
-        if not isinstance(report, BatchAuditReportV5):
-            raise LifecycleError(
-                "validation", "Gemini retry inspection requires a study Batch audit"
+        if bundle_id is None and isinstance(repository, AuthorityRepository):
+            cut = _current_cut(
+                repository, run_id, repository.get_manifest(run_id).artifact.sha256
             )
-        cut = report.manifest.cut
+            bundle_id = semantic_digest("native-batch-audit-v1", [run_id, cut])
+        else:
+            report = (
+                inspect_managed_batch_audit(repository, store, manifest, bundle_id)
+                if isinstance(repository, AuthorityRepository) and bundle_id is not None
+                else historical_audit
+            )
+            if not isinstance(report, BatchAuditReportV5):
+                raise LifecycleError(
+                    "validation", "Gemini retry inspection requires a study Batch audit"
+                )
+            cut = report.manifest.cut
+            bundle_id = report.manifest.bundle_id
 
+        # Previously registered selectors retain their original named evidence.
+        check_settlement = dispatch_qualified and (
+            require_original_settlement or existing_retry is None
+        )
+        original_settlements = {}
+        if check_settlement and isinstance(manifest, ExecutableRunManifestV20):
+            original_settlements = managed_original_settlements(
+                repository, manifest, cut
+            )
+            if (
+                require_original_settlement
+                and len(original_settlements) != manifest.batch_shard_count
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Collect and verify the original Gemini Batch sources.",
+                )
         for shard in iter_verified_gemini_study_shards(repository, manifest):
             submission = repository.connection.execute(
                 "SELECT s.submission_id FROM submissions s JOIN events e "
@@ -250,13 +300,39 @@ def inspect_terminal_candidates(
                 "AND fact_seq<=? AND json_extract(record_json,'$.exhausted')=1 LIMIT 1",
                 (run_id, prefix + identifier, cut.fact_high_water_mark),
             ).fetchone()
-            if ready is None:
-                continue
 
             def fact_at(kind: str, entity: str) -> bytes:
                 return _gemini_fact_at(
                     repository, store, run_id, cut.fact_high_water_mark, kind, entity
                 )
+
+            if check_settlement and shard.shard_id not in original_settlements:
+                continue
+            if original_settlements.get(shard.shard_id) == "no_output":
+                if not original_source_disputed(
+                    repository, run_id, shard.shard_id, identifier
+                ):
+                    settled_sources += 1
+                    if essay_scope:
+                        members = tuple(
+                            members_for_manifest(repository, run_id, shard.shard_id)
+                        )
+                        if (
+                            len(members) != shard.member_count
+                            or shard_membership_digest(manifest, members)
+                            != shard.membership_sha256
+                        ):
+                            raise IntegrityError(
+                                "Gemini terminal absence differs from its original membership"
+                            )
+                        dispositions.update(
+                            (member.request_uid, False)
+                            for member in members
+                            if member.request_uid in selected
+                        )
+                continue
+            if ready is None:
+                continue
 
             terminal = fact_at("status", identifier)
             if (
@@ -291,7 +367,9 @@ def inspect_terminal_candidates(
                 raise IntegrityError(
                     "Gemini retry cursor differs from its original result source"
                 )
-            if not any(item[2] in (13, 14) for item in positions.values()):
+            if not (essay_scope or require_all_sources) and not any(
+                item[2] in (13, 14) for item in positions.values()
+            ):
                 continue
             members = tuple(members_for_manifest(repository, run_id, shard.shard_id))
             if (
@@ -318,7 +396,11 @@ def inspect_terminal_candidates(
                 "WHERE f.run_id=? AND f.kind='conflict' AND m.shard_id=? LIMIT 1",
                 (run_id, shard.shard_id),
             ).fetchone()
-            if disputed is not None:
+            if (
+                original_source_disputed(repository, run_id, shard.shard_id, identifier)
+                if managed
+                else disputed is not None
+            ):
                 continue
             receipts: dict[str, tuple[BatchMemberReceiptV1, str]] = {}
             for key, raw, digest in records:
@@ -358,6 +440,7 @@ def inspect_terminal_candidates(
                 raise IntegrityError(
                     "Gemini retry lacks the original create acceptance"
                 )
+            settled_sources += 1
             authority = getattr(
                 create, "authority_sha256" if vertex else "carrier_sha256"
             )
@@ -380,7 +463,8 @@ def inspect_terminal_candidates(
                     continue
                 code = positions[member.member_key][2]
                 receipt, receipt_sha = receipts[member.member_key]
-                if code not in (13, 14) or receipt.kind != "provider_error":
+                retry_code = code in (13, 14) and receipt.kind == "provider_error"
+                if not essay_scope and not retry_code:
                     continue
                 attempt = repository.get_attempt(run_id, member.attempt_id)
                 if (
@@ -395,6 +479,20 @@ def inspect_terminal_candidates(
                 prior_retry = repository.get_attempt_for_request(
                     run_id, member.request_uid, attempt_number=2
                 )
+                if (
+                    essay_scope
+                    and prior_retry is None
+                    and not retry_code
+                    and (
+                        receipt.kind in ("response", "refusal")
+                        or receipt.kind == "provider_error"
+                        and type(code) is int
+                        and code not in (13, 14)
+                    )
+                ):
+                    dispositions[member.request_uid] = False
+                if not retry_code:
+                    continue
                 candidate = terminal_retry_candidate(
                     source,
                     request_uid=member.request_uid,
@@ -414,8 +512,21 @@ def inspect_terminal_candidates(
                     ),
                 )
                 if candidate is not None:
-                    candidates.append(candidate)
-    if selected and selected != {candidate.request_uid for candidate in candidates}:
+                    if essay_scope:
+                        dispositions[member.request_uid] = True
+                    if selected:
+                        selected_candidates.add(candidate.request_uid)
+                    if visit is None:
+                        candidates.append(candidate)
+                    else:
+                        visit(repository, candidate)
+    if require_all_sources and settled_sources != manifest.batch_shard_count:
+        raise LifecycleError(
+            "validation", "Collect and verify the original Gemini Batch sources."
+        )
+    if essay_scope:
+        verified_essay_subset(tuple(selected), dispositions)
+    elif selected and selected != selected_candidates:
         raise LifecycleError(
             "validation",
             "At least one selected request has no verified terminal retry candidate",
@@ -425,4 +536,5 @@ def inspect_terminal_candidates(
         bundle_id=bundle_id,
         backend=backend,
         candidates=tuple(candidates),
+        dispatch_qualified=dispatch_qualified,
     )

@@ -2188,6 +2188,113 @@ outcome before proof admission may omit the echo. Continue to select
 result cuts with `results provenance --bundle-id`.
 [Proof fields and commitment](data-contracts.md#original-openai-batch-create-proof-v1)
 
+## Retry a saved ordinary managed native Batch
+
+Use the consolidated JudgmentLLM installation for ordinary OpenAI Responses,
+Anthropic Messages and Gemini Developer native Batch. Preparation is local and
+defaults to explicit retry. Add `--automatic-retry` at preparation to permit
+qualifying retries on an advancing resume or wait. Both origins share one
+extra physical attempt per original. [Eligibility matrix](native-batch.md#saved-run-retry)
+
+Run these Bash blocks separately after reviewing each response. If R prepared
+the run, skip preparation. Use the original directory and run ID from
+the rubricLLM `scoring_status()` envelope (`run_id` and `artifacts$store`),
+or the comparative `reference$run_id` and `reference$store`. Keep the original R reference and schedule to resume in R.
+
+```bash
+run=writing-study
+store=./batch-store
+batch() { judgmentllm batch "$1" --run "$run" --store "$store" --json "${@:2}"; }
+batch prepare --config study.json
+batch status
+batch submit
+batch collect --wait --wait-seconds 120
+# Explicitly advance original jobs when needed. This can send jobs.
+batch collect --wait --wait-seconds 120 --advance-waves
+```
+
+After original settlement, this loop reads every inspection page offline
+using `jq`. `data.automatic_retry` is the saved policy. `eligible_explicit`,
+`eligible_automatic`, `total` and `reasons` report run-wide counts. Match
+the current page's `groups`, `requests` and `candidates` by `request_uid`.
+Start the loop again if its cursor expires or evidence changes. An
+all-eligible retry needs no pages or selector files.
+
+```bash
+inspect_retry() {
+  local cursor= page
+  local -a position=()
+  while :; do
+    page=$(batch retry --inspect --page-size 128 "${position[@]}") || return
+    jq -e '.data | {automatic_retry, total, eligible_explicit, reasons,
+                    groups, requests, candidates}' <<<"$page" || return
+    cursor=$(jq -r '.data.next_cursor // empty' <<<"$page") || return
+    [[ -n $cursor ]] || break
+    position=(--cursor "$cursor")
+  done
+}
+inspect_retry
+batch result-cut --scope original > original-cut.json
+```
+
+Choose verified original IDs from inspection. An essay ID selects all its
+eligible requests on the settled original cut. Verified ineligible requests
+stay out of the selection. An unresolved or disputed request in the selection
+holds the new essay retry. An essay with only verified ineligible requests
+records a no-op. Comparative IDs preserve the original occurrences and
+orientations. Supply every ID from `groups[].pair_uids` for a comparative
+physical group. For larger explicit selections, `--item-id-file` and
+`--pair-uid-file` accept one ID per UTF-8 line. Save the original selector
+and retain the original credential for provider actions.
+
+```bash
+# Set verified original IDs, or use selection=() for all eligible.
+selection=(--item-id 001)
+# For comparisons use selection=(--pair-uid occurrence-1 --pair-uid occurrence-2).
+batch retry "${selection[@]}"
+batch retry --action outcome
+# If pending, resume the active operation under the original key.
+batch retry --action resume --wait-seconds 120
+batch retry --action outcome
+```
+
+Keep `data.retry_operation.operation_id`. An identical selection recovers its
+frozen operation, including an all-eligible selection. Repeat a settled
+selection to retrieve that earlier operation after disjoint work. Use
+`--action new` for a later disjoint selection after settlement. If its reply
+is lost, repeat the same `new` call with the same IDs.
+
+```bash
+# Keep the settled cumulative cut before trying another selection.
+batch result-cut --scope cumulative > cumulative-cut.json
+inspect_retry
+# Only run this after selecting a different verified eligible essay.
+batch retry --action new --item-id 002
+```
+
+Local status, inspection, outcome and result-cut reads never forward. Plain
+collection only reads accepted jobs. Exit 3 can indicate a pending operation
+with every job already accepted. Check `data.retry_operation.disposition` and
+continue the same operation as needed. Settlement can include failed or
+fenced requests. `uncertain_requests` is unresolved acceptance. Preserve the
+store and reconcile the saved send without resubmitting. Restore the original
+credential when needed. For incomplete groups, return to inspection. If a
+retry slot is used, reopen the saved operation. If the original is unsettled,
+continue original recovery. An empty eligible set needs no retry.
+
+Keep the returned `data.manifest` and its audit companions. Original and
+cumulative cuts have their own bundle IDs and retain scientific membership,
+attempts and observed usage. Each physical attempt contributes usage once.
+Read `unknown_usage_requests`, `actual_charge_usd` and operation-specific
+Gemini cache accounting from the outcome. Unreported usage and charges remain
+missing. Earlier named cuts remain readable after later operations.
+
+## Historical provider-specific Batch retry
+
+The following controls apply to their historical seals and installed readers.
+They may require the original audit cut, a create proof, or a historical
+retry ID. [Current managed workflow](#retry-a-saved-ordinary-managed-native-batch)
+
 ## Retry eligible OpenAI Responses Batch failures
 
 Collect the original ordinary Responses run and save the bundle ID from
@@ -2509,8 +2616,12 @@ the backend as well as the exact local preparation.
 Use `batch collect --wait` for accepted jobs, or add `--advance-waves` to
 authorize further original submissions. A local `batch status --original-job-offset N`
 lists the next page. `batch retry --inspect --bundle-id ID` reads candidates
-from the named audit. Production retry dispatch requires a separately qualified
-terminal failure category. [Study Batch workflow](native-batch.md#study-scale-gemini-batch)
+from the named audit. On a new managed retry seal, `batch retry --inspect`
+reads verified terminal dispositions and `batch retry --action resume`
+continues the saved operation. Verified codes 13 and 14 support explicit
+retry. A sealed opt-in permits automatic retry for code 14. Older Gemini
+Developer seals retain original recovery and named candidate inspection.
+[Study Batch workflow](native-batch.md#study-scale-gemini-batch)
 
 #### Historical one-job Developer seals
 

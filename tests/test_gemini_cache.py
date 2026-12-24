@@ -666,3 +666,61 @@ def test_gemini_request_checkpoint_does_not_prepare_a_second_cohort(
     assert len(wire) == 2
     assert json.loads(wire[0])["path"] == "/v1beta/cachedContents"
     assert json.loads(wire[1])["path"].endswith(":generateContent")
+
+
+def test_managed_batch_retry_short_cache_successor_is_bounded(
+    original: tuple[Path, bool, str],
+) -> None:
+    root, managed, seal = original
+    if not managed:
+        return
+    plan, _ = prompt_parts(seal)
+    when = _EPOCH
+    with owner(root, managed) as (cache, borrow):
+
+        def reserve(partition: str | None = None, max_creates: int | None = None):
+            return cache.reserve(
+                plan,
+                ttl_seconds=90,
+                required_seconds=10,
+                authorize_create=allow,
+                now=lambda: when,
+                max_creates=max_creates,
+                batch_retry_partition=partition,
+            )
+
+        first, receipt = reserve()
+        assert receipt is None
+        cache.arm_create(first)
+        cache.record_acceptance(
+            first, ack("old", when, 90), required_seconds=10, now=lambda: when
+        )
+        when += timedelta(seconds=85)
+        with pytest.raises(GeminiCacheLifetime, match="existing"):
+            reserve()
+        with pytest.raises(GeminiCacheLifetime, match="limit"):
+            reserve("retry-partition", 1)
+        retry, receipt = reserve("retry-partition", 2)
+        assert receipt is None and retry.generation == first.generation + 1
+        assert retry.cohort == first.cohort
+        assert reserve("retry-partition", 2) == (retry, None)
+        cache.arm_create(retry)
+        with pytest.raises(GeminiCacheUnresolved, match="unresolved"):
+            reserve("retry-partition")
+        accepted = cache.record_acceptance(
+            retry, ack("new", when, 90), required_seconds=10, now=lambda: when
+        )
+        assert reserve("retry-partition", 2) == (retry, accepted)
+        when += timedelta(seconds=85)
+        with pytest.raises(GeminiCacheLifetime, match="successor"):
+            reserve("retry-partition")
+        with borrow as (repository, _):
+            generations = list(
+                gemini_cache_generations(
+                    repository.receipt_store("original"), plan.cohort
+                )
+            )
+        assert [
+            (intent.generation, receipt.remote_id if receipt else None)
+            for intent, receipt, _ in generations
+        ] == [(1, "cachedContents/old"), (2, "cachedContents/new")]

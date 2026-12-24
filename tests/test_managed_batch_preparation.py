@@ -156,7 +156,13 @@ def test_managed_gemini_developer_preparation_reuses_its_exact_seal(
         )
         assert isinstance(historical_manifest, ExecutableRunManifestV20)
         assert historical_manifest.original_admission is None
-        scheduling_fields = {"original_admission", "batch_index_sha256"}
+        assert historical_manifest.native_batch_retry_version is None
+        assert manifest.native_batch_retry_version == 1
+        scheduling_fields = {
+            "original_admission",
+            "batch_index_sha256",
+            "native_batch_retry_version",
+        }
         assert manifest.model_dump(exclude=scheduling_fields) == (
             historical_manifest.model_dump(exclude=scheduling_fields)
         )

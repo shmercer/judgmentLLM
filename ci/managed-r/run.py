@@ -9,6 +9,7 @@ import json
 import os
 import runpy
 import shlex
+import socket
 import subprocess
 import sys
 import threading
@@ -245,6 +246,123 @@ def generative_witnesses(
 
     for provider, mode, exercise in cases:
         run_case(provider, mode, exercise)
+
+
+def native_batch_retry_witness(
+    package: str,
+    stage: Path,
+    source: Path,
+    scratch: Path,
+    rscript: str,
+    env: dict[str, str],
+    *,
+    provider: str = "gemini",
+    automatic: bool = False,
+) -> None:
+    # Require inherited isolation even when this witness is run outside CI.
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            with socket.socket(family):
+                raise RuntimeError(
+                    "Native Batch retry witnesses require IP socket isolation."
+                )
+        except PermissionError:
+            pass
+
+    mode = f"{provider}-automatic" if automatic else provider
+    work = scratch / f"native-batch-retry-{mode}"
+    work.mkdir(mode=0o700)
+    (work / "native-batch-retry").touch()
+    (work / "scheduled-provider").write_text(provider + "\n", encoding="ascii")
+    console = launcher(stage, source, "batch-scheduling", work)
+    fixture = runpy.run_path(str(source / "scripts" / f"{provider}_batch_fixture.py"))
+    service = fixture["Service"](
+        work if provider == "gemini" else work / "service.sqlite"
+    )
+    comparative = package == "pairwiseLLM"
+    if provider == "gemini":
+        for name, value in {
+            "study_prepare": True,
+            "study_pure_success": True,
+            "configured_media_chunks": True,
+            "shards": 3,
+            "model": "models/gemini-3.5-flash-lite",
+            "pairwise": comparative,
+            "study_failure_count": 2,
+        }.items():
+            service.set(name, value)
+        if automatic:
+            service.set("study_failure_code", 14, 0)
+            service.set("hold_job", True, 1)
+        key = {"GEMINI_API_KEY": "synthetic-gemini-developer-original"}
+        create = "create"
+        events = service.calls
+    elif provider == "openai":
+        service.set("initial_status", "expired")
+        service.set(
+            "scheduling_output",
+            json.dumps(
+                {"winner_id": "essay_01"}
+                if comparative
+                else {
+                    "scores": [
+                        {"trait_id": trait, "category_label": "middle"}
+                        for trait in ("01", "02")
+                    ]
+                }
+            ),
+        )
+        key = {"OPENAI_API_KEY": "synthetic-batch-key"}
+        create = ("POST", "/v1/batches")
+        events = service.events
+    else:
+        service.set("pairwise", comparative)
+        service.set("status", "ended")
+        service.set("first_result", "server_error")
+        service.set("expire_original_positions", [1])
+        key = {"ANTHROPIC_API_KEY": "synthetic-anthropic-original"}
+        create = ("POST", "/v1/messages/batches")
+        events = service.events
+    driver = HERE / "batch-scheduling.R"
+    local = dict(env, MANAGED_R_CONSOLE=str(console))
+
+    def phase(name: str, *, with_key: bool = False) -> None:
+        execute(
+            rscript,
+            "--vanilla",
+            driver,
+            package,
+            name,
+            provider,
+            cwd=work,
+            env=dict(local, **key) if with_key else local,
+            timeout=180,
+        )
+
+    phase("prepare")
+    assert not events()
+    phase("original", with_key=True)
+    before_inspect = events()
+    assert before_inspect.count(create) == 1
+    if automatic:
+        phase("automatic-start", with_key=True)
+        assert events().count(create) == 2
+        service.set("hold_job", False, 1)
+        phase("automatic-resume", with_key=True)
+        assert events().count(create) == 2
+        completed = events()
+        phase("automatic-outcome")
+        assert events() == completed
+        return
+    phase("inspect")
+    assert events() == before_inspect
+    phase("retry", with_key=True)
+    before_reopen = events()
+    assert before_reopen.count(create) == 3
+    if provider == "gemini":
+        assert before_reopen.count("finalize") == 3
+    phase("reopen")
+    assert events() == before_reopen
 
 
 def batch_scheduling_witnesses(
@@ -863,6 +981,14 @@ def main() -> None:
             [str(console), "--capabilities"], cwd=scratch, env=env, timeout=30
         )
     )
+    if "managed-native-batch-retry-v1" in capabilities:
+        for provider in ("openai", "anthropic", "gemini"):
+            native_batch_retry_witness(
+                package, stage, source, scratch, rscript, env, provider=provider
+            )
+        native_batch_retry_witness(
+            package, stage, source, scratch, rscript, env, automatic=True
+        )
     if "generative-original-live-v1" in capabilities:
         generative_witnesses(
             package,

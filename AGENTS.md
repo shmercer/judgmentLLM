@@ -143,3 +143,31 @@ as separate controls. Avoid arbitrary wall limits on long local operations.
 Omitting an overall deadline leaves ordinary execution uncapped. Apply an
 explicit elapsed budget from entry through verification and dispatch.
 Distinguish a local interruption from remote expiry or retry eligibility.
+
+## Verified native Batch retry
+
+A scientific retry is one distinct, potentially paid physical attempt under
+the original saved-run authority. For verified terminal members, OpenAI
+Responses expiry, Anthropic Messages expiry and Gemini Developer File Batch
+RPC code 14 are eligible for explicit selection and saved opt-in automatic
+retry. Typed eligible Anthropic server errors and Gemini RPC code 13 are
+explicit-only. Automatic retry is off by default. The one-additional-attempt
+ceiling is shared by both paths. Allow one active operation per saved run and
+sequential disjoint selections with existing job concurrency.
+
+Verify original manifest, store, credential and scope, accepted job, settled
+source, member receipt and exact scientific and group membership. Never
+repeat successes, partially successful groups, missing or disputed evidence,
+or uncertain upload/create/cache operations. Register selection, attempt,
+wire and cache generation durably before forwarding. Resume the same
+operation on interruption. Collection and verified reopening never dispatch.
+Preserve historical authority, immutable original cuts, per-attempt usage and
+once-only cache resource accounting. Explicit retry of qualifying existing G2
+Gemini V20 runs requires the checked operation-specific additive binding.
+Their automatic policy stays off. Vertex, ordinary live and native Decisions
+retain their separate gates.
+
+Exercise installed ordinary CLI and both R workflows with bounded selectors,
+synthetic offline evidence and exact source review. Keep authentic live replay
+evidence separate. This contract grants no authority for paid tests,
+credential access or provider calls.

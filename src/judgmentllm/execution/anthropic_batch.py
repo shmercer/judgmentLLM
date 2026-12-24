@@ -2450,11 +2450,12 @@ def _ordinary_retry_plan(
     from judgmentllm.execution.anthropic_batch_retry import (
         RETRY_CREATE_REFERENCE,
         RETRY_SENDER_REFERENCE,
-        read_plan,
+        read_plans,
     )
 
     run_id = manifest.run_id
-    plan = read_plan(repository, run_id)
+    plans = read_plans(repository, run_id)
+    plan = plans[-1] if plans else None
     store = ArtifactStore(
         repository.run_directory(run_id), create=False, bounded_reads=True
     )
@@ -2469,7 +2470,7 @@ def _ordinary_retry_plan(
         if manifest.ordinary_partition is None:
             return None
     first_child = manifest.batch_shard_count
-    children = plan.shards if plan is not None else ()
+    children = tuple(shard for registered in plans for shard in registered.shards)
     shards = tuple(
         islice(
             rows(

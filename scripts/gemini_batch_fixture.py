@@ -171,8 +171,9 @@ class Service:
             )
             return encoded[:-1].ljust(399) + b"\n"
         terminal_failures = self.get("study_failure_count", slot) or 0
+        failure_code = self.get("study_failure_code", slot) or 13
         rows = [
-            {"key": key, "status": {"code": 13}}
+            {"key": key, "status": {"code": failure_code}}
             if index < terminal_failures
             else {"key": key, "response": success}
             for index, key in enumerate(reversed(keys))

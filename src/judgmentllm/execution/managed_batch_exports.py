@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 from judgmentllm.execution.batch_exports import (
@@ -74,6 +75,114 @@ def inspect_managed_batch_audit(
     return report(reader, projection, named)
 
 
+def _original_cut_settled(
+    reader: Repository, manifest: NativeBatchManifest, cut: BatchAuditCutV1
+) -> bool:
+    if (
+        isinstance(manifest, ExecutableRunManifestV20)
+        and manifest.native_batch_retry_version == 1
+    ):
+        from judgmentllm.execution._gemini_study_release import (
+            managed_original_settlements,
+        )
+
+        return (
+            len(managed_original_settlements(reader, manifest, cut))
+            == manifest.batch_shard_count
+        )
+    return cut.member_receipt_count == manifest.batch_member_count
+
+
+def find_managed_original_audit(
+    reader: AuthorityRepository,
+    manifest: ExecutableRunManifest,
+    *,
+    newest: bool = False,
+) -> BatchAuditManifestV1 | None:
+    """Find a retained original-only cut without inspecting mutable projections."""
+    if not isinstance(manifest, NativeBatchManifest):
+        return None
+    original_cuts = (
+        audit
+        for audit in _managed_audits(reader, manifest)
+        if any(
+            file.name == "jobs.jsonl" and file.rows == manifest.batch_shard_count
+            for file in audit.files
+        )
+        and _original_cut_settled(reader, manifest, audit.cut)
+    )
+    if not newest:
+        return next(original_cuts, None)
+    return max(
+        original_cuts,
+        key=lambda audit: (
+            audit.cut.fact_high_water_mark,
+            audit.cut.result_high_water_mark,
+            audit.cut.event_high_water_mark,
+        ),
+        default=None,
+    )
+
+
+def _managed_audits(
+    reader: AuthorityRepository, manifest: NativeBatchManifest
+) -> Iterator[BatchAuditManifestV1]:
+    run_id = manifest.run_id
+    seal = reader.get_manifest(run_id).artifact.sha256
+    model = _audit_model(manifest)
+    for (reference,) in reader.connection.execute(
+        "SELECT r.relative_name FROM authority_references r "
+        "JOIN authority_objects o ON o.sha256=r.sha256 "
+        "JOIN authority_content_stages s ON s.stage_id=o.stage_id "
+        "WHERE r.run_id=? AND r.relative_name LIKE 'batch/audits/%.json' ORDER BY s.rowid",
+        (run_id,),
+    ):
+        audit = read_reference(reader, run_id, reference, model, registered=True)
+        if audit is None or audit.cut.source_manifest_sha256 != seal:
+            raise IntegrityError("Saved Batch audit differs from the original seal.")
+        yield audit
+
+
+def read_scoped_managed_batch_audit(
+    run_id: str, root: Path, *, original: bool
+) -> BatchAuditReportV1:
+    """Read a verified named audit through its saved scope."""
+    catalog = ManagedCatalog(root, wait_for_scope=True)
+    with catalog.snapshot_session() as session:
+        reader = AuthorityRepository(session)
+        manifest = _load_manifest(reader, run_id, unsealed=False)
+        if not isinstance(manifest, NativeBatchManifest):
+            raise LifecycleError(
+                "unsupported_capability", "Use a saved managed Batch run."
+            )
+        original_cut = find_managed_original_audit(reader, manifest)
+        audit = original_cut
+        if original_cut is not None and not original:
+            audit = max(
+                (
+                    candidate
+                    for candidate in _managed_audits(reader, manifest)
+                    if candidate.cut.member_receipt_count
+                    >= original_cut.cut.member_receipt_count
+                ),
+                key=lambda candidate: (
+                    candidate.cut.fact_high_water_mark,
+                    candidate.cut.result_high_water_mark,
+                    candidate.cut.event_high_water_mark,
+                ),
+            )
+        if audit is None:
+            raise LifecycleError(
+                "validation", "Collect the original Batch before reopening a saved cut."
+            )
+        projection = ArtifactStore(
+            reader.run_directory(run_id), create=False, bounded_reads=True
+        )
+        return inspect_managed_batch_audit(
+            reader, projection, manifest, audit.bundle_id
+        )
+
+
 def _current_cut(reader: Repository, run_id: str, seal: str) -> BatchAuditCutV1:
     def high(table: str, column: str) -> int:
         return int(
@@ -105,7 +214,15 @@ def has_unpublished_batch_projection(
 ) -> bool:
     """Look for a recent audit of the current scientific and provider evidence."""
     cut = _current_cut(reader, run_id, reader.get_manifest(run_id).artifact.sha256)
-    if cut.member_receipt_count == 0 and cut.result_high_water_mark == 0:
+    if (
+        cut.member_receipt_count == 0
+        and cut.result_high_water_mark == 0
+        and not (
+            isinstance(manifest, ExecutableRunManifestV20)
+            and manifest.native_batch_retry_version == 1
+            and _original_cut_settled(reader, manifest, cut)
+        )
+    ):
         return False
     # Registering an audit advances the event sequence itself. Compare the
     # evidence frontier without counting publication as new result work.

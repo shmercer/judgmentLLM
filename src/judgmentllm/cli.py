@@ -137,6 +137,7 @@ def main(
                 "anthropic-messages-original-only-v1",
                 "anthropic-messages-original-audit-v1",
                 "batch-retry-request-uid-file-v1",
+                "managed-native-batch-retry-v1",
                 "decisions-saved-run-v1",
                 "decisions-verified-delivery-v1",
                 "decisions-retry-selection-v1",

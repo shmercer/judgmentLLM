@@ -52,6 +52,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV15,
+    ExecutableRunManifestV20,
     NativeBatchManifest,
 )
 from judgmentllm.presentation import PresentationVersion
@@ -280,21 +281,35 @@ def _batch_crosswalk(
                     isinstance(manifest, ExecutableRunManifestV14)
                     and shard_count > manifest.batch_shard_count
                 ):
-                    from judgmentllm.execution.anthropic_batch_retry import read_plan
+                    from judgmentllm.execution.anthropic_batch_retry import read_plans
 
-                    plan = read_plan(
+                    plans = read_plans(
                         repository,
                         run_id,
                         through_event=bundle.cut.event_high_water_mark,
                     )
-                    if plan is not None:
-                        if shard_count != manifest.batch_shard_count + len(plan.shards):
+                    if plans:
+                        if shard_count != manifest.batch_shard_count + sum(
+                            len(plan.shards) for plan in plans
+                        ):
                             raise IntegrityError(
                                 "Anthropic Batch crosswalk has unexpected retry jobs"
                             )
-                        minimum_members = manifest.batch_member_count + len(
-                            plan.request_uids
+                        minimum_members = manifest.batch_member_count + sum(
+                            len(plan.request_uids) for plan in plans
                         )
+                if (
+                    isinstance(manifest, ExecutableRunManifestV20)
+                    and manifest.native_batch_retry_version == 1
+                    and shard_count > manifest.batch_shard_count
+                ):
+                    from judgmentllm.execution._gemini_study_retry import retry_shards
+
+                    minimum_members = manifest.batch_member_count + sum(
+                        shard.member_count
+                        for shard in retry_shards(repository, manifest)
+                        if shard.ordinal < shard_count
+                    )
                 if (
                     shard_count < manifest.batch_shard_count
                     or member_file.rows < minimum_members

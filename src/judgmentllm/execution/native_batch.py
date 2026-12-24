@@ -156,6 +156,7 @@ class InvocationBudget:
         )
         self.waiting = waiting
         self.scheduled: CollectWaitPass | None = None
+        self.resume_existing_retry = False
         self.deadline = (
             asyncio.get_running_loop().time() if entered is None else entered
         ) + self.options.deadline_seconds

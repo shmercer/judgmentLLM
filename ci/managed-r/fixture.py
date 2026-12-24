@@ -357,7 +357,13 @@ def batch_scheduling(source: Path, root: Path) -> None:
                     assert (
                         1
                         <= len(members)
-                        <= (5000 if (root / "study-scale").exists() else 1)
+                        <= (
+                            5000
+                            if (root / "study-scale").exists()
+                            else 3
+                            if (root / "native-batch-retry").exists()
+                            else 1
+                        )
                     )
                     db.executemany(
                         "INSERT INTO outputs VALUES (?,?)",
@@ -367,6 +373,31 @@ def batch_scheduling(source: Path, root: Path) -> None:
             if request.url.path.startswith("/v1/batches") and response.is_success:
                 response.read()
                 body = response.json()
+                if (
+                    request.method == "POST"
+                    and body["id"] == "batch_1"
+                    and (root / "native-batch-retry").is_file()
+                ):
+                    kept, *expired = service.file("file-output_1")[0].splitlines(
+                        keepends=True
+                    )
+                    errors = b"".join(
+                        json.dumps(
+                            {
+                                "custom_id": json.loads(member)["custom_id"],
+                                "response": None,
+                                "error": {
+                                    "code": "batch_expired",
+                                    "message": "synthetic member expiry",
+                                },
+                            }
+                        ).encode()
+                        + b"\n"
+                        for member in expired
+                    )
+                    service.file("file-output_1", body=kept, declared=len(kept))
+                    service.file("file-error_1", body=errors, declared=len(errors))
+                    service.set("initial_status", "completed")
                 if body.get("status") == "in_progress":
                     body.update(output_file_id=None, error_file_id=None)
                     return httpx2.Response(200, json=body, headers=response.headers)
@@ -404,7 +435,7 @@ def main() -> None:
     elif (
         mode == "batch-scheduling"
         and args[:1] == ["batch"]
-        and args[1:2] in (["submit"], ["collect"], ["resume"])
+        and args[1:2] in (["submit"], ["collect"], ["resume"], ["retry"])
     ):
         batch_scheduling(Path(source), scratch)
     elif (

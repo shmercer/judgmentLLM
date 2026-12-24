@@ -18,6 +18,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV15,
+    ExecutableRunManifestV20,
     NativeBatchManifest,
 )
 
@@ -58,6 +59,11 @@ def iter_batch_crosswalk(
             repository, manifest, through=through
         )
         for member in group
+    )
+    managed_gemini = (
+        repository.managed_authority
+        and isinstance(manifest, ExecutableRunManifestV20)
+        and manifest.native_batch_retry_version == 1
     )
     for initial, member in members:
         if audit_members is not None and next(audit_members, None) != member:
@@ -113,7 +119,8 @@ def iter_batch_crosswalk(
                 or attempt.attempt_number <= 1
                 or authorization is None
                 or (
-                    not (
+                    not managed_gemini
+                    and not (
                         isinstance(
                             manifest,
                             ExecutableRunManifestV13 | ExecutableRunManifestV14,
