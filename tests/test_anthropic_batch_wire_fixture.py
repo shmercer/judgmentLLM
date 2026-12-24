@@ -323,7 +323,10 @@ async def test_semantic_markers_survive_pinned_batch_sdk(
         with pytest.raises(ValueError, match="limited to offline Batch preparation"):
             transport.require_anthropic_batch(spec, for_dispatch=True)
         data["model"] = "claude-sonnet-5-5"
-        data["generation"]["reasoning"]["mode"] = "between_tools"
+        data["generation"] = {
+            "max_output_tokens": 256,
+            "reasoning": {"effort": "medium", "mode": "between_tools"},
+        }
         config.write_text(json.dumps(data), encoding="utf-8")
         with pytest.raises(ValueError, match="reasoning"):
             transport.require_anthropic_batch(load_run_spec(config))
