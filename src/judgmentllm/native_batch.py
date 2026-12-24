@@ -944,7 +944,10 @@ def managed_batch_retry(
         managed_retry_selector,
         retry_shards,
     )
-    from judgmentllm.execution.batch_retry_selection import research_request_uids
+    from judgmentllm.execution.batch_retry_selection import (
+        research_request_uids,
+        resolve_essay_retry,
+    )
     from judgmentllm.execution.managed_batch_exports import (
         export_managed_batch_audit,
         find_managed_original_audit,
@@ -998,9 +1001,10 @@ def managed_batch_retry(
                     "unsupported_capability",
                     "This saved run does not support the managed selector.",
                 )
+            essay_retry_id = None
             if item_ids is not None:
-                request_uids = research_request_uids(
-                    repository, run_id, "item_id", item_ids
+                essay_retry_id, request_uids = resolve_essay_retry(
+                    repository, run_id, item_ids
                 )
             if pair_uids is not None:
                 request_uids = research_request_uids(
@@ -1012,7 +1016,7 @@ def managed_batch_retry(
                 raise LifecycleError(
                     "validation", "Select distinct original Batch requests."
                 )
-            retry_id = stable_id(
+            retry_id = essay_retry_id or stable_id(
                 "native-batch-retry-selector",
                 run_id,
                 None if request_uids is None else tuple(sorted(request_uids)),

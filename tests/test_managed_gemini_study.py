@@ -799,6 +799,108 @@ def test_installed_gemini_recovers_a_frozen_all_selection_after_lost_return(
     assert service.calls() == before
 
 
+def test_installed_essay_retry_preserves_an_independent_success(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from test_gemini_cache_batch import installed_cli
+
+    grouped_case = write_case
+
+    def independent_case(root: Path, **kwargs) -> Path:
+        path = grouped_case(root, **kwargs)
+        configured = json.loads(path.read_bytes())
+        configured["execution"].update(grouping="independent", explanations=False)
+        path.write_text(json.dumps(configured), encoding="utf-8")
+        return path
+
+    monkeypatch.setattr(sys.modules[__name__], "write_case", independent_case)
+    service, catalog, kwargs = _case(
+        private_directory,
+        monkeypatch,
+        False,
+        provider_capacity=True,
+        count=1,
+        max_requests=2,
+    )
+    service.set("shards", 2)
+    service.set("study_failure_count", 1, 0)
+    original_results = Service.results
+    run = "001"
+
+    def independent_results(self: Service, slot: int = 0) -> bytes:
+        with authority_repository(catalog, read_only=True) as repository:
+            traits = dict(
+                repository.connection.execute(
+                    "SELECT m.member_key,t.trait_id FROM batch_prepared_members m "
+                    "JOIN attempt_tasks a ON a.run_id=m.run_id AND a.attempt_id=m.attempt_id "
+                    "JOIN tasks t ON t.run_id=a.run_id AND t.task_id=a.task_id WHERE m.run_id=?",
+                    (run,),
+                )
+            )
+        rows = [json.loads(raw) for raw in original_results(self, slot).splitlines()]
+        for row in rows:
+            if "response" in row:
+                part = row["response"]["candidates"][0]["content"]["parts"][0]
+                part["text"] = json.dumps(
+                    {
+                        "scores": [
+                            {"trait_id": traits[row["key"]], "category_label": "top"}
+                        ]
+                    }
+                )
+        return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+
+    monkeypatch.setattr(Service, "results", independent_results)
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        resume_batch(run, **kwargs)
+    with authority_repository(catalog, read_only=True) as repository:
+        before = tuple(repository.iter_results(run))
+    assert sorted(row.status for row in before) == ["complete", "errored"]
+    successful = next(row for row in before if row.status == "complete")
+    failed = next(row for row in before if row.status == "errored")
+
+    args = ("batch", "retry", "--run", run, "--store", str(catalog.root))
+    credential = ("GEMINI_API_KEY", CONFIGURED_KEY)
+    rejected = installed_cli(
+        private_directory,
+        *args,
+        "--request-uid",
+        failed.request_uid,
+        "--request-uid",
+        successful.request_uid,
+        credential=credential,
+        expected=2,
+    )
+    assert "no verified terminal retry candidate" in rejected["error"]["message"]
+    assert service.calls().count("create") == 1
+    selected = (*args, "--item-id", "001")
+    started = installed_cli(
+        private_directory, *selected, credential=credential, expected=3
+    )
+    operation = started["data"]["retry_operation"]
+    assert operation["authorized_requests"] == operation["accepted_requests"] == 1
+    assert service.calls().count("create") == 2
+
+    service.set("hold_job", False, 1)
+    with installed(service, developer_wire=True, configured=True):
+        resume_batch(run, **kwargs)
+    calls = service.calls()
+    reopened = installed_cli(private_directory, *selected)["data"]["retry_operation"]
+    assert reopened["operation_id"] == operation["operation_id"]
+    assert reopened["disposition"] == "settled"
+    assert reopened["known_input_tokens"] == 7
+    assert service.calls() == calls
+    with authority_repository(catalog, read_only=True) as repository:
+        after = tuple(repository.iter_results(run))
+    assert len(after) == 3 and successful in after and failed in after
+    assert {row.request_uid for row in after if row not in before} == {
+        failed.request_uid
+    }
+
+
 def test_installed_gemini_retry_holds_missing_create_acknowledgment(
     private_directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

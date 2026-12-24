@@ -869,6 +869,86 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
         )
 
 
+def test_managed_messages_essay_retry_preserves_an_independent_success(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.batch_models import BatchRunStatusV1
+
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    config = write_case(private_directory / "inputs", capture="full", count=1)
+    spec = json.loads(config.read_bytes())
+    spec["model"] = "claude-haiku-5-5"
+    spec["generation"] = {"max_output_tokens": 1024}
+    spec["prompt"].update(
+        structured_output="native",
+        native_mechanism="anthropic.messages.output_config.format",
+    )
+    spec["execution"].update(grouping="independent", explanations=False)
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    ledger = Service(private_directory / "provider.sqlite")
+    ledger.set("status", "ended")
+    ledger.set("first_result", "expired")
+    original = AnthropicBatchAdapter.__init__
+
+    def initialize(
+        self: AnthropicBatchAdapter, context: AnthropicBatchContextV1, **kwargs: Any
+    ) -> None:
+        kwargs["fixture_transport"] = httpx2.MockTransport(ledger.request)
+        original(self, context, **kwargs)
+
+    monkeypatch.setattr(AnthropicBatchAdapter, "__init__", initialize)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
+    run = "mixed-essay"
+    store = catalog.root
+    with installed(ledger, admit_legacy=False):
+        prepare_batch(config, run_id=run, store=store)
+        with authority_repository(catalog, read_only=True) as repository:
+            traits = [
+                trait
+                for (trait,) in repository.connection.execute(
+                    "SELECT t.trait_id FROM batch_prepared_members m "
+                    "JOIN attempt_tasks a ON a.run_id=m.run_id AND a.attempt_id=m.attempt_id "
+                    "JOIN tasks t ON t.run_id=a.run_id AND t.task_id=a.task_id "
+                    "WHERE m.run_id=? ORDER BY m.position",
+                    (run,),
+                )
+            ]
+        rejected_trait, successful_trait = traits
+        ledger.set("traits_1", [successful_trait])
+        ledger.set("traits_2", [rejected_trait])
+        submit_batch(run, store=store)
+        collect_batch(run, store=store)
+        with authority_repository(catalog, read_only=True) as repository:
+            before = tuple(repository.iter_results(run))
+        assert sorted(result.status for result in before) == ["complete", "errored"]
+        accepted = managed_batch_retry(run, store=store, item_ids=("001",))
+        assert (
+            isinstance(accepted, BatchRunStatusV1)
+            and accepted.retry_operation is not None
+        )
+        assert accepted.retry_operation.authorized_requests == 1
+        collect_batch(run, store=store)
+        events = ledger.events()
+        assert events.count(("POST", "/v1/messages/batches")) == 2
+        monkeypatch.delenv("ANTHROPIC_API_KEY")
+        reopened = managed_batch_retry(run, store=store, item_ids=("001",))
+        assert isinstance(reopened, BatchRunStatusV1)
+        assert reopened.retry_operation is not None
+        assert (
+            reopened.retry_operation.operation_id
+            == accepted.retry_operation.operation_id
+        )
+        assert reopened.retry_operation.disposition == "settled"
+        assert ledger.events() == events
+        with authority_repository(catalog, read_only=True) as repository:
+            after = tuple(repository.iter_results(run))
+        assert all(result in after for result in before) and len(after) == 3
+        assert {result.trait_id for result in after if result not in before} == {
+            rejected_trait
+        }
+
+
 @pytest.mark.parametrize("automatic_retry", [False, True])
 def test_managed_anthropic_retry_disjoint_eligibility_and_saved_auto_policy(
     private_directory: Path,
