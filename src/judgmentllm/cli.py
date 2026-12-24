@@ -3,10 +3,11 @@
 import json
 import os
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 import typer
 from pydantic import TypeAdapter, ValidationError
+from typer._click.types import Tuple as ClickTuple
 
 from judgmentllm import __version__
 from judgmentllm._auth import _select_providers  # pyright: ignore[reportPrivateUsage]
@@ -56,6 +57,7 @@ from judgmentllm.lifecycle import (
     list_runs,
     open_decisions_results,
     prepare_grouped_decisions,
+    prepare_managed_generative_live,
     prepare_original_live,
     prove_grouped_decisions_preparation,
     publish_decisions_results,
@@ -142,6 +144,7 @@ def main(
                 "decisions-verified-delivery-v1",
                 "decisions-retry-selection-v1",
                 "generative-original-live-v1",
+                "managed-generative-live-retry-v1",
             )
         )
         typer.echo(json.dumps(protocols))
@@ -638,8 +641,12 @@ def runs_prepare(
             help="Expected configuration SHA-256. Supply all three expectations together."
         ),
     ] = None,
+    automatic_retry: Annotated[
+        bool,
+        typer.Option(help="Opt in to supported managed generative automatic retries."),
+    ] = False,
 ) -> None:
-    """Prepare eligible Decisions or original-only generative scoring offline."""
+    """Prepare eligible Decisions or generative scoring offline."""
     guarded = any(
         value is not None
         for value in (expect_provider, expect_endpoint, expect_config_sha256)
@@ -649,7 +656,27 @@ def runs_prepare(
         if not guarded and preparation_identity is None:
             spec = load_run_spec(config)
             if isinstance(spec, RunSpecV3) and spec.execution.original_only:
+                if automatic_retry:
+                    raise LifecycleError(
+                        "usage",
+                        "Original-only preparations do not support automatic retry.",
+                    )
                 return prepare_original_live(config, run_id=run, store=store)
+            if isinstance(spec, RunSpecV3) and spec.execution.mode in {
+                "live",
+                "bulk_live",
+            }:
+                return prepare_managed_generative_live(
+                    config,
+                    run_id=run,
+                    store=store,
+                    automatic_retry=automatic_retry,
+                )
+        if automatic_retry:
+            raise LifecycleError(
+                "usage",
+                "Automatic retry requires a managed generative live preparation.",
+            )
         binding = (
             DecisionsPreparationBindingV1.model_validate(
                 dict(
@@ -783,6 +810,161 @@ def runs_start(
         )
 
     perform(operation, processing=True)
+
+
+@runs_app.command("live-retry")
+def runs_live_retry(
+    run: RunOption,
+    store: Annotated[Path, typer.Option(help="Original managed run store.")],
+    inspect: Annotated[
+        bool, typer.Option(help="Inspect verified eligibility offline.")
+    ] = False,
+    action: Annotated[
+        Literal["retry", "new", "resume", "outcome"], typer.Option()
+    ] = "retry",
+    assessment: Annotated[
+        list[str] | None,
+        typer.Option(
+            click_type=ClickTuple([str, str]),
+            metavar="ITEM TRAIT",
+            help="Direct assessment item and trait IDs. Repeat for a complete group.",
+        ),
+    ] = None,
+    item_id: Annotated[
+        list[str] | None,
+        typer.Option(help="Direct assessment item ID. Pair each with a trait."),
+    ] = None,
+    trait: Annotated[
+        list[str] | None,
+        typer.Option(help="Direct assessment trait, in the same order as item IDs."),
+    ] = None,
+    pair_uid: Annotated[
+        list[str] | None, typer.Option(help="Comparative occurrence ID.")
+    ] = None,
+    selection_file: Annotated[
+        Path | None, typer.Option(help="Bounded-read UTF-8 JSONL research IDs.")
+    ] = None,
+    deadline_seconds: Annotated[float | None, typer.Option(min=0.001)] = None,
+    page_size: Annotated[int, typer.Option(min=1, max=4096)] = 256,
+    cursor: Annotated[str | None, typer.Option()] = None,
+    operation_id: Annotated[
+        str | None, typer.Option(help="Saved live retry operation ID for outcome.")
+    ] = None,
+    json_output: JsonOption = False,
+) -> None:
+    """Inspect, retry, resume, or read a saved generative live retry operation."""
+    import asyncio
+    from collections.abc import Iterator
+
+    from pydantic import RootModel
+
+    from judgmentllm._lifecycle_store import status_repository
+    from judgmentllm.execution.live_retry_selection import (
+        LiveResearchID,
+        inspect_live_retry,
+        saved_live_retry_outcome,
+    )
+    from judgmentllm.execution.managed_live import advance_managed_live_retry
+    from judgmentllm.lifecycle import (  # pyright: ignore[reportPrivateUsage]
+        _close_adapter,  # pyright: ignore[reportPrivateUsage]
+        _managed_live_adapter,  # pyright: ignore[reportPrivateUsage]
+        _managed_live_spec,  # pyright: ignore[reportPrivateUsage]
+    )
+    from judgmentllm.persistence.authority_repository import AuthorityRepository
+
+    root = store.resolve()
+    selectors = bool(
+        assessment or item_id or trait or pair_uid or selection_file is not None
+    )
+    if (
+        (inspect and action != "retry")
+        or (not inspect and cursor is not None)
+        or (operation_id is not None and (inspect or action != "outcome"))
+        or (action in {"resume", "outcome"} and selectors)
+        or (selection_file is not None and (assessment or item_id or trait or pair_uid))
+        or (pair_uid and (assessment or item_id or trait))
+        or (assessment and (item_id or trait))
+        or len(item_id or []) != len(trait or [])
+    ):
+        fail("usage", "Use one research selector and the appropriate retry action.")
+        return
+
+    def identities() -> Iterator[LiveResearchID]:
+        if selection_file is not None:
+            with selection_file.open("rb") as source:
+                while raw := source.readline(65537):
+                    if len(raw) > 65536:
+                        raise LifecycleError(
+                            "validation", "A live retry selector row exceeds 64 KiB."
+                        )
+                    yield LiveResearchID.model_validate_json(raw)
+        elif pair_uid is not None:
+            for uid in pair_uid:
+                yield LiveResearchID(pair_uid=uid)
+        else:
+            # ClickTuple yields one pair per occurrence. Typer's list annotation
+            # sets multiple=True and delegates value conversion to ClickTuple.
+            pairs = (
+                cast(list[tuple[str, str]], assessment)
+                if assessment is not None
+                else zip(item_id or [], trait or [], strict=True)
+            )
+            for item, criterion in pairs:
+                yield LiveResearchID(item_id=item, trait=criterion)
+
+    def operation() -> RootModel[dict[str, object]]:
+        with status_repository(root) as repository:
+            if not isinstance(repository, AuthorityRepository):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "This saved run supports original continuation only.",
+                )
+            if inspect:
+                return RootModel(
+                    inspect_live_retry(
+                        repository,
+                        run,
+                        identities() if selectors else None,
+                        page_size=page_size,
+                        cursor=cursor,
+                    )
+                )
+            if action == "outcome":
+                return RootModel(
+                    saved_live_retry_outcome(repository, run, operation_id=operation_id)
+                )
+
+        async def advance():
+            async with asyncio.timeout(deadline_seconds):
+                spec, seal, _ = _managed_live_spec(root, run)
+                adapter = _managed_live_adapter(spec)
+                try:
+                    if action == "outcome":
+                        raise AssertionError
+                    return await advance_managed_live_retry(
+                        root,
+                        run,
+                        adapter,
+                        seal=seal,
+                        action=action,
+                        selection=identities() if selectors else None,
+                    )
+                finally:
+                    await _close_adapter(adapter)
+
+        try:
+            finished = asyncio.run(advance())
+        except TimeoutError:
+            raise LifecycleError(
+                "execution",
+                "The live retry deadline elapsed. Inspect the saved operation before continuing.",
+            ) from None
+        with status_repository(root) as repository:
+            if not isinstance(repository, AuthorityRepository):
+                raise LifecycleError("validation", "The managed live store changed.")
+            return RootModel(saved_live_retry_outcome(repository, run, finished))
+
+    perform(operation)
 
 
 @runs_app.command("preview")
@@ -1060,18 +1242,27 @@ def results_provenance(
             help="Include the original sealed V4 Decisions pair presentation schedule."
         ),
     ] = False,
+    view: Annotated[
+        Literal["original", "cumulative"] | None,
+        typer.Option(help="Verified generative live cut."),
+    ] = None,
     json_output: JsonOption = False,
 ) -> None:
     """Publish run provenance or reopen a named native Batch audit offline."""
     if bundle_id is None and settled_audit_sha256 is None:
         perform(
             lambda: export_run_provenance(
-                run, store=store, include_occurrences=include_occurrences
+                run,
+                store=store,
+                include_occurrences=include_occurrences,
+                live_view=view,
             )
         )
     else:
 
         def reopen():
+            if view is not None:
+                raise LifecycleError("usage", "--view selects a generative live cut.")
             if include_occurrences:
                 raise LifecycleError(
                     "validation",

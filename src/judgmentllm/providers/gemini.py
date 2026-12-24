@@ -25,6 +25,7 @@ from judgmentllm import gemini_types
 from judgmentllm._auth import ExecutionApiKey, _resolve_credentials
 from judgmentllm._bulk_dispatch import scoring_forward
 from judgmentllm.config import RunSpecification, RunSpecV3
+from judgmentllm.evidence.live_retry import LiveRejection
 from judgmentllm.evidence.reasoning import ReasoningBlockMetadata
 from judgmentllm.evidence.usage import (
     InvocationFailureCode,
@@ -52,6 +53,7 @@ from judgmentllm.providers.gemini_response import (
 from judgmentllm.providers.google_response import (
     contains_credential as _contains_credential,
 )
+from judgmentllm.providers.live_retry_evidence import live_rejection
 from judgmentllm.providers.protocol import (
     ParsedResponse,
     PreparedRequest,
@@ -184,7 +186,10 @@ class GeminiReadinessError(ProviderError):
 class GeminiRequestRejected(TransportNotSubmitted):
     """Authoritative HTTP rejection with only a fixed nonsensitive classification."""
 
-    def __init__(self, code: InvocationFailureCode) -> None:
+    def __init__(
+        self, code: InvocationFailureCode, evidence: LiveRejection | None = None
+    ) -> None:
+        self.live_rejection = evidence
         super().__init__(
             "Gemini rejected the request before assessment acceptance",
             diagnostic_code=code,
@@ -880,6 +885,12 @@ class GeminiAdapter:
                             "Gemini response cannot be retained safely", invoked=True
                         )
                     state["raw"] = bytes(body)
+                    state["live_rejection"] = live_rejection(
+                        "models.generate_content",
+                        response.status_code,
+                        bytes(body),
+                        response.headers,
+                    )
                     state["served_tier"] = response.headers.get("x-gemini-service-tier")
                     headers = {
                         key: value
@@ -1071,7 +1082,10 @@ class GeminiAdapter:
                 }.get(status, "request_rejected")
                 if status == 400 and _invalid_api_key(invocation_state.get("raw")):
                     code = "credentials_rejected"
-                raise GeminiRequestRejected(cast(InvocationFailureCode, code)) from None
+                raise GeminiRequestRejected(
+                    cast(InvocationFailureCode, code),
+                    invocation_state.get("live_rejection"),
+                ) from None
             # No network exception establishes whether a provider accepted work.
             raise SubmissionUncertain(
                 "Gemini acceptance is unresolved; no request was repeated",

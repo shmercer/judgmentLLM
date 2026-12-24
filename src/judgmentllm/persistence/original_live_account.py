@@ -5,7 +5,6 @@ import secrets
 from typing import Literal
 
 from judgmentllm._auth import OriginalLiveCredentialMismatch
-from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import canonical_bytes
 from judgmentllm.persistence.models import (
     SHA256,
@@ -13,6 +12,7 @@ from judgmentllm.persistence.models import (
     ExecutionModel,
     IntegrityError,
 )
+from judgmentllm.persistence.receipt_store import ReceiptWriter
 from judgmentllm.persistence.repository import Repository
 
 _MEDIA = "application/vnd.judgmentllm.original-live-account+json"
@@ -34,7 +34,7 @@ def _verifier(key: str, provider: _PROVIDER, seal: str, nonce: str) -> str:
 
 def verify_original_live_credential(
     repository: Repository,
-    store: ArtifactStore,
+    store: ReceiptWriter[object],
     run_id: str,
     owner_token: str,
     provider: str,

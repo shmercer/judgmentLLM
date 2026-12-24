@@ -494,3 +494,75 @@ async def test_cancellation_reports_physical_forwarding(
         assert failure.value.invoked is (when == "after")
     finally:
         await adapter.aclose()
+
+
+def quota_rejection_fixture(request: httpx2.Request, variant: str) -> httpx2.Response:
+    assert request.url.path.endswith(":generateContent")
+    if variant == "lost":
+        raise httpx2.ReadError("SYNTHETIC_LOST_BODY", request=request)
+    if variant == "truncated":
+        return httpx2.Response(
+            429,
+            content=b'{"error":{"code":429,"status":"RESOURCE_EXHAUSTED",',
+            headers={"retry-after": "5"},
+        )
+    details: list[dict[str, object]] = [
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "5s"}
+    ]
+    if variant == "mixed":
+        details.append(
+            {
+                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                "violations": [
+                    {"quotaId": "SyntheticRequestsPerMinute", "quotaValue": "5"},
+                    {"quotaId": "SyntheticRequestsPerDay", "quotaValue": "0"},
+                    {"quotaId": "Unknown", "quotaValue": "5"},
+                ],
+            }
+        )
+    return httpx2.Response(
+        429,
+        json={
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "PRIVATE_QUOTA_CANARY",
+                "details": details,
+            }
+        },
+        headers={"retry-after": "5"},
+    )
+
+
+@pytest.mark.parametrize("variant", ["delay", "mixed", "truncated", "lost"])
+@pytest.mark.asyncio
+async def test_developer_live_quota_evidence_stays_closed_on_actual_sdk(
+    tmp_path: Path, variant: str
+) -> None:
+    wire, spec, _, _ = wire_for(tmp_path)
+    forwarded = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal forwarded
+        forwarded += 1
+        return quota_rejection_fixture(request, variant)
+
+    adapter = GeminiAdapter(
+        spec.endpoint, spec.model, http_transport=httpx2.MockTransport(handler)
+    )
+    try:
+        if variant in {"truncated", "lost"}:
+            with pytest.raises(SubmissionUncertain) as uncertain:
+                await adapter.submit(wire, **invocation(wire))
+            assert uncertain.value.invoked
+        else:
+            with pytest.raises(GeminiRequestRejected) as failure:
+                await adapter.submit(wire, **invocation(wire))
+            evidence = failure.value.live_rejection
+            assert evidence is not None and not evidence.pacing_supported
+            assert evidence.reason == "gemini_quota_unverified"
+            assert "PRIVATE_QUOTA_CANARY" not in evidence.model_dump_json()
+            assert "SyntheticRequestsPerMinute" not in evidence.model_dump_json()
+        assert adapter.actual_call_count == forwarded == 1
+    finally:
+        await adapter.aclose()

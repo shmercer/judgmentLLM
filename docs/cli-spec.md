@@ -733,6 +733,55 @@ judgmentllm batch result-cut --run RUN --store STORE --bundle-id BUNDLE_ID --rea
 
 ## Managed bulk-live
 
+### Managed V3 generative live retry
+
+Prepare a supported Responses, Messages, or Gemini Developer GenerateContent live
+or bulk-live configuration in a managed store using `runs prepare`. A new
+preparation permits explicit retry on verified eligible requests. Add
+`--automatic-retry` at preparation to permit the approved pacing classes on
+advancing calls. Check `data.generative_run.managed_live_retry` and retain the
+preparation seal. Saved original-only references retain their original policy.
+
+```console
+judgmentllm runs prepare --config RUN.json --run RUN --store STORE --json
+judgmentllm runs start --run RUN --store STORE --json
+judgmentllm runs live-retry --run RUN --store STORE --inspect --page-size 100 --json
+judgmentllm runs live-retry --run RUN --store STORE --selection-file SELECTORS.jsonl --json
+judgmentllm runs live-retry --run RUN --store STORE --action resume --json
+judgmentllm runs live-retry --run RUN --store STORE --action outcome --json
+judgmentllm results provenance --run RUN --store STORE --view original --json
+judgmentllm results provenance --run RUN --store STORE --view cumulative --json
+```
+
+Use the returned `data.cursor` as `--cursor` to continue with the same
+selector, if any. `data.counts` covers all matching requests in the run.
+`data.requests` contains just the current page of physical groups. A selector
+file has one JSON object per line with `item_id` and `trait` for rubric
+assessments or `pair_uid` for comparison occurrences. Small rubric selections
+can repeat `--assessment ITEM TRAIT`. The paired `--item-id` and `--trait`
+flags also work when supplied in matching order. For comparative runs, repeat
+`--pair-uid ID`. Use one selector form per command.
+Include all members of every selected physical request. Omitting the selector
+chooses all verified eligible groups. Repeating a selection refers to its
+saved operation and can advance it if still active. After it settles, use
+`--action new` for a disjoint selection. Inspection and outcome retrieval are
+local. Outcome defaults to the latest saved operation. To read an earlier one,
+pass its reported `data.operation.operation_id` as `--operation-id ID` with
+`--action outcome`. An advancement uses the original
+credential and permits at most one additional physical send per original.
+Uncertain submissions stay held. An authoritative pacing delay persists across
+processes. If `--deadline-seconds` expires while waiting, use `--action outcome`
+or resume the same saved operation later. Run `runs cancel --run RUN --store
+STORE --json` while the run is idle to stop original and retry scheduling.
+The stop persists across subsequent starts and resumes. It preserves the
+uncertainty of already-forwarded work.
+
+Before the first nonempty retry registration, the original view shows the
+current original results. Registration freezes that cut. The cumulative view
+opens a cut of the evidence available at publication, including subsequent
+original or retry results. Each cut links physical attempts, scientific results
+and provider-reported usage.
+
 ### Original V3 generative runs
 
 For a supported Responses, Messages, or Gemini Developer GenerateContent

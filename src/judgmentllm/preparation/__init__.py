@@ -31,6 +31,7 @@ from judgmentllm.batch_models import (
     parse_gemini_execution_context,
 )
 from judgmentllm.config import (
+    ORIGINAL_LIVE_ROUTES,
     InputSpec,
     RunSpec,
     RunSpecification,
@@ -113,6 +114,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV21,
     ExemplarCommitment,
     FrozenSnapshotAuthorization,
+    ManagedLiveRetryPolicy,
     NativeBatchManifest,
     SourceCommitment,
     SourceDiscrepancy,
@@ -188,6 +190,7 @@ def _manifest(
     gemini_expanded_result_file: bool = False,
     gemini_stream_result_file: bool = False,
     staged_batch_partition: bool = False,
+    managed_live_retry: ManagedLiveRetryPolicy | None = None,
 ) -> ExecutableManifest:
     assert not isinstance(spec, RunSpecV4)
     plan = plan_run(spec, capabilities=capabilities)
@@ -300,6 +303,8 @@ def _manifest(
         else "unchanged_originals",
         package_version=__version__,
     )
+    if managed_live_retry is not None:
+        manifest_data["managed_live_retry"] = managed_live_retry
     if spec.schema_version == 2:
         manifest_data["output_selection"] = resolve_schema_selection(spec, capabilities)
     if gemini_batch is not None:
@@ -513,6 +518,7 @@ def prepare_run(
     _batch_phase: Callable[[Literal["indexing_inputs", "building_shards"]], None]
     | None = None,
     _managed_scope: ExitStack | None = None,
+    _managed_live_auto: bool | None = None,
 ) -> PreparedRun:
     """Freeze, validate, index and seal a new run under exclusive OS ownership.
 
@@ -523,6 +529,10 @@ def prepare_run(
     """
     if type(exhaustive_rendering) is not bool:
         raise PreparationError("exhaustive_rendering must be a boolean")
+    if _managed_live_auto is not None and (
+        type(_managed_live_auto) is not bool or _managed_scope is None
+    ):
+        raise PreparationError("Generative live retry requires its managed store.")
     if _gemini_study_capacity is not None and (
         not _gemini_execution
         or _gemini_direct_envelope
@@ -633,7 +643,29 @@ def prepare_run(
         # builder later verifies these discovered bytes during capture.
         if _batch_job_targets is not None:
             _require_staged_batch_scope(spec)
-        if _managed_scope is not None:
+        if _managed_live_auto is not None:
+            from judgmentllm.transport_dispatch import context_protocol
+
+            expected = {
+                "openai": "production",
+                "anthropic": "anthropic",
+                "gemini": "gemini",
+            }
+            if (
+                not isinstance(spec, RunSpecV3)
+                or (spec.provider, spec.endpoint) not in ORIGINAL_LIVE_ROUTES
+                or spec.execution.mode == "batch_native"
+                or spec.execution.original_only
+                or spec.execution.cache_policy not in (None, "off", "explicit")
+                or transport_context is None
+                or context_protocol(transport_context) != expected.get(spec.provider)
+                or _batch_adapter is not None
+                or _gemini_execution
+            ):
+                raise PreparationError(
+                    "Managed live retry requires a supported V3 live route."
+                )
+        elif _managed_scope is not None:
             from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
             from judgmentllm.providers.batch_mock import MockBatchAdapter
             from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
@@ -755,8 +787,7 @@ def prepare_run(
                 raise PreparationError(
                     "native batch requires explicit batch preparation"
                 )
-        if spec.execution.mode == "bulk_live":
-            assert repository is not None
+        if spec.execution.mode == "bulk_live" and repository is not None:
             repository.require_bulk_storage()
             if transport_context is not None and getattr(
                 transport_context, "kind", ""
@@ -816,6 +847,7 @@ def prepare_run(
             model=spec.model,
             capture=spec.capture,
         )
+        managed_live_policy = None
         with ExitStack() as stack:
             if _managed_scope is not None:
                 from judgmentllm.persistence.authority_execution import managed_executor
@@ -840,6 +872,11 @@ def prepare_run(
                                 (run_id, canonical_bytes(gemini_batch).decode()),
                             )
                     original_generation = catalog.original_generation
+                if _managed_live_auto is not None:
+                    managed_live_policy = ManagedLiveRetryPolicy(
+                        catalog_generation_sha256=bytes_digest(original_generation),
+                        automatic_retry=_managed_live_auto,
+                    )
                 record_managed_runtime_provenance(store, run_id, original_generation)
                 executor = _managed_scope.enter_context(managed_executor(store, run_id))
                 repository = _managed_scope.enter_context(executor.repository())
@@ -927,6 +964,7 @@ def prepare_run(
                 gemini_expanded_result_file=_gemini_expanded_result_file,
                 gemini_stream_result_file=_gemini_stream_result_file,
                 staged_batch_partition=_batch_job_targets is not None,
+                managed_live_retry=managed_live_policy,
             )
             if (
                 isinstance(manifest, ExecutableRunManifestV20)
@@ -1383,6 +1421,17 @@ def _load_manifest(
             raise PreparationError(
                 "published manifest conflicts with the database seal"
             )
+    if manifest.managed_live_retry is not None:
+        from judgmentllm.persistence.authority_repository import (
+            AuthorityRepository,
+        )
+
+        if not isinstance(
+            repository, AuthorityRepository
+        ) or manifest.managed_live_retry.catalog_generation_sha256 != bytes_digest(
+            repository.original_generation
+        ):
+            raise PreparationError("Managed live retry requires the original catalog.")
     if isinstance(manifest, ExecutableRunManifestV8):
         manifest.verify_bound_start_identity(repository.root, run.created_at)
     if (

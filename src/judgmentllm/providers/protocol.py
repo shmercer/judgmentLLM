@@ -15,6 +15,7 @@ from judgmentllm.decisions.replay import (
     TypeSafeDecisionsReplayV1,
 )
 from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.evidence.live_retry import LiveTerminalFailure
 from judgmentllm.evidence.usage import InvocationFailureCode, ReportedUsageInput
 from judgmentllm.models import ID
 from judgmentllm.output_commitments import OutputCommitmentV2
@@ -245,6 +246,9 @@ class ProviderResponse(EvidenceModel):
         | GeminiDecisionsReplayV1
         | None
     ) = Field(default=None, exclude=True, repr=False)
+    live_terminal_failure: LiveTerminalFailure | None = Field(
+        default=None, exclude=True, repr=False
+    )
     observation_key: ID
     kind: Literal["response", "refusal", "provider_error", "confirmed_cancellation"]
     raw: bytes = Field(exclude=True, repr=False)

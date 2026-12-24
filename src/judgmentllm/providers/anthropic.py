@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from judgmentllm._auth import ExecutionApiKey, _resolve_credentials
 from judgmentllm._bulk_dispatch import scoring_forward
 from judgmentllm.config import RunSpecification, RunSpecV3
+from judgmentllm.evidence.live_retry import LiveRejection
 from judgmentllm.evidence.reasoning import ReasoningBlockMetadata
 from judgmentllm.evidence.usage import (
     InvocationFailureCode,
@@ -41,6 +42,7 @@ from judgmentllm.providers.evidence import (
     ProviderObservationContext,
     ProviderReasoningBlock,
 )
+from judgmentllm.providers.live_retry_evidence import live_rejection
 from judgmentllm.providers.protocol import (
     ParsedResponse,
     PreparedRequest,
@@ -133,7 +135,10 @@ class AnthropicReadinessError(ProviderError):
 class AnthropicRequestRejected(TransportNotSubmitted):
     """Authoritative HTTP rejection with only a fixed nonsensitive classification."""
 
-    def __init__(self, code: InvocationFailureCode) -> None:
+    def __init__(
+        self, code: InvocationFailureCode, evidence: LiveRejection | None = None
+    ) -> None:
+        self.live_rejection = evidence
         super().__init__(
             "Anthropic rejected the request before assessment acceptance",
             diagnostic_code=code,
@@ -562,6 +567,13 @@ class AnthropicAdapter:
                             "Anthropic response cannot be retained safely", invoked=True
                         )
                     state["raw"] = bytes(body)
+                    state["live_rejection"] = live_rejection(
+                        "messages",
+                        response.status_code,
+                        bytes(body),
+                        response.headers,
+                        credential=key,
+                    )
                     headers = {
                         key: value
                         for key, value in response.headers.items()
@@ -677,7 +689,8 @@ class AnthropicAdapter:
                     429: "rate_limited",
                 }.get(status, "request_rejected")
                 raise AnthropicRequestRejected(
-                    cast(InvocationFailureCode, code)
+                    cast(InvocationFailureCode, code),
+                    invocation_state.get("live_rejection"),
                 ) from None
             # No network exception establishes whether a provider accepted work.
             raise SubmissionUncertain(

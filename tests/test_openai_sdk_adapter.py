@@ -559,3 +559,146 @@ async def test_unused_sdk_platform_probe_cannot_run(
         assert adapter.actual_call_count == 1
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.parametrize(
+    "code,kind,expected",
+    [
+        ("rate_limit_exceeded", "rate_limit_error", True),
+        ("slow_down", "rate_limit_error", True),
+        ("insufficient_quota", "rate_limit_error", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_responses_pacing_uses_exact_error_class(
+    tmp_path: Path, code: str, kind: str, expected: bool
+) -> None:
+    wire, spec, _, _ = wire_for(tmp_path, endpoint="responses")
+    count = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal count
+        count += 1
+        assert request.url.path == "/v1/responses"
+        return httpx2.Response(
+            429,
+            json={"error": {"code": code, "type": kind, "message": "PRIVATE"}},
+            headers={"retry-after": "5"},
+        )
+
+    adapter = OpenAIAdapter(
+        spec.endpoint, spec.model, http_transport=httpx2.MockTransport(handler)
+    )
+    try:
+        with pytest.raises(OpenAIRequestRejected) as failure:
+            await adapter.submit(wire, **invocation(wire))
+        evidence = failure.value.live_rejection
+        assert (evidence is not None and evidence.pacing_supported) == expected
+        assert count == adapter.actual_call_count == 1
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.parametrize(
+    "status,code,output,expected",
+    [
+        ("failed", "server_error", [], True),
+        ("failed", "rate_limit_exceeded", [], True),
+        ("failed", "server_error", [{"type": "message"}], False),
+        ("incomplete", "server_error", [], False),
+        ("failed", "invalid_prompt", [], False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_responses_terminal_failure_checks_complete_matched_envelope(
+    tmp_path: Path,
+    status: str,
+    code: str,
+    output: list[dict[str, str]],
+    expected: bool,
+) -> None:
+    wire, spec, _, _ = wire_for(tmp_path, endpoint="responses")
+    count = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal count
+        count += 1
+        assert request.url.path == "/v1/responses"
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_synthetic",
+                "object": "response",
+                "status": status,
+                "error": {"code": code, "message": "PRIVATE"},
+                "output": output,
+            },
+        )
+
+    adapter = OpenAIAdapter(
+        spec.endpoint, spec.model, http_transport=httpx2.MockTransport(handler)
+    )
+    try:
+        acknowledgment = await adapter.submit(wire, **invocation(wire))
+        response = await adapter.retrieve(wire, **invocation(wire))
+        assert response.observation_key == acknowledgment.observation_key
+        evidence = response.live_terminal_failure
+        assert (evidence is not None) == expected
+        if evidence is not None:
+            assert evidence.reason == code
+            assert "PRIVATE" not in evidence.model_dump_json()
+        assert count == adapter.actual_call_count == 1
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.parametrize(
+    "headers,delay,eligible",
+    [
+        ({"retry-after-ms": "30000", "retry-after": "30"}, 30, True),
+        ({"retry-after-ms": "2.5e3"}, 2.5, True),
+        ({"retry-after-ms": "30000", "retry-after": "1"}, None, False),
+        ({"retry-after-ms": "invalid", "retry-after": "1"}, None, False),
+        ({"retry-after-ms": "120001"}, None, False),
+        ({"retry-after": "0", "x-should-retry": "false, true"}, 0, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_responses_pacing_retains_unambiguous_bounded_sdk_delay(
+    tmp_path: Path, headers: dict[str, str], delay: float | None, eligible: bool
+) -> None:
+    wire, spec, _, _ = wire_for(tmp_path, endpoint="responses")
+    forwarded = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal forwarded
+        forwarded += 1
+        assert request.url.path == "/v1/responses"
+        return httpx2.Response(
+            429,
+            json={
+                "error": {
+                    "type": "rate_limit_error",
+                    "code": "rate_limit_exceeded",
+                    "message": "PRIVATE_ERROR_CANARY",
+                }
+            },
+            headers={**headers, "x-request-id": "req_synthetic"},
+        )
+
+    adapter = OpenAIAdapter(
+        spec.endpoint, spec.model, http_transport=httpx2.MockTransport(handler)
+    )
+    try:
+        with pytest.raises(OpenAIRequestRejected) as failure:
+            await adapter.submit(wire, **invocation(wire))
+        fact = failure.value.live_rejection
+        assert fact is not None
+        assert fact.retry_after_seconds == delay
+        assert fact.pacing_supported == eligible
+        assert fact.cause_code == "rate_limit_exceeded"
+        assert fact.provider_request_id == "req_synthetic"
+        assert "PRIVATE_ERROR_CANARY" not in fact.model_dump_json()
+        assert forwarded == adapter.actual_call_count == 1
+    finally:
+        await adapter.aclose()

@@ -19,6 +19,7 @@ from judgmentllm.cache_policy import (
     CachePolicyVersion,
 )
 from judgmentllm.config import (
+    ORIGINAL_LIVE_ROUTES,
     DecisionsExecutionSpecV1,
     ExecutionSpec,
     InputSpec,
@@ -137,6 +138,14 @@ class TemplateCommitment(ExecutionModel):
     )
 
 
+class ManagedLiveRetryPolicy(ExecutionModel):
+    """Versioned generative live retry capability under a single original catalog."""
+
+    schema_version: Literal[1] = 1
+    catalog_generation_sha256: SHA256
+    automatic_retry: bool = False
+
+
 class ExecutableRunManifest(ExecutionModel):
     """Complete executable *input* foundation; contains no provider payloads."""
 
@@ -179,6 +188,10 @@ class ExecutableRunManifest(ExecutionModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    managed_live_retry: ManagedLiveRetryPolicy | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
     @model_validator(mode="after")
     def complete(self) -> ExecutableRunManifest:
         if (
@@ -206,6 +219,21 @@ class ExecutableRunManifest(ExecutionModel):
             raise ValueError(
                 "original live store binding differs from the execution scope"
             )
+        if self.managed_live_retry is not None and (
+            not isinstance(
+                self,
+                (
+                    ExecutableRunManifestV4,
+                    ExecutableRunManifestV5,
+                    ExecutableRunManifestV6,
+                ),
+            )
+            or self.execution.mode == "batch_native"
+            or self.execution.original_only
+            or (self.generation.provider, self.generation.endpoint)
+            not in ORIGINAL_LIVE_ROUTES
+        ):
+            raise ValueError("Managed live retry exceeds the sealed route.")
         if self.original_live_store_identity_version != 2 and any(
             source.generation.apfs_volume_id is not None for source in self.sources
         ):
@@ -218,7 +246,10 @@ class ExecutableRunManifest(ExecutionModel):
                 or isinstance(self, ExecutableRunManifestV6)
                 and self.generation.provider == "gemini"
                 and self.execution.mode in {"live", "bulk_live"}
-                and self.original_live_store_sha256 is not None
+                and (
+                    self.original_live_store_sha256 is not None
+                    or self.managed_live_retry is not None
+                )
                 or isinstance(
                     self, (ExecutableRunManifestV13, ExecutableRunManifestV14)
                 )

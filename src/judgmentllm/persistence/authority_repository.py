@@ -354,6 +354,7 @@ class AuthorityRepository(Repository):
         retained_bytes: bytes | None = None,
         acknowledgment: AcknowledgmentReceipt | None = None,
         decisions: tuple[DecisionsOutcomeVectorV1, Sequence[Result]] | None = None,
+        generative: tuple[Sequence[Result], int, int] | None = None,
     ) -> bool:
         """Admit a retained, already accepted response and its once-only usage."""
         response = receipt.response_receipt
@@ -394,6 +395,27 @@ class AuthorityRepository(Repository):
                 "managed-decisions-received-group-v1", [fact_id, vector]
             )
             capacity_charge += self._decisions_group_charge(vector, results)
+        if generative is not None:
+            rows, unexpected, unattributable = generative
+            manifest = self.get_manifest(run_id).artifact.sha256
+            if (
+                decisions is not None
+                or receipt.identity.observation_id is None
+                or any(row.manifest_sha256 != manifest for row in rows)
+            ):
+                raise IntegrityError("Managed live results differ from their response.")
+            fact_id = semantic_digest(
+                "managed-live-received-group-v1",
+                [
+                    fact_id,
+                    [semantic_digest("normalized-result", row) for row in rows],
+                    unexpected,
+                    unattributable,
+                ],
+            )
+            capacity_charge += 32 * 1024 * (1 + len(rows)) + 4 * sum(
+                len(canonical_bytes(row)) for row in rows
+            )
         fact = ReservedEvidence(run_id, operation, fact_id, capacity_charge)
 
         def admit() -> None:
@@ -417,6 +439,16 @@ class AuthorityRepository(Repository):
             )
             if decisions is not None:
                 self._admit_decisions_group(*decisions)
+            if generative is not None:
+                rows, unexpected, unattributable = generative
+                self.commit_results(
+                    run_id,
+                    receipt.identity.attempt_id,
+                    rows,
+                    observation_id=response.observation_id,
+                    unexpected_members=unexpected,
+                    unattributable_members=unattributable,
+                )
 
         return self.record_reserved_fact(fact, owner_token, admit)
 
