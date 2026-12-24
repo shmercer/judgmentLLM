@@ -119,6 +119,7 @@ from judgmentllm.persistence._authority_io import (
     AuthorityVolumeError,
     FileIdentity,
     named_identity,
+    qualify_volume,
     sync_file,
     verified_descriptor,
 )
@@ -899,6 +900,50 @@ def _profile(
     return profile
 
 
+def _gemini_validation_scratch(
+    validation: ExitStack,
+    configuration: RunSpecification | str | Path,
+    spec: RunSpecV3,
+) -> Path:
+    """Select a writable qualified location for the disposable offline compiler."""
+    candidates = [
+        discover_store(None, spec).parent,
+        spec.input.path.parent,
+        Path.cwd(),
+        Path.home(),
+    ]
+    if isinstance(configuration, (str, Path)):
+        candidates.insert(0, Path(configuration).parent)
+    try:
+        candidates.insert(0, Path(tempfile.gettempdir()))
+    except OSError:
+        pass
+
+    checked: set[Path] = set()
+    for candidate in candidates:
+        try:
+            parent = candidate.resolve(strict=True)
+            if parent in checked:
+                continue
+            checked.add(parent)
+            qualify_volume(parent)
+            temporary = validation.enter_context(
+                tempfile.TemporaryDirectory(
+                    prefix="judgmentllm-validation-", dir=parent
+                )
+            )
+        except (AuthorityVolumeError, OSError, RuntimeError):
+            continue
+        return Path(temporary) / "store"
+
+    raise AuthorityVolumeError(
+        "Gemini Batch validation needs private writable scratch on a supported "
+        "local filesystem. Run validation from a trusted local directory or set "
+        "the system temporary directory to one on ext4 with barriers, APFS, or "
+        "fixed NTFS as appropriate for your platform."
+    )
+
+
 def validate_inputs(
     spec_or_path: RunSpecification | str | Path,
     *,
@@ -929,10 +974,6 @@ def validate_inputs(
                     truncated=len(issues) > 100,
                 )
             with ExitStack() as validation:
-                temporary = validation.enter_context(
-                    tempfile.TemporaryDirectory(prefix="judgmentllm-validation-")
-                )
-                root = Path(temporary).resolve() / "store"
                 managed_scope = None
                 gemini_capacity = None
                 if (
@@ -948,9 +989,33 @@ def validate_inputs(
                 ):
                     # Run the configured compiler in disposable storage, without
                     # minting a seal in the user's actual run directory.
-                    ManagedCatalog(root).bootstrap()
+                    try:
+                        root = _gemini_validation_scratch(
+                            validation, spec_or_path, spec
+                        )
+                        ManagedCatalog(root).bootstrap()
+                    except (AuthorityRuntimeError, AuthorityVolumeError) as error:
+                        issues += (
+                            ValidationIssue(
+                                code="unsupported_capability",
+                                field="storage",
+                                message=str(error),
+                                severity="error",
+                            ),
+                        )
+                        return InputValidationReport(
+                            valid=False,
+                            issues=issues[:100],
+                            total_issues=len(issues),
+                            truncated=len(issues) > 100,
+                        )
                     managed_scope = validation.enter_context(ExitStack())
                     gemini_capacity = GeminiBatchStudyCapacityV1(backend="developer")
+                else:
+                    temporary = validation.enter_context(
+                        tempfile.TemporaryDirectory(prefix="judgmentllm-validation-")
+                    )
+                    root = Path(temporary).resolve() / "store"
                 prepared = validation.enter_context(
                     prepare_run(
                         spec_or_path,

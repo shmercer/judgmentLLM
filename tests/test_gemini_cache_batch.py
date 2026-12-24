@@ -9,7 +9,9 @@ from typing import Any
 
 import pytest
 
+from judgmentllm import lifecycle
 from judgmentllm.native_batch import export_batch_provenance
+from judgmentllm.persistence._authority_io import AuthorityVolumeError
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.hashing import bytes_digest
 from scripts.gemini_batch_fixture import CONFIGURED_KEY, Service, write_case
@@ -21,6 +23,7 @@ def installed_cli(
     credential: tuple[str, str] | None = None,
     expected: int = 0,
     configured: bool = True,
+    temporary: Path | None = None,
 ) -> dict[str, Any]:
     executable = Path(sys.executable).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
@@ -33,6 +36,8 @@ def installed_cli(
         in {"PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TEMP", "TMP"}
     }
     env.update(HOME=str(root), USERPROFILE=str(root))
+    if temporary is not None:
+        env["TMPDIR"] = str(temporary)
     if credential is not None:
         env[credential[0]] = credential[1]
     result = subprocess.run(
@@ -55,15 +60,9 @@ def installed_cli(
     return json.loads(result.stdout) if expected != 73 else {}
 
 
-@pytest.mark.parametrize("lost_create", [False, True])
-def test_named_cache_keeps_the_original_batch_identity(
-    tmp_path: Path, lost_create: bool
-) -> None:
-    config = write_case(tmp_path, count=2)
+def cache_batch_case(root: Path, model: str) -> Path:
+    config = write_case(root, count=2)
     values = json.loads(config.read_bytes())
-    model = (
-        "gemini-3.5-flash-lite" if lost_create else "gemini-compatible-synthetic-vnext"
-    )
     values["model"] = model
     values["prompt"] = {
         "structured_output": "native",
@@ -73,6 +72,33 @@ def test_named_cache_keeps_the_original_batch_identity(
     }
     values["execution"]["cache_policy"] = "explicit"
     config.write_text(json.dumps(values), encoding="utf-8")
+    return config
+
+
+def test_named_batch_validation_reports_unavailable_scratch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = cache_batch_case(tmp_path, "gemini-compatible-synthetic-vnext")
+
+    def unavailable(_: Path) -> None:
+        raise AuthorityVolumeError("Synthetic unsupported volume.")
+
+    monkeypatch.setattr(lifecycle, "qualify_volume", unavailable)
+    report = lifecycle.validate_inputs(config)
+    assert not report.valid
+    issue = report.issues[-1]
+    assert issue.field == "storage" and issue.code == "unsupported_capability"
+    assert "system temporary directory" in issue.message
+
+
+@pytest.mark.parametrize("lost_create", [False, True])
+def test_named_cache_keeps_the_original_batch_identity(
+    tmp_path: Path, lost_create: bool
+) -> None:
+    model = (
+        "gemini-3.5-flash-lite" if lost_create else "gemini-compatible-synthetic-vnext"
+    )
+    config = cache_batch_case(tmp_path, model)
     service = Service(tmp_path)
     service.set("study_prepare", True)
     service.set("study_pure_success", True)
@@ -83,10 +109,21 @@ def test_named_cache_keeps_the_original_batch_identity(
     ManagedCatalog(store).bootstrap()
     original = ("--store", str(store), "--run", "named-cache-batch")
 
+    unsuitable_scratch = None
+    if os.name == "posix" and not lost_create:
+        unsuitable_scratch = tmp_path / "untrusted-temporary-files"
+        unsuitable_scratch.mkdir()
+        unsuitable_scratch.chmod(0o777)
     validation = installed_cli(
-        tmp_path, "validate", "--config", str(config), configured=True
+        tmp_path,
+        "validate",
+        "--config",
+        str(config),
+        temporary=unsuitable_scratch,
     )
     assert validation["data"]["valid"] and not service.calls()
+    if unsuitable_scratch is not None:
+        assert not list(unsuitable_scratch.iterdir())
     preview = installed_cli(
         tmp_path,
         "templates",
