@@ -130,6 +130,89 @@ def test_managed_live_console_saved_retry_and_result_views(
     assert combined["result_high_water_mark"] > before["result_high_water_mark"]
 
 
+def test_saved_live_outcomes_can_read_earlier_disjoint_operations(
+    home_store: Path,
+) -> None:
+    inputs = home_store / "input"
+    spec = production_spec(inputs, explanations=False)
+    with (inputs / "responses.jsonl").open("a", encoding="utf-8") as responses:
+        responses.write('{"item_id":"002","text":"Second synthetic assessment."}\n')
+    run, config, ledger = case_console(home_store, spec, case="pacing_each_request")
+    run("runs", "prepare", "--config", str(config))
+    run("runs", "start", provider=True, codes=(0, 3))
+
+    first = run("runs", "live-retry", "--inspect", "--page-size", "1")["data"]
+    assert first["counts"]["eligible_pacing"] == {"physical": 2, "scientific": 4}
+    second = run(
+        "runs",
+        "live-retry",
+        "--inspect",
+        "--page-size",
+        "1",
+        "--cursor",
+        first["cursor"],
+    )["data"]
+    assert len(first["requests"]) == len(second["requests"]) == 1
+    assert first["counts"] == second["counts"] and second["cursor"] is None
+    outcomes: list[dict[str, Any]] = []
+    for action, page in zip(("retry", "new"), (first, second), strict=True):
+        selector = home_store / f"{action}.jsonl"
+        members = page["requests"][0]["members"]
+        selector.write_text(
+            "".join(
+                json.dumps({field: member[field] for field in ("item_id", "trait")})
+                + "\n"
+                for member in members
+            ),
+            encoding="utf-8",
+        )
+        outcome = run(
+            "runs",
+            "live-retry",
+            "--action",
+            action,
+            "--selection-file",
+            str(selector),
+            provider=True,
+        )["data"]["operation"]
+        assert not outcome["active"]
+        assert outcome["attempt_states"] == {"normalized": 1}
+        outcomes.append(outcome)
+    before_reads = ledger.read_bytes()
+    assert len(before_reads.splitlines()) == 4
+    earlier, latest = outcomes
+    assert earlier["operation_id"] != latest["operation_id"]
+    assert (
+        run("runs", "live-retry", "--action", "outcome")["data"]["operation"] == latest
+    )
+    assert (
+        run(
+            "runs",
+            "live-retry",
+            "--action",
+            "outcome",
+            "--operation-id",
+            earlier["operation_id"],
+        )["data"]["operation"]
+        == earlier
+    )
+    missing = run(
+        "runs",
+        "live-retry",
+        "--action",
+        "outcome",
+        "--operation-id",
+        "../unknown",
+        codes=(1, 2),
+    )
+    assert missing["error"]["category"] == "not_found"
+    invalid = run(
+        "runs", "live-retry", "--inspect", "--action", "outcome", codes=(1, 2)
+    )
+    assert invalid["error"]["category"] == "usage"
+    assert ledger.read_bytes() == before_reads
+
+
 @pytest.mark.parametrize(
     "case", ["terminal_conflict", "openai_conflict", "anthropic_conflict"]
 )

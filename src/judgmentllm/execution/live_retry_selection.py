@@ -460,8 +460,29 @@ def saved_live_retry_outcome(
     repository: AuthorityRepository,
     run_id: str,
     operation: LiveRetryOperation | None = None,
+    *,
+    operation_id: str | None = None,
 ) -> dict[str, object]:
-    operation = operation or latest_live_operation(repository, run_id)
+    if operation is None:
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        if manifest.managed_live_retry is None:
+            raise LifecycleError(
+                "unsupported_capability",
+                "This saved run supports original continuation only.",
+            )
+        if operation_id is None:
+            operation = latest_live_operation(repository, run_id)
+        else:
+            row = repository.connection.execute(
+                "SELECT operation_id FROM retry_operations "
+                "WHERE run_id=? AND operation_id=? AND operation_id GLOB ?",
+                (run_id, operation_id, _PREFIX + "*"),
+            ).fetchone()
+            if row is None:
+                raise LifecycleError(
+                    "not_found", "No matching live retry operation in this saved run."
+                )
+            operation = read_live_operation(repository, run_id, str(row[0]))
     if operation is None:
         return {"run_id": run_id, "operation": None}
     states = {
@@ -474,6 +495,7 @@ def saved_live_retry_outcome(
     return {
         "run_id": run_id,
         "operation": {
+            "operation_id": operation.operation_id,
             "origin": operation.origin,
             "physical_count": operation.physical_count,
             "scientific_count": operation.scientific_count,

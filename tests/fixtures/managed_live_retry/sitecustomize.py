@@ -33,15 +33,13 @@ def respond(request: httpx2.Request) -> httpx2.Response:
     spec = load_run_spec(Path(os.environ["G4_SYNTHETIC_CONFIG"]))
     assert isinstance(spec, RunSpecV3)
     ledger = Path(os.environ["G4_SYNTHETIC_LEDGER"])
+    case = os.environ.get("G4_SYNTHETIC_CASE", "")
     attempts = (
         ledger.read_text(encoding="utf-8").splitlines() if ledger.is_file() else []
     )
+    forwarded = json.dumps({"path": request.url.path, "body": request.content.decode()})
     with ledger.open("a", encoding="utf-8") as stream:
-        stream.write(
-            json.dumps({"path": request.url.path, "body": request.content.decode()})
-            + "\n"
-        )
-    case = os.environ.get("G4_SYNTHETIC_CASE", "")
+        stream.write(forwarded + "\n")
     if request.url.path == "/v1beta/cachedContents" and case.startswith("cache_"):
         generation = 1 + sum(
             json.loads(line)["path"] == request.url.path for line in attempts
@@ -64,7 +62,7 @@ def respond(request: httpx2.Request) -> httpx2.Response:
             },
             request=request,
         )
-    if not attempts:
+    if not attempts or (case == "pacing_each_request" and forwarded not in attempts):
         if case == "uncertain":
             raise httpx2.ReadError("Synthetic response loss", request=request)
         if case == "terminal_conflict":

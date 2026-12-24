@@ -745,7 +745,7 @@ preparation seal. Saved original-only references retain their original policy.
 ```console
 judgmentllm runs prepare --config RUN.json --run RUN --store STORE --json
 judgmentllm runs start --run RUN --store STORE --json
-judgmentllm runs live-retry --run RUN --store STORE --inspect --json
+judgmentllm runs live-retry --run RUN --store STORE --inspect --page-size 100 --json
 judgmentllm runs live-retry --run RUN --store STORE --selection-file SELECTORS.jsonl --json
 judgmentllm runs live-retry --run RUN --store STORE --action resume --json
 judgmentllm runs live-retry --run RUN --store STORE --action outcome --json
@@ -753,7 +753,9 @@ judgmentllm results provenance --run RUN --store STORE --view original --json
 judgmentllm results provenance --run RUN --store STORE --view cumulative --json
 ```
 
-Use `--page-size` and the returned `--cursor` to continue inspection. A selector
+Use the returned `data.cursor` as `--cursor` to continue with the same
+selector, if any. `data.counts` covers all matching requests in the run.
+`data.requests` contains just the current page of physical groups. A selector
 file has one JSON object per line with `item_id` and `trait` for rubric
 assessments or `pair_uid` for comparison occurrences. Small rubric selections
 can repeat `--assessment ITEM TRAIT`. The paired `--item-id` and `--trait`
@@ -761,8 +763,11 @@ flags also work when supplied in matching order. For comparative runs, repeat
 `--pair-uid ID`. Use one selector form per command.
 Include all members of every selected physical request. Omitting the selector
 chooses all verified eligible groups. Repeating a selection refers to its
-saved operation. After it settles, use `--action new` for a disjoint selection.
-Inspection and outcome retrieval are local. An advancement uses the original
+saved operation and can advance it if still active. After it settles, use
+`--action new` for a disjoint selection. Inspection and outcome retrieval are
+local. Outcome defaults to the latest saved operation. To read an earlier one,
+pass its reported `data.operation.operation_id` as `--operation-id ID` with
+`--action outcome`. An advancement uses the original
 credential and permits at most one additional physical send per original.
 Uncertain submissions stay held. An authoritative pacing delay persists across
 processes. If `--deadline-seconds` expires while waiting, use `--action outcome`

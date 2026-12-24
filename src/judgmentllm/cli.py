@@ -847,6 +847,9 @@ def runs_live_retry(
     deadline_seconds: Annotated[float | None, typer.Option(min=0.001)] = None,
     page_size: Annotated[int, typer.Option(min=1, max=4096)] = 256,
     cursor: Annotated[str | None, typer.Option()] = None,
+    operation_id: Annotated[
+        str | None, typer.Option(help="Saved live retry operation ID for outcome.")
+    ] = None,
     json_output: JsonOption = False,
 ) -> None:
     """Inspect, retry, resume, or read a saved generative live retry operation."""
@@ -876,6 +879,7 @@ def runs_live_retry(
     if (
         (inspect and action != "retry")
         or (not inspect and cursor is not None)
+        or (operation_id is not None and (inspect or action != "outcome"))
         or (action in {"resume", "outcome"} and selectors)
         or (selection_file is not None and (assessment or item_id or trait or pair_uid))
         or (pair_uid and (assessment or item_id or trait))
@@ -926,7 +930,9 @@ def runs_live_retry(
                     )
                 )
             if action == "outcome":
-                return RootModel(saved_live_retry_outcome(repository, run))
+                return RootModel(
+                    saved_live_retry_outcome(repository, run, operation_id=operation_id)
+                )
 
         async def advance():
             async with asyncio.timeout(deadline_seconds):
