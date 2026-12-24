@@ -852,11 +852,12 @@ def test_openai_essay_retry_waits_for_named_source_eof(
     calls = service.events()
     assert calls.count(("GET", "/v1/files/file-output_1")) == 1
 
-    for selector in ({"item_ids": (essay_id,)}, {}):
+    assert isinstance(essay_id, str)
+    for item_ids in ((essay_id,), None):
         with pytest.raises(
             LifecycleError, match="Collect and verify the original OpenAI Batch sources"
         ):
-            managed_batch_retry(run, store=catalog.root, **selector)
+            managed_batch_retry(run, store=catalog.root, item_ids=item_ids)
     assert service.events() == calls
     with authority_repository(catalog, read_only=True) as repository:
         assert not repository.connection.execute(

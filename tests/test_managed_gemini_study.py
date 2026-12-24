@@ -704,7 +704,7 @@ def test_installed_gemini_saved_run_retry_looks_up_selector_after_reopen(
     original = installed_cli(private_directory, *original_cut_args, "--scope=original")
     with catalog.snapshot_session() as session:
         repository = AuthorityRepository(session)
-        item_ids = []
+        item_ids: list[str] = []
         for candidate in inspected["data"]["candidates"]:
             (item_id,) = {
                 repository.get_task(run, task).item_id
@@ -827,8 +827,10 @@ def test_installed_essay_retry_preserves_an_independent_success(
 
     grouped_case = write_case
 
-    def independent_case(root: Path, **kwargs) -> Path:
-        path = grouped_case(root, **kwargs)
+    def independent_case(
+        root: Path, *, capture: str = "full", pairwise: bool = False, count: int = 2
+    ) -> Path:
+        path = grouped_case(root, capture=capture, pairwise=pairwise, count=count)
         configured = json.loads(path.read_bytes())
         configured["execution"].update(grouping="independent", explanations=False)
         traits = configured["rubric"]["traits"]
@@ -1530,23 +1532,23 @@ def test_gemini_ordinary_retry_preserves_terminal_original_missingness(
             ).fetchall()
         assert (
             essay_id is not None
-            and missing_essay is not None
+            and isinstance(missing_essay, str)
             and essay_id != missing_essay
         )
-        selectors = ({"item_ids": (essay_id, missing_essay)}, {})
+        selectors = ((essay_id, missing_essay), None)
         calls = service.calls()
         assert calls.count("create") == 2
-        for selector in selectors:
+        for item_ids in selectors:
             with pytest.raises(LifecycleError, match="Collect and verify.*original"):
-                managed_batch_retry(run, store=catalog.root, **selector)
+                managed_batch_retry(run, store=catalog.root, item_ids=item_ids)
 
         service.set("study_terminal_state", "BATCH_STATE_" + terminal, 1)
         service.set("hold_job", False, 1)
         # The provider fixture has changed, while the accepted original still has
         # no terminal evidence in the store.
-        for selector in selectors:
+        for item_ids in selectors:
             with pytest.raises(LifecycleError, match="Collect and verify.*original"):
-                managed_batch_retry(run, store=catalog.root, **selector)
+                managed_batch_retry(run, store=catalog.root, item_ids=item_ids)
         assert service.calls() == calls
         with authority_repository(catalog, read_only=True) as repository:
             assert not repository.connection.execute(
@@ -1570,8 +1572,8 @@ def test_gemini_ordinary_retry_preserves_terminal_original_missingness(
             next(file.rows for file in original.files if file.name == "members.jsonl")
             == 3
         )
-        selector = selectors[0 if essay_scope else 1]
-        accepted = managed_batch_retry(run, store=catalog.root, **selector)
+        item_ids = selectors[0 if essay_scope else 1]
+        accepted = managed_batch_retry(run, store=catalog.root, item_ids=item_ids)
         assert isinstance(accepted, BatchRunStatusV1)
         assert accepted.retry_operation is not None
         operation = accepted.retry_operation
@@ -1583,7 +1585,7 @@ def test_gemini_ordinary_retry_preserves_terminal_original_missingness(
         assert finished.batch.missing_members == 1
         calls = service.calls()
         monkeypatch.delenv("GEMINI_API_KEY")
-        repeated = managed_batch_retry(run, store=catalog.root, **selector)
+        repeated = managed_batch_retry(run, store=catalog.root, item_ids=item_ids)
         assert isinstance(repeated, BatchRunStatusV1)
         assert repeated.retry_operation is not None
         assert repeated.retry_operation.disposition == "settled"
