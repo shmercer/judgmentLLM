@@ -78,17 +78,32 @@ def inspect_managed_batch_audit(
 def find_managed_original_audit(
     reader: AuthorityRepository,
     manifest: ExecutableRunManifest,
+    *,
+    newest: bool = False,
 ) -> BatchAuditManifestV1 | None:
-    """Find a checked original cut without inspecting a mutable projection directory."""
+    """Find a retained original-only cut without inspecting mutable projections."""
     if not isinstance(manifest, NativeBatchManifest):
         return None
-    for audit in _managed_audits(reader, manifest):
-        if audit.cut.member_receipt_count == manifest.batch_member_count and any(
+    original_cuts = (
+        audit
+        for audit in _managed_audits(reader, manifest)
+        if audit.cut.member_receipt_count == manifest.batch_member_count
+        and any(
             file.name == "jobs.jsonl" and file.rows == manifest.batch_shard_count
             for file in audit.files
-        ):
-            return audit
-    return None
+        )
+    )
+    if not newest:
+        return next(original_cuts, None)
+    return max(
+        original_cuts,
+        key=lambda audit: (
+            audit.cut.fact_high_water_mark,
+            audit.cut.result_high_water_mark,
+            audit.cut.event_high_water_mark,
+        ),
+        default=None,
+    )
 
 
 def _managed_audits(

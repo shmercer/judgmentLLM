@@ -790,3 +790,108 @@ def test_openai_essay_retry_resolves_verified_members(
     with authority_repository(catalog, read_only=True) as repository:
         after = tuple(repository.iter_results(run))
     assert len(before) == 3 and len(after) == 4 and all(row in after for row in before)
+
+
+def test_openai_essay_retry_waits_for_named_source_eof(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.batch_models import BatchRunStatusV1
+    from judgmentllm.execution.managed_batch_exports import (
+        read_scoped_managed_batch_audit,
+    )
+
+    root = private_directory
+    catalog = ManagedCatalog(root / "active")
+    catalog.bootstrap()
+    config = specification(root, capture="full", responses=1).model_dump(mode="json")
+    config["prompt"].update(
+        structured_output="native", native_mechanism="openai.responses.text.format"
+    )
+    config["generation"] = {"max_output_tokens": 1024}
+    path = root / "spec.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    service = Service(root / "synthetic.sqlite")
+    service.set("stream_uploads", True)
+    install(monkeypatch, service)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-batch-key")
+    run = "essay-eof"
+    prepare_batch(
+        path,
+        store=catalog.root,
+        run_id=run,
+        openai_job_options=OpenAIJobOptionsV1(max_requests=1),
+    )
+    trait = config["rubric"]["traits"][0]
+    answer = {
+        "scores": [
+            {
+                "trait_id": trait["trait_id"],
+                "category_label": trait["levels"][0]["label"],
+            }
+        ]
+    }
+    with (
+        authority_repository(catalog, read_only=True) as repository,
+        service.connect() as ledger,
+    ):
+        ((essay_id,),) = repository.connection.execute(
+            "SELECT DISTINCT item_id FROM tasks WHERE run_id=?", (run,)
+        ).fetchall()
+        ((member,),) = repository.connection.execute(
+            "SELECT member_key FROM batch_prepared_members WHERE run_id=?", (run,)
+        ).fetchall()
+        ledger.execute("INSERT INTO outputs VALUES (?,?)", (member, json.dumps(answer)))
+    submit_batch(run, store=catalog.root)
+    pending = collect_batch(
+        run, store=catalog.root, options=BatchControlOptionsV1(max_io_steps=11)
+    )
+    assert pending.batch.recovery_required
+    assert pending.batch.missing_members == 0
+    partial = export_batch_provenance(run, store=catalog.root).manifest
+    assert partial.cut.member_receipt_count == 1
+    calls = service.events()
+    assert calls.count(("GET", "/v1/files/file-output_1")) == 1
+
+    for selector in ({"item_ids": (essay_id,)}, {}):
+        with pytest.raises(
+            LifecycleError, match="Collect and verify the original OpenAI Batch sources"
+        ):
+            managed_batch_retry(run, store=catalog.root, **selector)
+    assert service.events() == calls
+    with authority_repository(catalog, read_only=True) as repository:
+        assert not repository.connection.execute(
+            "SELECT 1 FROM retry_operations WHERE run_id=?", (run,)
+        ).fetchone()
+        assert not repository.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE run_id=? AND entity_id LIKE 'native-batch-retry-empty:%'",
+            (run,),
+        ).fetchone()
+
+    settled = collect_batch(run, store=catalog.root)
+    assert not settled.batch.recovery_required
+    assert (
+        read_scoped_managed_batch_audit(
+            run, catalog.root, original=True
+        ).manifest.bundle_id
+        == partial.bundle_id
+    )
+    calls = service.events()
+    assert calls.count(("POST", "/v1/batches")) == 1
+    assert calls.count(("GET", "/v1/files/file-output_1")) >= 2
+    monkeypatch.delenv("OPENAI_API_KEY")
+    first = managed_batch_retry(run, store=catalog.root, item_ids=(essay_id,))
+    repeat = managed_batch_retry(run, store=catalog.root, item_ids=(essay_id,))
+    assert isinstance(first, BatchRunStatusV1) and first.retry_operation is not None
+    assert (
+        isinstance(repeat, BatchRunStatusV1)
+        and repeat.retry_operation == first.retry_operation
+    )
+    assert first.retry_operation.disposition == "no_eligible_members"
+    assert first.retry_operation.original_bundle_id != partial.bundle_id
+    assert service.events() == calls
+    with authority_repository(catalog, read_only=True) as repository:
+        (empty_operations,) = repository.connection.execute(
+            "SELECT count(*) FROM batch_facts WHERE run_id=? AND entity_id LIKE 'native-batch-retry-empty:%'",
+            (run,),
+        ).fetchone()
+        assert empty_operations == 1

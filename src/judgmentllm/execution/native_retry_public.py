@@ -44,10 +44,7 @@ from judgmentllm.execution.managed_batch_exports import (
     export_managed_batch_audit,
     find_managed_original_audit,
 )
-from judgmentllm.execution.native_retry_disposition import (
-    original_source_disputed,
-    partition_disposition,
-)
+from judgmentllm.execution.native_retry_disposition import partition_disposition
 from judgmentllm.execution.openai_batch_retry import (
     OpenAIBatchRetryRequest,
     OpenAIBatchRetrySelection,
@@ -136,17 +133,13 @@ def _read_essay_subset(
                         dispositions[row.request_uid] = False
     else:
         responses = select_managed_openai_batch_retry(
-            repository, run, bundle_id=bundle_id, request_uids=scope
+            repository,
+            run,
+            bundle_id=bundle_id,
+            request_uids=scope,
+            require_settled_sources=True,
         )
-        checked: dict[tuple[str, str], bool] = {}
         for row in responses.requests:
-            if row.submission_id is None:
-                continue
-            job = (row.shard_id, row.submission_id)
-            if job not in checked:
-                checked[job] = not original_source_disputed(repository, run, *job)
-            if not checked[job]:
-                continue
             if row.reason == "verified_expiration":
                 dispositions[row.request_uid] = True
             elif row.reason in ("successful", "invalid_json_line"):
@@ -497,9 +490,9 @@ def _record_empty_selection(
     essay_scope: tuple[str, ...] | None,
 ) -> NativeRetryEmptyV1:
     """Commit a verified no-op while excluding a competing retry operation."""
-    from judgmentllm.native_batch import (
-        inspect_anthropic_batch_retry,
-        inspect_openai_batch_retry,
+    from judgmentllm.execution.anthropic_batch_retry import inspect
+    from judgmentllm.execution.openai_batch_retry import (
+        select_managed_openai_batch_retry,
     )
 
     run_id = manifest.run_id
@@ -528,23 +521,31 @@ def _record_empty_selection(
                         "validation", "Resume the active Batch retry selection."
                     )
             seal = repository.get_manifest(run_id).artifact.sha256
-            essay_eligible = (
-                _read_essay_subset(repository, root, manifest, bundle_id, essay_scope)
-                if essay_scope is not None
-                else None
-            )
-        if essay_eligible is not None:
-            eligible = bool(essay_eligible)
-        elif isinstance(manifest, ExecutableRunManifestV14):
-            messages = inspect_anthropic_batch_retry(
-                run_id, store=root, bundle_id=bundle_id
-            )
-            eligible = any(row.eligible for row in messages.requests)
-        else:
-            responses = inspect_openai_batch_retry(
-                run_id, store=root, bundle_id=bundle_id
-            )
-            eligible = bool(responses.candidates)
+            if essay_scope is not None:
+                eligible = bool(
+                    _read_essay_subset(
+                        repository, root, manifest, bundle_id, essay_scope
+                    )
+                )
+            elif isinstance(manifest, ExecutableRunManifestV14):
+                messages, _ = inspect(
+                    repository, manifest, root=root, scratch=None, bundle_id=bundle_id
+                )
+                if not messages.sources_settled:
+                    raise LifecycleError(
+                        "validation",
+                        "Collect and verify the original Anthropic Batch sources.",
+                    )
+                eligible = any(row.eligible for row in messages.requests)
+            else:
+                responses = select_managed_openai_batch_retry(
+                    repository,
+                    run_id,
+                    bundle_id=bundle_id,
+                    request_uids=None,
+                    require_settled_sources=True,
+                )
+                eligible = bool(responses.candidates)
         if eligible:
             raise LifecycleError(
                 "validation", "The retry evidence changed. Repeat the selection."
@@ -681,7 +682,9 @@ def managed_responses_or_messages_retry(
                         "validation",
                         "Use the new action to start a later disjoint retry selection.",
                     )
-        audit = find_managed_original_audit(repository, manifest)
+        audit = find_managed_original_audit(
+            repository, manifest, newest=saved is None and not inspect
+        )
     if saved is None and audit is None:
         if inspect:
             return NativeRetryUnsettledV1(

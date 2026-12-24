@@ -43,6 +43,7 @@ from judgmentllm.execution.batch_exports import (
 )
 from judgmentllm.execution.managed_batch_exports import read_managed_batch_audit
 from judgmentllm.execution.native_batch import BatchSession, verify_operation_receipt
+from judgmentllm.execution.native_retry_disposition import original_source_disputed
 from judgmentllm.execution.openai_batch import (
     extend_result_prefix,
     job_scope,
@@ -199,15 +200,16 @@ def covers_openai_source(
     return (count, prefix) == (cursor.position, cursor.prefix_sha256)
 
 
-def _settled_expiration_source(
+def _settled_original_status(
     repository: Repository,
     cut: BatchAuditCutV1,
     job: OpenAIBatchJobProvenanceV1,
     operations: list[BatchOperationProvenanceV1],
     *,
     original_waves: bool,
-) -> str | None:
-    """Verify the original accepted job and both result roles once for the job."""
+    expiration_only: bool = False,
+) -> OpenAIBatchStatusV1 | None:
+    """Verify the accepted original job and both result roles at the named cut."""
     shard, submission_id = job.preparation, job.submission_id
     run_id, seal = shard.run_id, cut.source_manifest_sha256
     if submission_id is None or len(operations) != 2:
@@ -332,9 +334,11 @@ def _settled_expiration_source(
             status.endpoint,
         )
         != (submission_id, job.remote_id, upload.receipt.remote_id, "/v1/responses")
-        or status.provider_state != "expired"
-        or status.error_file_id is None
-        or status.error_file_id == status.output_file_id
+        or status.state == "running"
+        or expiration_only
+        and (status.provider_state != "expired" or status.error_file_id is None)
+        or status.error_file_id is not None
+        and status.error_file_id == status.output_file_id
     ):
         return None
 
@@ -425,6 +429,7 @@ def _settled_expiration_source(
                 cursor,
                 fact_high_water_mark=cut.fact_high_water_mark,
                 event_high_water_mark=cut.event_high_water_mark,
+                binding=binding,
             )
         covered_positions += cursor.position
     (receipt_count,) = repository.connection.execute(
@@ -436,7 +441,26 @@ def _settled_expiration_source(
     ).fetchone()
     if covered_positions != receipt_count:
         return None
-    return source_id(seal, shard.shard_id, submission_id, "error")
+    return status
+
+
+def _expiration_source(
+    cut: BatchAuditCutV1,
+    job: OpenAIBatchJobProvenanceV1,
+    status: OpenAIBatchStatusV1 | None,
+) -> str | None:
+    if (
+        status is None
+        or status.provider_state != "expired"
+        or status.error_file_id is None
+    ):
+        return None
+    return source_id(
+        cut.source_manifest_sha256,
+        job.preparation.shard_id,
+        status.submission_id,
+        "error",
+    )
 
 
 def _has_stop_command(repository: Repository, run_id: str) -> bool:
@@ -556,12 +580,17 @@ def verify_registered_expirations(
             sources[original.shard_id] = (
                 None
                 if job is None
-                else _settled_expiration_source(
-                    repository,
+                else _expiration_source(
                     cut,
                     job,
-                    operations[original.shard_id],
-                    original_waves=True,
+                    _settled_original_status(
+                        repository,
+                        cut,
+                        job,
+                        operations[original.shard_id],
+                        original_waves=True,
+                        expiration_only=True,
+                    ),
                 )
             )
         reference = f"batch/members/{original.member_key}.json"
@@ -692,6 +721,7 @@ def select_managed_openai_batch_retry(
     request_uids: Sequence[str] | None,
     operation_id: str | None = None,
     visit: Callable[[Repository, OpenAIBatchRetryRequest], None] | None = None,
+    require_settled_sources: bool = False,
 ) -> OpenAIBatchRetrySelection:
     seal = repository.get_run(run_id).manifest_sha256
     if seal is None:
@@ -722,6 +752,7 @@ def select_managed_openai_batch_retry(
         selected if request_uids is not None else None,
         operation_id,
         visit=visit,
+        require_settled_sources=require_settled_sources,
     )
 
 
@@ -733,6 +764,7 @@ def _select_audit(
     operation_id: str | None,
     *,
     visit: Callable[[Repository, OpenAIBatchRetryRequest], None] | None = None,
+    require_settled_sources: bool = False,
 ) -> OpenAIBatchRetrySelection:
     run_id, bundle_id = audit.run_id, audit.bundle_id
     jobs = {
@@ -757,7 +789,7 @@ def _select_audit(
         read_registered_metadata(repository, run_id, cut.source_manifest_sha256)
     )
     is_stopped = _has_stop_command(repository, run_id)
-    verified_sources: dict[str, str | None] = {}
+    settled_jobs: dict[str, OpenAIBatchStatusV1 | None] = {}
     requests: list[OpenAIBatchRetryRequest] = []
     seen: set[str] = set()
     for member in _companion_rows(artifacts, audit, "members", BatchMemberProvenanceV1):
@@ -771,19 +803,32 @@ def _select_audit(
         reason, category = _evaluate(
             repository, cut, member, tasks, is_stopped, operation_id
         )
-        if reason is None:
-            if original.shard_id not in verified_sources:
-                verified_sources[original.shard_id] = _settled_expiration_source(
-                    repository,
-                    cut,
-                    job,
-                    operations[original.shard_id],
-                    original_waves=manifest.ordinary_partition is not None,
+        shard_id = original.shard_id
+        if (require_settled_sources or reason is None) and shard_id not in settled_jobs:
+            settled_jobs[shard_id] = _settled_original_status(
+                repository,
+                cut,
+                job,
+                operations[shard_id],
+                original_waves=manifest.ordinary_partition is not None,
+                expiration_only=not require_settled_sources,
+            )
+            if require_settled_sources and (
+                (status := settled_jobs[shard_id]) is None
+                or original_source_disputed(
+                    repository, run_id, shard_id, status.submission_id
                 )
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Collect and verify the original OpenAI Batch sources for this selection.",
+                )
+        if reason is None:
             reason = (
                 "verified_expiration"
                 if member.evidence is not None
-                and member.evidence.source_id == verified_sources[original.shard_id]
+                and member.evidence.source_id
+                == _expiration_source(cut, job, settled_jobs[shard_id])
                 else "original_job_or_sources_unverified"
             )
         row = OpenAIBatchRetryRequest(

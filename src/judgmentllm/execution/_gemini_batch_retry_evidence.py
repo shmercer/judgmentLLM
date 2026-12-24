@@ -155,6 +155,7 @@ def inspect_terminal_candidates(
     existing_retry: str | None = None,
     visit: Callable[[Repository, GeminiBatchRetryCandidateV1], None] | None = None,
     essay_scope: bool = False,
+    require_all_sources: bool = False,
 ) -> GeminiBatchRetryInspectionV1:
     from judgmentllm._lifecycle_store import status_repository
     from judgmentllm.batch_models import (
@@ -182,6 +183,7 @@ def inspect_terminal_candidates(
     )
     from judgmentllm.execution.native_batch import members_for_manifest
     from judgmentllm.execution.native_retry_disposition import original_source_disputed
+    from judgmentllm.gemini_batch_models import GeminiStudyBatchJobV1
     from judgmentllm.persistence.artifacts import ArtifactStore
     from judgmentllm.persistence.authority import directory_uses_authority
     from judgmentllm.persistence.authority_repository import AuthorityRepository
@@ -219,6 +221,7 @@ def inspect_terminal_candidates(
     candidates: list[GeminiBatchRetryCandidateV1] = []
     dispositions: dict[str, bool] = {}
     selected_candidates: set[str] = set()
+    settled_sources = 0
     reader = (
         status_repository(root)
         if managed
@@ -279,13 +282,39 @@ def inspect_terminal_candidates(
                 "AND fact_seq<=? AND json_extract(record_json,'$.exhausted')=1 LIMIT 1",
                 (run_id, prefix + identifier, cut.fact_high_water_mark),
             ).fetchone()
-            if ready is None:
-                continue
 
             def fact_at(kind: str, entity: str) -> bytes:
                 return _gemini_fact_at(
                     repository, store, run_id, cut.fact_high_water_mark, kind, entity
                 )
+
+            if ready is None:
+                if (
+                    require_all_sources
+                    and repository.connection.execute(
+                        "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='status' AND entity_id=? "
+                        "AND fact_seq<=? LIMIT 1",
+                        (run_id, identifier, cut.fact_high_water_mark),
+                    ).fetchone()
+                ):
+                    status = GeminiStudyBatchJobV1.model_validate_json(
+                        fact_at("status", identifier)
+                    )
+                    create = operation_receipt_model(
+                        manifest.batch_context, "create"
+                    ).model_validate_json(fact_at("operation", identifier))
+                    if (
+                        status.state in ("failed", "cancelled")
+                        and status.output_file is None
+                        and create.outcome == "accepted"
+                        and (status.submission_id, status.remote_id)
+                        == (create.instance_id, create.remote_id)
+                        and not original_source_disputed(
+                            repository, run_id, shard.shard_id, identifier
+                        )
+                    ):
+                        settled_sources += 1
+                continue
 
             terminal = fact_at("status", identifier)
             if (
@@ -320,7 +349,7 @@ def inspect_terminal_candidates(
                 raise IntegrityError(
                     "Gemini retry cursor differs from its original result source"
                 )
-            if not essay_scope and not any(
+            if not (essay_scope or require_all_sources) and not any(
                 item[2] in (13, 14) for item in positions.values()
             ):
                 continue
@@ -393,6 +422,7 @@ def inspect_terminal_candidates(
                 raise IntegrityError(
                     "Gemini retry lacks the original create acceptance"
                 )
+            settled_sources += 1
             authority = getattr(
                 create, "authority_sha256" if vertex else "carrier_sha256"
             )
@@ -472,6 +502,10 @@ def inspect_terminal_candidates(
                         candidates.append(candidate)
                     else:
                         visit(repository, candidate)
+    if require_all_sources and settled_sources != manifest.batch_shard_count:
+        raise LifecycleError(
+            "validation", "Collect and verify the original Gemini Batch sources."
+        )
     if essay_scope:
         verified_essay_subset(tuple(selected), dispositions)
     elif selected and selected != selected_candidates:

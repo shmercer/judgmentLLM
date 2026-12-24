@@ -78,6 +78,8 @@ def _verify_selection(
     run: str,
     command: OpenAIBatchRetryCommand,
     job: RetryPlan | None,
+    *,
+    require_settled_sources: bool = False,
 ) -> tuple[OpenAIBatchRetrySelection, tuple[OpenAIBatchRetryRequest, ...]]:
     if stopped(repository, run):
         raise LifecycleError("validation", "OpenAI Batch retry is stopped")
@@ -87,6 +89,7 @@ def _verify_selection(
         bundle_id=command.bundle_id,
         request_uids=job.request_uids if job is not None else None,
         operation_id=command.retry_id,
+        require_settled_sources=require_settled_sources,
     )
     requested = job.request_uids if job is not None else command.request_uids
     wanted = set(requested or ())
@@ -396,7 +399,14 @@ async def drive_managed_openai_retry(
                     command.bundle_id,
                     command.request_uids,
                 )
-            eligibility, candidates = _verify_selection(repository, run, command, None)
+            eligibility, candidates = _verify_selection(
+                repository,
+                run,
+                command,
+                None,
+                require_settled_sources=selected is None
+                and command.request_uids is None,
+            )
 
             def checkpoint(stage: str, identifier: str) -> None:
                 if fault is not None:

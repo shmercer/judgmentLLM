@@ -1028,12 +1028,15 @@ def managed_batch_retry(
             original_cut = None
             settled = False
             if isinstance(manifest, ExecutableRunManifestV20):
-                original_cut = find_managed_original_audit(repository, manifest)
                 plan = managed_retry_plan(
                     repository,
                     run_id,
                     None if action in ("resume", "outcome") else retry_id,
                 )
+                if plan is None and not inspect:
+                    original_cut = find_managed_original_audit(
+                        repository, manifest, newest=True
+                    )
                 settled = False
                 if plan is not None:
                     retry_id = plan.retry_id

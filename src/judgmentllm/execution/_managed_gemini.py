@@ -433,6 +433,7 @@ async def _drive_retry(
             selected,
             existing_retry=retry_id,
             essay_scope=essay_scope,
+            require_all_sources=existing is None and selected is None,
         )
         if essay_scope:
             selected = (
