@@ -179,6 +179,7 @@ def inspect_terminal_candidates(
         inspect_managed_batch_audit,
     )
     from judgmentllm.execution.native_batch import members_for_manifest
+    from judgmentllm.execution.native_retry_disposition import gemini_source_disputed
     from judgmentllm.persistence.artifacts import ArtifactStore
     from judgmentllm.persistence.authority import directory_uses_authority
     from judgmentllm.persistence.authority_repository import AuthorityRepository
@@ -343,7 +344,11 @@ def inspect_terminal_candidates(
                 "WHERE f.run_id=? AND f.kind='conflict' AND m.shard_id=? LIMIT 1",
                 (run_id, shard.shard_id),
             ).fetchone()
-            if disputed is not None:
+            if (
+                gemini_source_disputed(repository, run_id, shard.shard_id, identifier)
+                if managed
+                else disputed is not None
+            ):
                 continue
             receipts: dict[str, tuple[BatchMemberReceiptV1, str]] = {}
             for key, raw, digest in records:

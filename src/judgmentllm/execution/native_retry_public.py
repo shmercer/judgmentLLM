@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -207,6 +208,10 @@ def retry_disposition(
                 repository, manifest, partitions
             )
     failed_without_members = sum(p.members for p in states if p.state == "failed")
+    fence_reasons: Counter[str] = Counter()
+    for partition in states:
+        if partition.state == "fenced" and partition.reason is not None:
+            fence_reasons[partition.reason] += partition.members
     outcome = BatchRetryOutcomeV1(
         operation_id=operation_id,
         original_bundle_id=bundle_id,
@@ -225,6 +230,7 @@ def retry_disposition(
         failed_requests=(counts[6] or 0) + failed_without_members,
         uncertain_requests=uncertain,
         fenced_requests=sum(p.members for p in states if p.state == "fenced"),
+        fence_reasons=dict(fence_reasons),
         unknown_usage_requests=counts[7] or 0,
         planned_partitions=len(partitions),
         cache_resources=cache_usage,

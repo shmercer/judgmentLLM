@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from pydantic import Field
+
 from judgmentllm.batch_models import (
     BatchCursorV1,
     BatchDiagnosticV1,
@@ -14,18 +16,21 @@ from judgmentllm.batch_models import (
     GeminiStudyExecutionContextV1,
     operation_receipt_model,
 )
+from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._gemini_study_release import RELEASE
 from judgmentllm.gemini_batch_models import (
     GeminiBatchCreateReceiptV1,
     GeminiStudyBatchJobV1,
 )
+from judgmentllm.models import ID
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
     semantic_digest,
 )
-from judgmentllm.persistence.models import IntegrityError
+from judgmentllm.persistence.models import SHA256, IntegrityError
 from judgmentllm.persistence.native_batch import (
+    fact,
     latest,
     read_registered_metadata,
     stopped,
@@ -37,10 +42,97 @@ from judgmentllm.persistence.repository import Repository
 class RetryPartitionDisposition:
     state: Literal["registered", "uncertain", "accepted", "settled", "failed", "fenced"]
     members: int
+    reason: str | None = None
 
     @property
     def closed(self) -> bool:
         return self.state in ("settled", "failed", "fenced")
+
+
+_CACHE_FENCE = "gemini-retry-cache-limit:"
+
+
+class GeminiRetrySourceDisputed(IntegrityError):
+    """A checked original Gemini result source now has contradictory evidence."""
+
+
+class GeminiRetryCacheLimitFenceV1(EvidenceModel):
+    shard_id: ID
+    manifest_sha256: SHA256
+    limit: int = Field(gt=0)
+
+
+def gemini_retry_cache_limit_fence(
+    repository: Repository,
+    shard: BatchShardV1,
+) -> GeminiRetryCacheLimitFenceV1 | None:
+    closure = latest(
+        repository,
+        shard.run_id,
+        "cursor",
+        _CACHE_FENCE + shard.shard_id,
+        GeminiRetryCacheLimitFenceV1,
+        require_retained=True,
+    )
+    if closure is not None and (
+        closure.shard_id != shard.shard_id
+        or closure.manifest_sha256
+        != repository.get_manifest(shard.run_id).artifact.sha256
+    ):
+        raise IntegrityError(
+            "Gemini retry cache closure differs from its saved partition."
+        )
+    return closure
+
+
+def fence_gemini_retry_cache_limit(
+    repository: Repository,
+    shard: BatchShardV1,
+    token: str,
+    limit: int,
+) -> bool:
+    """Persist the sealed-limit reason only when no retry Batch send could occur."""
+    from judgmentllm.execution.gemini_cache import (
+        gemini_cache_intent_count,
+        gemini_cache_usage,
+    )
+
+    run = shard.run_id
+    with repository.execution_transaction(run, token):
+        if (
+            repository.connection.execute(
+                "SELECT 1 FROM batch_operations WHERE run_id=? AND shard_id=? "
+                "AND kind IN ('upload','create') LIMIT 1",
+                (run, shard.shard_id),
+            ).fetchone()
+            is not None
+            or repository.connection.execute(
+                "SELECT 1 FROM submissions WHERE run_id=? AND batch_uid=? LIMIT 1",
+                (run, shard.shard_id),
+            ).fetchone()
+            is not None
+        ):
+            return False
+        cache = gemini_cache_usage(repository, run, retry_partitions=(shard.shard_id,))
+        if cache is not None and cache.unresolved_creates:
+            return False
+        if gemini_cache_intent_count(repository, run) < limit:
+            raise IntegrityError(
+                "Gemini retry cache closure lacks the exhausted creation limit."
+            )
+        fact(
+            repository,
+            run,
+            token,
+            "cursor",
+            _CACHE_FENCE + shard.shard_id,
+            GeminiRetryCacheLimitFenceV1(
+                shard_id=shard.shard_id,
+                manifest_sha256=repository.get_manifest(run).artifact.sha256,
+                limit=limit,
+            ),
+        )
+    return True
 
 
 def partition_disposition(
@@ -49,6 +141,13 @@ def partition_disposition(
     """Distinguish a possible send from a checked terminal disposition."""
     run, shard_id, members = shard.run_id, shard.shard_id, shard.member_count
     connection = repository.connection
+    if (
+        isinstance(shard.context, GeminiStudyExecutionContextV1)
+        and gemini_retry_cache_limit_fence(repository, shard) is not None
+    ):
+        return RetryPartitionDisposition(
+            "fenced", members, "cache_create_limit_exhausted"
+        )
     receipts: dict[str, BatchOperationReceiptV1] = {}
     for kind in ("upload", "create"):
         operation = connection.execute(
@@ -112,12 +211,16 @@ def partition_disposition(
         if cache is not None and cache.unresolved_creates:
             return RetryPartitionDisposition("uncertain", members)
         last = create or receipts.get("upload")
-        if (
-            (last is not None and last.outcome == "not_accepted")
-            or stopped(repository, run)
-            or original_conflict(repository, shard)
-        ):
-            return RetryPartitionDisposition("fenced", members)
+        if last is not None and last.outcome == "not_accepted":
+            return RetryPartitionDisposition(
+                "fenced", members, "verified_nonacceptance"
+            )
+        if stopped(repository, run):
+            return RetryPartitionDisposition("fenced", members, "local_stop")
+        if original_conflict(repository, shard):
+            return RetryPartitionDisposition(
+                "fenced", members, "original_source_disputed"
+            )
         return RetryPartitionDisposition("registered", members)
 
     job = create.instance_id
@@ -200,9 +303,47 @@ def partition_disposition(
     return RetryPartitionDisposition("accepted", members)
 
 
+def gemini_source_disputed(
+    repository: Repository, run: str, shard_id: str, submission_id: str
+) -> bool:
+    """Use the same checked job and sibling-member scope at every admission boundary."""
+    for (entity,) in repository.connection.execute(
+        "SELECT DISTINCT f.entity_id FROM batch_facts f WHERE f.run_id=? AND f.kind='conflict' "
+        "AND (f.entity_id=? OR f.entity_id IN (SELECT m.member_key FROM batch_prepared_members m "
+        "WHERE m.run_id=? AND m.shard_id=?))",
+        (run, submission_id, run, shard_id),
+    ):
+        if (
+            latest(
+                repository,
+                run,
+                "conflict",
+                entity,
+                BatchDiagnosticV1,
+                require_retained=True,
+            )
+            is not None
+        ):
+            return True
+    return False
+
+
 def original_conflict(repository: Repository, shard: BatchShardV1) -> bool:
     """Read a verified conflict on the original request or accepted original job."""
     run = shard.run_id
+    if isinstance(shard.context, GeminiStudyExecutionContextV1):
+        return any(
+            gemini_source_disputed(repository, run, original_shard, submission)
+            for original_shard, submission in repository.connection.execute(
+                "SELECT DISTINCT original.shard_id,original.submission_id "
+                "FROM batch_prepared_members child JOIN attempts ca ON ca.run_id=child.run_id "
+                "AND ca.attempt_id=child.attempt_id JOIN attempts oa ON oa.run_id=ca.run_id "
+                "AND oa.request_uid=ca.request_uid AND oa.attempt_number=1 "
+                "JOIN batch_member_receipts original ON original.run_id=oa.run_id AND original.attempt_id=oa.attempt_id "
+                "WHERE child.run_id=? AND child.shard_id=?",
+                (run, shard.shard_id),
+            )
+        )
     for (entity,) in repository.connection.execute(
         "SELECT DISTINCT f.entity_id FROM batch_prepared_members child "
         "JOIN attempts ca ON ca.run_id=child.run_id AND ca.attempt_id=child.attempt_id "

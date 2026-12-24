@@ -509,11 +509,15 @@ class ManagedGeminiOperations:
                     capacity=self.manifest.execution.batch_capacity,
                     job_limit=None,
                 )
-        if self.dispatch == "retry":
+
+        def verify_retry() -> None:
             with self.owner.repository(read_only=True) as repository:
                 require_managed_retry_partition(
                     repository, self.approval, shard, check=self.budget.read_ready
                 )
+
+        if self.dispatch == "retry":
+            verify_retry()
         if uploaded is None:
             self.transport._prepare_upload()
             if self.named_cache is None:
@@ -521,7 +525,9 @@ class ManagedGeminiOperations:
                     await self._send(shard, payload)
             else:
                 async with self.named_cache.stage(
-                    prepared, shard, retry=self.dispatch == "retry"
+                    prepared,
+                    shard,
+                    verify_retry=verify_retry if self.dispatch == "retry" else None,
                 ) as payload:
                     await self._send(shard, payload)
             with self.owner.repository(read_only=True) as repository:

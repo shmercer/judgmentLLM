@@ -1444,6 +1444,8 @@ def _batch_status(
     original_job_offset: int = 0,
     include_storage: bool = False,
 ) -> BatchRunStatusV1:
+    from judgmentllm.persistence.authority_repository import AuthorityRepository
+
     with (
         _errors(identifier, root),
         status_repository(root, preserve=preserve_files) as repository,
@@ -1485,6 +1487,18 @@ def _batch_status(
                     else 1
                 ),
             )
+            if (
+                isinstance(repository, AuthorityRepository)
+                and isinstance(manifest, ExecutableRunManifestV20)
+                and manifest.native_batch_retry_version == 1
+            ):
+                from judgmentllm.execution._gemini_study_retry import (
+                    gemini_retry_batch_detail,
+                )
+
+                batch_detail = gemini_retry_batch_detail(
+                    repository, manifest, batch_detail
+                )
             cache_usage = None
             if (
                 isinstance(manifest, ExecutableRunManifestV20)
@@ -1953,7 +1967,8 @@ def _retain_managed_retry_audit(root: Path, status: BatchRunStatusV1) -> None:
             not isinstance(manifest, NativeBatchManifest)
             or not eligible_scope
             or status.batch.jobs < manifest.batch_shard_count
-            or status.batch.accepted_jobs != status.batch.jobs
+            or status.batch.accepted_jobs + status.batch.fenced_retry_jobs
+            != status.batch.jobs
             or not has_unpublished_batch_projection(repository, run_id, manifest)
         ):
             return
@@ -2035,7 +2050,7 @@ async def _control_managed_gemini_batch(
                 status.provider_pressure
                 and not status.batch.accepted_collection_pending
             )
-        if not pending and not failed and action in ("collect", "resume", "wait"):
+        if not pending and action in ("collect", "resume", "wait"):
             _retain_managed_retry_audit(root, status)
         if failed:
             return status.model_copy(update={"outcome": "error"})
@@ -2044,7 +2059,8 @@ async def _control_managed_gemini_batch(
             and action != "poll"
             or status.batch.unresolved_operations
             or action != "poll"
-            and status.batch.accepted_jobs < status.batch.jobs
+            and status.batch.accepted_jobs + status.batch.fenced_retry_jobs
+            < status.batch.jobs
             or action in ("collect", "wait", "resume")
             and status.batch.recovery_required
         ):

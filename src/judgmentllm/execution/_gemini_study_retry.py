@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from pydantic import Field
 
 from judgmentllm.batch_models import (
+    BatchDetailV1,
     BatchMemberV1,
     BatchShardV1,
     padded_input_tokens,
@@ -716,6 +717,47 @@ def managed_retry_ready(
     return True
 
 
+def gemini_retry_batch_detail(
+    repository: AuthorityRepository,
+    manifest: ExecutableRunManifestV20,
+    detail: BatchDetailV1,
+) -> BatchDetailV1:
+    """Keep missing-result counts distinct from recoverable collection work."""
+    from judgmentllm.execution.native_retry_disposition import partition_disposition
+
+    run = manifest.run_id
+    closed_missing = fenced_jobs = 0
+    pending = False
+    for shard in retry_shards(repository, manifest):
+        disposition = partition_disposition(repository, shard)
+        if not disposition.closed:
+            pending = True
+        if disposition.state == "fenced":
+            fenced_jobs += 1
+        if disposition.state in ("failed", "fenced"):
+            closed_missing += repository.connection.execute(
+                "SELECT count(*) FROM batch_prepared_members m WHERE m.run_id=? AND m.shard_id=? "
+                "AND NOT EXISTS (SELECT 1 FROM results r WHERE r.run_id=m.run_id AND r.attempt_id=m.attempt_id)",
+                (run, shard.shard_id),
+            ).fetchone()[0]
+    active = managed_retry_plan(repository, run)
+    if active is not None and not pending:
+        shards = tuple(retry_shards(repository, manifest, retry_id=active.retry_id))
+        pending = not managed_retry_ready(repository, active, shards)
+    return detail.model_copy(
+        update={
+            "fenced_retry_jobs": fenced_jobs,
+            "recovery_required": bool(
+                pending
+                or detail.unresolved_operations
+                or detail.conflicts
+                or detail.accepted_collection_pending
+                or detail.missing_members > closed_missing
+            ),
+        }
+    )
+
+
 def dispatch_shards(
     repository: Repository,
     manifest: ExecutableRunManifestV20 | ExecutableRunManifestV21,
@@ -757,6 +799,12 @@ def require_managed_retry_partition(
     check: Callable[[], None],
 ) -> None:
     """Revalidate the checked partition and its original member evidence before forwarding."""
+    from judgmentllm.execution.native_retry_disposition import (
+        GeminiRetrySourceDisputed,
+        gemini_retry_cache_limit_fence,
+        original_conflict,
+    )
+
     run_id = approval.run_id
     proof = latest(
         repository,
@@ -796,6 +844,14 @@ def require_managed_retry_partition(
         or _shard_id(run_id, command.retry_id, proof.command_ordinal) != shard.shard_id
     ):
         raise IntegrityError("Gemini retry lacks its original checked authority")
+    if gemini_retry_cache_limit_fence(repository, shard) is not None:
+        raise IntegrityError(
+            "Gemini retry was closed under its saved cache creation limit."
+        )
+    if original_conflict(repository, shard):
+        raise GeminiRetrySourceDisputed(
+            "Gemini retry original result source is disputed."
+        )
     from judgmentllm.execution.native_batch import members_for_manifest
 
     members = tuple(members_for_manifest(repository, run_id, shard.shard_id))

@@ -149,6 +149,7 @@ class ManagedGeminiCacheSpool:
         ttl_seconds: int,
         max_creates: int | None,
         batch_retry_partition: str | None,
+        verify_retry: Callable[[], None] | None,
     ) -> tuple[GeminiCacheIntent, GeminiCacheReceipt]:
         required = GEMINI_BATCH_CACHE_REQUIRED_SECONDS
 
@@ -171,6 +172,8 @@ class ManagedGeminiCacheSpool:
 
         async def forward() -> None:
             self.check()
+            if verify_retry is not None:
+                verify_retry()
             self.budget.physical_step()
             cache.arm_create(intent)
 
@@ -195,7 +198,11 @@ class ManagedGeminiCacheSpool:
 
     @asynccontextmanager
     async def stage(
-        self, prepared: PreparedRun, shard: BatchShardV1, *, retry: bool = False
+        self,
+        prepared: PreparedRun,
+        shard: BatchShardV1,
+        *,
+        verify_retry: Callable[[], None] | None = None,
     ) -> AsyncGenerator[BatchUpload]:
         if not isinstance(prepared.spec, RunSpecV3):
             raise IntegrityError("Gemini named Batch requires its sealed specification")
@@ -266,7 +273,8 @@ class ManagedGeminiCacheSpool:
                             missing,
                             ttl_seconds,
                             max_creates,
-                            shard.shard_id if retry else None,
+                            shard.shard_id if verify_retry is not None else None,
+                            verify_retry,
                         )
                 if not 0 < spool.tell() <= upper_bytes:
                     raise IntegrityError(

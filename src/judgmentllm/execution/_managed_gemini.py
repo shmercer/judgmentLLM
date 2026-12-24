@@ -46,6 +46,7 @@ from judgmentllm.execution._managed_gemini_results import (
     settle_gemini_terminal_job,
 )
 from judgmentllm.execution.gemini_batch import FAILURE
+from judgmentllm.execution.gemini_cache import GeminiCacheCreateLimit
 from judgmentllm.execution.managed_batch_exports import export_managed_batch_audit
 from judgmentllm.execution.native_batch import (
     BudgetExhausted,
@@ -53,7 +54,11 @@ from judgmentllm.execution.native_batch import (
     Fault,
     GeminiInvocationBudget,
 )
-from judgmentllm.execution.native_retry_disposition import partition_disposition
+from judgmentllm.execution.native_retry_disposition import (
+    GeminiRetrySourceDisputed,
+    fence_gemini_retry_cache_limit,
+    partition_disposition,
+)
 from judgmentllm.gemini_batch_models import (
     GeminiBatchCreateReceiptV1,
     GeminiBatchFailureV1,
@@ -335,7 +340,9 @@ async def _collect_retry_jobs(
                 action, ops, prepared, shard, receipt, repeat_polls=False
             )
             pending |= state in ("more", "withheld")
-            failed |= state == "failed"
+            if state == "failed":
+                with ops.owner.repository(read_only=True) as repository:
+                    failed |= not partition_disposition(repository, shard).closed
     return pending, failed
 
 
@@ -449,7 +456,6 @@ async def _drive_retry(
         with owner.repository(read_only=True) as repository:
             disposition = partition_disposition(repository, shard)
         if disposition.closed:
-            failed |= disposition.state == "failed"
             continue
         uploaded, receipt, uncertain = ops.original(shard)
         uncertain |= disposition.state == "uncertain" and receipt is None
@@ -460,7 +466,7 @@ async def _drive_retry(
             )
             with owner.repository(read_only=True) as repository:
                 released = partition_disposition(repository, shard).closed
-            failed |= collected == "failed"
+            failed |= collected == "failed" and not released
         if uncertain or (receipt is not None and not released):
             active += 1
             pending = True
@@ -480,6 +486,24 @@ async def _drive_retry(
             break
         try:
             await ops.submit(prepared, shard, uploaded)
+        except GeminiRetrySourceDisputed:
+            with owner.repository(read_only=True) as repository:
+                pending |= not partition_disposition(repository, shard).closed
+            continue
+        except GeminiCacheCreateLimit as error:
+            if (
+                not isinstance(prepared.spec, RunSpecV3)
+                or prepared.spec.prompt.gemini_cache_max_creates != error.limit
+            ):
+                raise IntegrityError(
+                    "Gemini retry cache closure differs from the sealed creation limit."
+                ) from None
+            with owner.repository() as repository:
+                fenced = fence_gemini_retry_cache_limit(
+                    repository, shard, owner.owner.token, error.limit
+                )
+            pending |= not fenced
+            continue
         except ProcessingCapacityBusy:
             record_capacity_deferral(owner, shard.shard_id)
             pending = True

@@ -51,6 +51,23 @@ class GeminiCacheLifetime(IntegrityError):
     """A resource is not suitable for the requested dispatch window."""
 
 
+class GeminiCacheCreateLimit(GeminiCacheLifetime):
+    """The count of checked cache creation intents reached the sealed cap."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        super().__init__("The saved run's Gemini cache creation limit is exhausted.")
+
+
+def gemini_cache_intent_count(repository: Repository, run_id: str) -> int:
+    return int(
+        repository.connection.execute(
+            "SELECT count(*) FROM artifacts WHERE run_id=? AND media_type=?",
+            (run_id, _INTENT_MEDIA),
+        ).fetchone()[0]
+    )
+
+
 class GeminiCacheCohort(EvidenceModel):
     run_id: ID
     manifest_sha256: SHA256
@@ -520,16 +537,12 @@ class RunOwnedGeminiCache:
                 )
 
             def require_create_slot() -> None:
-                if max_creates is None:
-                    return
-                count = repository.connection.execute(
-                    "SELECT COUNT(*) FROM artifacts WHERE run_id=? AND media_type=?",
-                    (cohort.run_id, _INTENT_MEDIA),
-                ).fetchone()[0]
-                if count >= max_creates:
-                    raise GeminiCacheLifetime(
-                        "The saved run's Gemini cache creation limit is exhausted."
-                    )
+                if (
+                    max_creates is not None
+                    and gemini_cache_intent_count(repository, cohort.run_id)
+                    >= max_creates
+                ):
+                    raise GeminiCacheCreateLimit(max_creates)
 
             generations = tuple(gemini_cache_generations(store, cohort))
             if generations:

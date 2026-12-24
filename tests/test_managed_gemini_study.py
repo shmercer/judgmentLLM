@@ -69,6 +69,7 @@ def _case(
     count: int = 3,
     max_input_bytes: int = 65536,
     capture: str | None = None,
+    cache_max_creates: int | None = None,
 ) -> tuple[Service, ManagedCatalog, StoreSeal]:
     config = write_case(
         private_directory,
@@ -82,6 +83,13 @@ def _case(
         "structured_output": "native",
         "native_mechanism": "gemini.generate_content.response_json_schema",
     }
+    if cache_max_creates is not None:
+        values["execution"]["cache_policy"] = "explicit"
+        values["prompt"].update(
+            cache_breakpoints=[{"after": "assessment"}],
+            gemini_cache_ttl_seconds=93600,
+            gemini_cache_max_creates=cache_max_creates,
+        )
     values["generation"] = {"max_output_tokens": 1024}
     if allowance is not None:
         values["execution"]["batch_capacity"] = {
@@ -108,6 +116,7 @@ def _case(
     catalog = ManagedCatalog(private_directory / "store")
     catalog.bootstrap()
     service.set("study_prepare", True)
+    service.set("named_cache", cache_max_creates is not None)
     job_limit = max_requests or (1 if provider_capacity else 2)
     service.set("shards", (count + job_limit - 1) // job_limit)
     service.set("hold_job", True, 1)
@@ -811,6 +820,8 @@ def test_installed_gemini_automatic_operation_resumes_with_original_origin(
 def test_gemini_terminal_retry_without_output_closes_the_operation(
     private_directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from test_gemini_cache_batch import installed_cli
+
     from judgmentllm.batch_models import BatchRunStatusV1
 
     service, catalog, kwargs = _case(
@@ -828,12 +839,29 @@ def test_gemini_terminal_retry_without_output_closes_the_operation(
     with installed(service, developer_wire=True, configured=True):
         submit_batch(run, **kwargs)
         resume_batch(run, **kwargs)
+        args = ("batch", "result-cut", "--run", run, "--store", str(catalog.root))
+        original = installed_cli(private_directory, *args, "--scope=original")
         first = managed_batch_retry(run, store=catalog.root)
         assert isinstance(first, BatchRunStatusV1) and first.retry_operation is not None
         assert first.retry_operation.accepted_requests == 1
         service.set("study_terminal_state", "BATCH_STATE_FAILED", 2)
         service.set("hold_job", False, 2)
         terminal = managed_batch_retry(run, store=catalog.root, action="resume")
+        collected = collect_batch(run, **kwargs)
+        assert not collected.batch.recovery_required
+        assert collected.batch.missing_members == 1
+    sent = service.calls()
+    cumulative = installed_cli(private_directory, *args, "--scope=cumulative")
+    prior = installed_cli(private_directory, *args, "--scope=original")
+    assert prior["data"]["manifest"] == original["data"]["manifest"]
+    for envelope, count in ((prior, 2), (cumulative, 3)):
+        jobs = next(
+            file
+            for file in envelope["data"]["manifest"]["files"]
+            if file["name"] == "jobs.jsonl"
+        )
+        assert jobs["rows"] == count
+    assert service.calls() == sent
     assert (
         isinstance(terminal, BatchRunStatusV1) and terminal.retry_operation is not None
     )
@@ -900,6 +928,200 @@ def test_gemini_sticky_stop_fences_registered_unsent_retry(
         == 0
     )
     assert service.calls(2) == []
+
+
+def test_gemini_retry_permit_blocks_a_late_dispute_on_an_original_sibling(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.batch_models import (
+        BatchDiagnosticV1,
+        BatchOperationReceiptV1,
+        BatchRunStatusV1,
+        BatchShardV1,
+    )
+    from judgmentllm.execution._managed_gemini_operations import ManagedGeminiOperations
+    from judgmentllm.gemini_batch_models import GeminiBatchInputV1
+    from judgmentllm.persistence.native_batch import fact
+    from judgmentllm.providers.batch_protocol import BatchUpload
+
+    service, catalog, kwargs = _case(
+        private_directory,
+        monkeypatch,
+        False,
+        provider_capacity=True,
+        max_requests=2,
+        count=4,
+    )
+    service.set("shards", 4)
+    service.set("study_failure_count", 1, 0)
+    service.set("study_failure_count", 1, 1)
+    service.set("hold_job", False, 1)
+    run = "001"
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        resume_batch(run, **kwargs)
+        original_calls = [service.calls(index) for index in range(2)]
+        source = export_batch_provenance(run, store=catalog.root).manifest.bundle_id
+        first, second = inspect_gemini_batch_retry(
+            run, store=catalog.root, bundle_id=source
+        ).candidates
+        original_send = ManagedGeminiOperations._send  # pyright: ignore[reportPrivateUsage]
+        reached = False
+
+        async def insert_sibling_dispute(
+            self: ManagedGeminiOperations,
+            shard: BatchShardV1,
+            payload: BatchUpload | GeminiBatchInputV1,
+        ) -> BatchOperationReceiptV1:
+            nonlocal reached
+            assert self.dispatch == "retry"
+            if shard.ordinal == 3:
+                reached = True
+                assert service.calls(2).count("create") == 1
+                with self.owner.repository() as repository:
+                    (sibling,) = repository.connection.execute(
+                        "SELECT sibling.member_key FROM batch_member_receipts selected "
+                        "JOIN batch_member_receipts sibling ON sibling.run_id=selected.run_id "
+                        "AND sibling.shard_id=selected.shard_id AND sibling.member_key<>selected.member_key "
+                        "WHERE selected.run_id=? AND selected.member_key=?",
+                        (run, second.original_member_key),
+                    ).fetchone()
+                    fact(
+                        repository,
+                        run,
+                        self.owner.owner.token,
+                        "conflict",
+                        sibling,
+                        BatchDiagnosticV1(code="conflicting_member"),
+                    )
+            return await original_send(self, shard, payload)
+
+        with monkeypatch.context() as blocked:
+            blocked.setattr(ManagedGeminiOperations, "_send", insert_sibling_dispute)
+            result = managed_batch_retry(
+                run,
+                store=catalog.root,
+                request_uids=(first.request_uid, second.request_uid),
+            )
+        resumed = managed_batch_retry(run, store=catalog.root, action="resume")
+    assert (
+        reached
+        and isinstance(result, BatchRunStatusV1)
+        and result.retry_operation is not None
+    )
+    assert result.retry_operation.fence_reasons == {"original_source_disputed": 1}
+    assert (
+        result.retry_operation.fenced_requests == 1
+        and result.retry_operation.uncertain_requests == 0
+    )
+    assert result.batch.accepted_jobs == 3 and result.batch.conflicts == 1
+    assert isinstance(resumed, BatchRunStatusV1) and resumed.retry_operation is not None
+    assert resumed.retry_operation.disposition == "settled"
+    assert resumed.retry_operation.verified_member_receipts == 1
+    assert service.calls(2).count("create") == 1 and service.calls(3) == []
+    for index, calls in enumerate(original_calls):
+        assert service.calls(index) == calls
+
+
+def test_gemini_exhausted_cache_limit_fences_unsent_retry_and_frees_selection(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Callable
+    from datetime import UTC, datetime, timedelta
+
+    from judgmentllm.batch_models import BatchRunStatusV1
+    from judgmentllm.execution.gemini_cache import (
+        GeminiCacheIntent,
+        GeminiCachePlan,
+        GeminiCacheReceipt,
+        RunOwnedGeminiCache,
+    )
+
+    service, catalog, kwargs = _case(
+        private_directory,
+        monkeypatch,
+        False,
+        provider_capacity=True,
+        max_requests=3,
+        cache_max_creates=1,
+    )
+    service.set("shards", 3)
+    service.set("study_failure_count", 2, 0)
+    run = "001"
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        resume_batch(run, **kwargs)
+        cut = export_batch_provenance(run, store=catalog.root).manifest.bundle_id
+        first, second = inspect_gemini_batch_retry(
+            run, store=catalog.root, bundle_id=cut
+        ).candidates
+        before = service.calls()
+        assert before.count("cache") == before.count("create") == 1
+        original_reserve = RunOwnedGeminiCache.reserve
+
+        def after_expiry(
+            self: RunOwnedGeminiCache,
+            plan: GeminiCachePlan,
+            *,
+            ttl_seconds: int,
+            required_seconds: int,
+            authorize_create: Callable[[GeminiCacheIntent], None],
+            max_creates: int | None = None,
+            now: Callable[[], datetime] = lambda: datetime.now(UTC),
+            batch_retry_partition: str | None = None,
+        ) -> tuple[GeminiCacheIntent, GeminiCacheReceipt | None]:
+            return original_reserve(
+                self,
+                plan,
+                ttl_seconds=ttl_seconds,
+                required_seconds=required_seconds,
+                authorize_create=authorize_create,
+                max_creates=max_creates,
+                now=lambda: now() + timedelta(days=2),
+                batch_retry_partition=batch_retry_partition,
+            )
+
+        with monkeypatch.context() as elapsed:
+            elapsed.setattr(RunOwnedGeminiCache, "reserve", after_expiry)
+            result = managed_batch_retry(
+                run, store=catalog.root, request_uids=(first.request_uid,)
+            )
+            assert (
+                isinstance(result, BatchRunStatusV1)
+                and result.retry_operation is not None
+            )
+            assert (
+                result.retry_operation.disposition == "settled"
+                and not result.batch.recovery_required
+            )
+            assert result.retry_operation.fence_reasons == {
+                "cache_create_limit_exhausted": 1
+            }
+            reopened = managed_batch_retry(run, store=catalog.root, action="outcome")
+            assert (
+                isinstance(reopened, BatchRunStatusV1)
+                and reopened.retry_operation == result.retry_operation
+            )
+            later = managed_batch_retry(
+                run,
+                store=catalog.root,
+                request_uids=(second.request_uid,),
+                action="new",
+            )
+            assert (
+                isinstance(later, BatchRunStatusV1)
+                and later.retry_operation is not None
+            )
+            assert (
+                later.retry_operation.operation_id
+                != result.retry_operation.operation_id
+            )
+            assert later.retry_operation.fence_reasons == {
+                "cache_create_limit_exhausted": 1
+            }
+            assert not later.batch.recovery_required
+    assert service.calls() == before
+    assert result.retry_operation.uncertain_requests == 0
 
 
 @pytest.mark.parametrize(
