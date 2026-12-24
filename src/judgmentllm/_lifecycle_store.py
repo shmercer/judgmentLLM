@@ -321,15 +321,21 @@ def inspect_run(
             else None
         )
         generative_run = None
-        if manifest is not None and manifest.original_live_store_sha256 is not None:
+        if manifest is not None and (
+            manifest.original_live_store_sha256 is not None
+            or manifest.managed_live_retry is not None
+        ):
             if (
                 run.manifest_sha256 is None
                 or manifest.execution.mode == "batch_native"
-                or manifest.original_live_store_sha256
-                != original_live_store_digest(
-                    repository.root,
-                    run_id,
-                    version=manifest.original_live_store_identity_version,
+                or (
+                    manifest.original_live_store_sha256 is not None
+                    and manifest.original_live_store_sha256
+                    != original_live_store_digest(
+                        repository.root,
+                        run_id,
+                        version=manifest.original_live_store_identity_version,
+                    )
                 )
             ):
                 raise IntegrityError(
@@ -340,6 +346,7 @@ def inspect_run(
                 store=str(repository.root),
                 mode=manifest.execution.mode,
                 source_manifest_sha256=run.manifest_sha256,
+                managed_live_retry=manifest.managed_live_retry is not None,
                 configuration_file_sha256=next(
                     (
                         source.raw_sha256

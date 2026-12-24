@@ -5,13 +5,13 @@ from itertools import zip_longest
 
 from judgmentllm import gemini_types, vertex_types
 from judgmentllm.models import ID
-from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
     semantic_digest,
 )
 from judgmentllm.persistence.models import ExecutionModel, IntegrityError
+from judgmentllm.persistence.receipt_store import ReceiptReader
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.persistence.sources import PairStructure
 from judgmentllm.persistence.transport_receipts import read_transport_commitment
@@ -40,7 +40,7 @@ class LiveOccurrenceLink(ExecutionModel):
 
 
 def iter_live_occurrences(
-    repository: Repository, manifest: GenerativeTransportManifest, store: ArtifactStore
+    repository: Repository, manifest: GenerativeTransportManifest, store: ReceiptReader
 ) -> Iterator[LiveOccurrenceLink]:
     """Verify every planned occurrence with the caller's read snapshot."""
     run_id = manifest.run_id

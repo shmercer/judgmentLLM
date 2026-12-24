@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from judgmentllm._auth import ExecutionApiKey, _resolve_credentials
 from judgmentllm._bulk_dispatch import scoring_forward
 from judgmentllm.config import RunSpecification, RunSpecV3
+from judgmentllm.evidence.live_retry import LiveRejection
 from judgmentllm.evidence.usage import (
     InvocationFailureCode,
 )
@@ -28,6 +29,10 @@ from judgmentllm.planning import CapabilityProfile, bulk_capabilities, validate_
 from judgmentllm.preparation.session import RequestDependency
 from judgmentllm.prompts import RenderedAssessmentPrompt
 from judgmentllm.providers.evidence import ProviderEvidence, ProviderObservationContext
+from judgmentllm.providers.live_retry_evidence import (
+    live_rejection,
+    openai_terminal_failure,
+)
 from judgmentllm.providers.openai_response import (
     _chat_output,
     _encoded,
@@ -128,7 +133,10 @@ class OpenAIReadinessError(ProviderError):
 class OpenAIRequestRejected(TransportNotSubmitted):
     """Authoritative HTTP rejection with only a fixed nonsensitive classification."""
 
-    def __init__(self, code: InvocationFailureCode) -> None:
+    def __init__(
+        self, code: InvocationFailureCode, evidence: LiveRejection | None = None
+    ) -> None:
+        self.live_rejection = evidence
         super().__init__(
             "OpenAI rejected the request before assessment acceptance",
             diagnostic_code=code,
@@ -528,6 +536,13 @@ class OpenAIAdapter:
                     finally:
                         await response.aclose()
                     state["raw"] = bytes(body)
+                    if adapter.endpoint == "responses":
+                        state["live_rejection"] = live_rejection(
+                            "responses",
+                            response.status_code,
+                            bytes(body),
+                            response.headers,
+                        )
                     headers = {
                         key: value
                         for key, value in response.headers.items()
@@ -650,7 +665,10 @@ class OpenAIAdapter:
                     404: "model_or_endpoint_unavailable",
                     429: "rate_limited",
                 }.get(status, "request_rejected")
-                raise OpenAIRequestRejected(cast(InvocationFailureCode, code)) from None
+                raise OpenAIRequestRejected(
+                    cast(InvocationFailureCode, code),
+                    invocation_state.get("live_rejection"),
+                ) from None
             # No network exception establishes whether a provider accepted work.
             raise SubmissionUncertain(
                 "OpenAI acceptance is unresolved; no request was repeated",
@@ -737,6 +755,9 @@ class OpenAIAdapter:
         )
         return ProviderResponse.model_validate(
             {
+                "live_terminal_failure": openai_terminal_failure(body, remote_id)
+                if prepared is not None and self.endpoint == "responses"
+                else None,
                 "observation_key": remote_id,
                 "kind": kind,
                 "raw": raw,

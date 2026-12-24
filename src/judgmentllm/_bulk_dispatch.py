@@ -57,9 +57,27 @@ def presenting(permit: BulkPermit) -> Generator[None]:
             permit.owner.retire(permit)
 
 
+_managed_forward: ContextVar[Callable[[str], None] | None] = ContextVar(
+    "managed_scoring_permit", default=None
+)
+
+
+@contextmanager
+def presenting_managed_scoring(consume: Callable[[str], None]) -> Generator[None]:
+    """Carry an owned, one-use managed permit to the SDK forwarding boundary."""
+    token = _managed_forward.set(consume)
+    try:
+        yield
+    finally:
+        _managed_forward.reset(token)
+
+
 @contextmanager
 def scoring_forward(prepared: PreparedRequest, submission_id: str) -> Generator[None]:
     """Wrap the delegated send and its response stream, including cancellation."""
+    consume = _managed_forward.get()
+    if consume is not None:
+        consume(submission_id)
     permit = _permit.get()
     if not prepared.bulk_live and permit is None:
         yield

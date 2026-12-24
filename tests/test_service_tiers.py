@@ -1022,3 +1022,60 @@ async def test_tier_review_gate_and_assessment_survive_interrupted_processing(
         capture,
         crash_stage="after_evidence_commit" if capture == "full" else "after_result",
     )
+
+
+@pytest.mark.parametrize("tier", [None, "standard", "priority", "flex"])
+@pytest.mark.asyncio
+async def test_gemini_quota_details_cannot_open_live_retry_at_any_admitted_tier(
+    tmp_path: Path, tier: str | None
+) -> None:
+    from judgmentllm.providers.gemini import GeminiAdapter, GeminiRequestRejected
+
+    wire, spec, _, _ = request(tmp_path, "gemini", "models.generate_content", tier)
+    raw = json.dumps(
+        {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "PRIVATE",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "3s",
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                            {"quotaId": "SyntheticRequestsPerMinute"},
+                            {"quotaId": "SyntheticRequestsPerDay", "quotaValue": "0"},
+                            {"quotaId": "Unknown"},
+                        ],
+                    },
+                ],
+            },
+        }
+    ).encode()
+    forwarded: list[bytes] = []
+
+    def handler(http_request: httpx2.Request) -> httpx2.Response:
+        forwarded.append(http_request.content)
+        return httpx2.Response(429, content=raw, headers={"retry-after": "3"})
+
+    adapter = GeminiAdapter(
+        spec.endpoint, spec.model, http_transport=httpx2.MockTransport(handler)
+    )
+    try:
+        with pytest.raises(GeminiRequestRejected) as failure:
+            await adapter.submit(
+                wire,
+                submission_id=wire.transport_plan.identity.submission_id,
+                correlation_id=wire.transport_plan.identity.correlation_id,
+            )
+        evidence = failure.value.live_rejection
+        assert evidence is not None and not evidence.pacing_supported
+        assert evidence.reason == "gemini_quota_unverified"
+        assert evidence.retry_after_seconds == 3
+        assert "PRIVATE" not in evidence.model_dump_json()
+        assert forwarded == [wire.payload] and adapter.actual_call_count == 1
+    finally:
+        await adapter.aclose()

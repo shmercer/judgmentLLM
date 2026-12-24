@@ -19,6 +19,7 @@ from judgmentllm.anthropic_assessment import AnthropicAssessmentDiagnosticV2
 from judgmentllm.decisions.replay import DecisionsReplayMetadataV1
 from judgmentllm.evidence._base import EvidenceIdentity, EvidenceModel
 from judgmentllm.evidence.assessment import AssessmentDiagnosticV1
+from judgmentllm.evidence.live_retry import LiveRejection, LiveTerminalFailure
 from judgmentllm.evidence.order import ProviderObservationMetadata
 from judgmentllm.evidence.reasoning import (
     ReasoningAuthorization,
@@ -111,6 +112,13 @@ class EvidenceReceipt(EvidenceModel):
         None
     )
 
+    live_rejection: LiveRejection | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    live_terminal_failure: LiveTerminalFailure | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
     @model_validator(mode="after")
     def consistent(self) -> EvidenceReceipt:
         identity = self.identity
@@ -151,6 +159,35 @@ class EvidenceReceipt(EvidenceModel):
             raise ValueError(
                 "unresolved invocation cannot claim failure or observation"
             )
+        route = self.usage.provider, self.usage.endpoint
+        if self.live_rejection is not None and (
+            identity.observation_id is not None
+            or self.invocation_acceptance is not None
+            or self.usage.definitive_failure_id is None
+            or self.usage.invocation_failure_code != "rate_limited"
+            or self.failure_transient
+            or self.failure_retry_after is not None
+            or {
+                "openai_pacing": ("openai", "responses"),
+                "anthropic_ramp_limit": ("anthropic", "messages"),
+                "gemini_quota_unverified": ("gemini", "models.generate_content"),
+            }[self.live_rejection.reason]
+            != route
+        ):
+            raise ValueError("live rejection differs from the definitive invocation")
+        if self.live_terminal_failure is not None and (
+            route != ("openai", "responses")
+            or identity.observation_id is None
+            or self.response_receipt is None
+            or self.response_receipt.kind != "provider_error"
+            or self.observation_key is None
+            or self.live_terminal_failure.evidence_sha256
+            != LiveTerminalFailure.digest(
+                self.observation_key, self.live_terminal_failure.reason
+            )
+            or self.remote_id != self.observation_key
+        ):
+            raise ValueError("live terminal failure differs from the accepted response")
         if self.failure_retry_after is not None and not self.failure_transient:
             raise ValueError("retry delay requires transient failure")
         if identity.observation_id is not None and (

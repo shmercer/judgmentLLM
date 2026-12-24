@@ -455,6 +455,7 @@ class GenerativeRunReferenceV1(PublicModel):
     mode: Literal["live", "bulk_live"]
     source_manifest_sha256: SHA256
     configuration_file_sha256: SHA256 | None
+    managed_live_retry: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class RunStatus(ExecutionModel):

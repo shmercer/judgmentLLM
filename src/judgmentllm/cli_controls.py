@@ -190,6 +190,7 @@ def _command_name(args: Sequence[str]) -> str:
             ("runs", "prepare-identity"),
             ("runs", "preparation-proof"),
             ("runs", "start"),
+            ("runs", "live-retry"),
             ("runs", "status"),
             ("runs", "storage"),
             ("runs", "resume"),

@@ -167,6 +167,16 @@ once per physical invocation. The route guides describe evidence, diagnostics
 and recovery in detail. [Decisions](openai-decisions.md) ·
 [Native Batch](native-batch.md)
 
+New managed generative preparations support explicit retry for verified
+eligible groups with one additional physical attempt per original request.
+Automatic retry defaults to off. A saved opt-in covers the verified OpenAI
+Responses pacing rejection and Anthropic Messages affirmative ramp limit.
+Matched terminal OpenAI Responses failures with an approved error code and
+empty output are eligible for explicit retry. Gemini Developer and an
+Anthropic 429 without affirmative ramp evidence currently have no eligible
+live retry class. Status, inspection and result reopening remain local.
+[Managed live retry commands](cli-spec.md#managed-v3-generative-live-retry)
+
 Generative live and bulk-live execution summaries for Responses, Chat
 Completions, Messages and Gemini Developer count accepted and uncertain
 physical submissions. The input and output coverage counts reflect verified

@@ -509,3 +509,54 @@ def test_offline_guard_allows_event_loop_socketpair_and_denies_external_ips() ->
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as current:
         with pytest.raises(AssertionError, match="External provider access forbidden"):
             current.connect(("203.0.113.1", 443))
+
+
+@pytest.mark.parametrize(
+    "subtype,eligible",
+    [
+        (None, False),
+        ("ramp_limit_exceeded", True),
+        ("enforced_spend_limit_reached", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_live_retry_pacing_requires_affirmative_messages_evidence(
+    tmp_path: Path, subtype: str | None, eligible: bool
+) -> None:
+    wire, spec, _, _ = wire_for(tmp_path)
+    forwarded = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal forwarded
+        forwarded += 1
+        assert request.url.path == "/v1/messages"
+        error: dict[str, object] = {
+            "type": "rate_limit_error",
+            "message": "PRIVATE_ERROR_CANARY",
+        }
+        if subtype is not None:
+            error["details"] = {"error_code": subtype}
+        return httpx2.Response(
+            429,
+            json={"type": "error", "error": error, "request_id": "req_synthetic"},
+            headers={"retry-after": "5"},
+        )
+
+    adapter = AnthropicAdapter(
+        "messages", spec.model, http_transport=httpx2.MockTransport(handler)
+    )
+    try:
+        with pytest.raises(AnthropicRequestRejected) as failure:
+            await adapter.submit(wire, **invocation(wire))
+        evidence = failure.value.live_rejection
+        if eligible:
+            assert evidence is not None and evidence.pacing_supported
+            assert evidence.reason == "anthropic_ramp_limit"
+            assert evidence.retry_after_seconds == 5
+            assert "PRIVATE_ERROR_CANARY" not in evidence.model_dump_json()
+        else:
+            assert evidence is None
+        assert failure.value.diagnostic_code == "rate_limited"
+        assert forwarded == adapter.actual_call_count == 1
+    finally:
+        await adapter.aclose()

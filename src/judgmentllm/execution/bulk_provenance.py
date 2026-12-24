@@ -15,6 +15,10 @@ from judgmentllm.decisions.provenance import CompanionFileV1
 from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.models import ID
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority_repository import (
+    AuthorityRepository,
+    authority_repository,
+)
 from judgmentllm.persistence.bulk import (
     CommittedBulkReservation,
     ReservationRows,
@@ -36,6 +40,7 @@ from judgmentllm.persistence.models import (
     SubmissionCertainty,
     SubmissionState,
 )
+from judgmentllm.persistence.receipt_store import ReceiptReader
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.persistence.transport_receipts import read_transport_commitment
 from judgmentllm.planning import stable_id
@@ -114,6 +119,9 @@ class BulkProvenanceManifest(ExecutionModel):
     normalized_result_schema: Literal[1] = 1
     csv_encoding: Literal["json_cells_v1"] = "json_cells_v1"
     files: BulkCompanions
+    view: Literal["original", "cumulative"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class BulkProvenanceReport(ExecutionModel):
@@ -206,7 +214,7 @@ def _chunks(path: Path) -> Iterator[bytes]:
 
 
 def _rubric_assessments(
-    repository: Repository, manifest: GenerativeTransportManifest, store: ArtifactStore
+    repository: Repository, manifest: GenerativeTransportManifest, store: ReceiptReader
 ) -> Iterator[RubricAssessmentLink]:
     """Bind every planned rubric slot to the immutable original transport index."""
     run_id = manifest.run_id
@@ -493,3 +501,189 @@ def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
             manifest_path=str(target),
             manifest=bundle,
         )
+
+
+def _managed_bundle(
+    repository: AuthorityRepository,
+    run_id: str,
+    *,
+    view: Literal["original", "cumulative"],
+) -> tuple[ArtifactStore, BulkProvenanceManifest]:
+    """Project verified physical and scientific rows from one managed scope."""
+    manifest = _load_manifest(repository, run_id, unsealed=False)
+    if (
+        not isinstance(manifest, GenerativeTransportManifest)
+        or manifest.managed_live_retry is None
+    ):
+        raise IntegrityError("The saved run lacks managed generative provenance.")
+    bulk = manifest.execution.mode == "bulk_live"
+    kind = "generative_bulk_live" if bulk else "generative_live"
+    seal = repository.get_manifest(run_id).artifact.sha256
+    root = repository.run_directory(run_id)
+    projection = ArtifactStore(root, bounded_reads=True)
+    receipts = repository.receipt_store(run_id)
+    if view == "original":
+        try:
+            original = receipts.read_reference(
+                "live-provenance/original.json", max_bytes=1_048_576
+            )
+        except FileNotFoundError:
+            original = None
+        if original is not None:
+            bundle = BulkProvenanceManifest.model_validate_json(original)
+            if (
+                canonical_bytes(bundle) != original
+                or bundle.run_id != run_id
+                or bundle.source_manifest_sha256 != seal
+                or bundle.view != view
+                or bundle.kind != kind
+            ):
+                raise IntegrityError(
+                    "The saved original live cut differs from its seal."
+                )
+            for entry in bundle.files:
+                projection.verify(entry.artifact)
+            return projection, bundle
+
+    result_high = int(
+        repository.connection.execute(
+            "SELECT COALESCE(MAX(result_seq),0) FROM results WHERE run_id=?",
+            (run_id,),
+        ).fetchone()[0]
+    )
+    event_high = event_high_water(repository, run_id)
+    usage_high = repository.usage_high_water_mark(run_id)
+    bundle_id = semantic_digest(
+        "managed-live-provenance-v1",
+        [run_id, seal, view, event_high, result_high, usage_high],
+    )
+    reservations = ReservationRows(
+        committed_reservations(
+            repository,
+            run_id,
+            seal,
+            manifest.execution.bulk_limits,
+            event_cut=event_high,
+        )
+        if bulk
+        else iter(())
+    )
+    count = 0
+    comparative = manifest.task_kind == "pairwise"
+    with tempfile.TemporaryDirectory(prefix=".managed-live-export-", dir=root) as temp:
+        working = Path(temp)
+        physical, cells = working / "physical.jsonl", working / "physical.csv"
+        with (
+            physical.open("wb") as lines,
+            cells.open("w", encoding="utf-8", newline="") as csv_stream,
+        ):
+            writer = csv.writer(csv_stream)
+            writer.writerow(BulkPhysicalProvenance.model_fields)
+            for row in _rows(
+                repository,
+                run_id,
+                reservations,
+                usage_high,
+                result_high,
+                bulk=bulk,
+                crosswalk=True,
+            ):
+                lines.write(canonical_bytes(row) + b"\n")
+                writer.writerow(
+                    canonical_bytes(value).decode()
+                    for value in row.model_dump(mode="json").values()
+                )
+                count += 1
+        companions = (
+            CompanionFileV1(
+                name="physical.jsonl",
+                rows=count,
+                artifact=projection.put_stream(
+                    _chunks(physical), "application/x-ndjson"
+                ),
+            ),
+            CompanionFileV1(
+                name="physical.csv",
+                rows=count,
+                artifact=projection.put_stream(_chunks(cells), "text/csv"),
+            ),
+        )
+        members = working / "members.jsonl"
+        count = 0
+        with members.open("wb") as output:
+            if comparative:
+                for occurrence in iter_live_occurrences(repository, manifest, receipts):
+                    output.write(canonical_bytes(occurrence) + b"\n")
+                    count += 1
+            else:
+                for assessment in _rubric_assessments(repository, manifest, receipts):
+                    output.write(canonical_bytes(assessment) + b"\n")
+                    count += 1
+        artifact = projection.put_stream(_chunks(members), "application/x-ndjson")
+        companion = (
+            OccurrenceCompanion(artifact=artifact, rows=count)
+            if comparative
+            else RubricAssessmentCompanion(artifact=artifact, rows=count)
+        )
+    return projection, BulkProvenanceManifest(
+        kind=kind,
+        run_id=run_id,
+        bundle_id=bundle_id,
+        source_manifest_sha256=seal,
+        event_high_water_mark=event_high,
+        result_high_water_mark=result_high,
+        usage_high_water_mark=usage_high,
+        files=(*companions, companion),
+        view=view,
+    )
+
+
+def stage_managed_live_original(
+    repository: AuthorityRepository, run_id: str
+) -> bytes | None:
+    """Project the first original cut before entering the registration transaction."""
+    store = repository.receipt_store(run_id)
+    try:
+        store.read_reference("live-provenance/original.json", max_bytes=1_048_576)
+    except FileNotFoundError:
+        pass
+    else:
+        return None
+    _, bundle = _managed_bundle(repository, run_id, view="original")
+    return canonical_bytes(bundle)
+
+
+def export_managed_live_provenance(
+    run_id: str,
+    *,
+    root: Path,
+    view: Literal["original", "cumulative"],
+) -> BulkProvenanceReport:
+    """Publish an immutable local projection using its checked catalog metadata."""
+    with authority_repository(root) as repository:
+        projection, bundle = _managed_bundle(repository, run_id, view=view)
+        raw = canonical_bytes(bundle)
+        directory = (
+            "bulk-provenance"
+            if bundle.kind == "generative_bulk_live"
+            else "live-provenance"
+        )
+        reference = f"{directory}/{bundle.bundle_id}.json"
+        run_receipts = repository.receipt_store(run_id)
+        seal = repository.get_manifest(run_id).artifact
+        original = run_receipts.read(seal, max_bytes=4 * 1024 * 1024)
+        if bytes_digest(original) != bundle.source_manifest_sha256:
+            raise IntegrityError("Managed live export differs from the original seal.")
+        projected = projection.put(original, "application/json")
+        projection.publish_manifest(projected)
+        with repository.transaction():
+            store = repository.receipt_store(run_id)
+            store.publish_reference(store.put(raw, "application/json"), reference)
+    artifact = projection.put(raw, "application/json")
+    path = projection.publish_reference(artifact, reference)
+    return BulkProvenanceReport(
+        run_id=run_id,
+        bundle_id=bundle.bundle_id,
+        manifest_path=str(path),
+        manifest=bundle,
+    )

@@ -11,6 +11,7 @@ from judgmentllm.evidence import (
     UsageContext,
     extract_provider_usage,
 )
+from judgmentllm.evidence.live_retry import LiveRejection, LiveTerminalFailure
 from judgmentllm.evidence.reasoning import ReasoningAuthorization
 from judgmentllm.evidence.usage import InvocationFailureCode
 from judgmentllm.persistence.artifacts import ArtifactStore
@@ -116,6 +117,7 @@ def received_evidence_receipt(
     authorization_sha256: str,
     *,
     assessment_diagnostic: object = None,
+    live_terminal_failure: LiveTerminalFailure | None = None,
 ) -> EvidenceReceipt:
     """Bind policy-checked evidence to its accepted physical observation."""
     production = issubclass(receipt_type, DecisionsEvidenceReceiptV3)
@@ -155,6 +157,7 @@ def received_evidence_receipt(
             usage=prepared.usage,
             service_tier=prepared.service_tier,
             assessment_diagnostic=assessment_diagnostic,
+            live_terminal_failure=live_terminal_failure,
             order=prepared.order,
             reasoning=prepared.reasoning,
             original=original,
@@ -181,6 +184,8 @@ def failed_invocation_receipt(
     rejection: TypeSafeRejectionEvidenceV1
     | GeminiDecisionsRejectionEvidenceV1
     | None = None,
+    live_rejection: LiveRejection | None = None,
+    managed_generative: bool = False,
 ) -> EvidenceReceipt:
     """Record only definitive invocation evidence, without inventing an observation."""
     identity = EvidenceIdentity(
@@ -201,6 +206,8 @@ def failed_invocation_receipt(
                 "invocation_failure_code": diagnostic_code,
                 "invocation_kind": "managed_bulk_live"
                 if spec.execution.mode == "bulk_live"
+                else "live"
+                if managed_generative
                 else "unknown",
             }
         ),
@@ -219,5 +226,6 @@ def failed_invocation_receipt(
             response_retention="omitted",
             failure_transient=transient,
             failure_retry_after=retry_after,
+            live_rejection=live_rejection,
         )
     )

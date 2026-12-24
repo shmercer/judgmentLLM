@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from hashlib import sha256
+from io import BytesIO
 from typing import TYPE_CHECKING, Literal
 
 from judgmentllm import gemini_types, vertex_types
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -82,9 +84,60 @@ class InitialTransportDigest:
         return self._digest.hexdigest()
 
 
+def retain_transport_content(
+    repository: Repository,
+    store: ArtifactStore | None,
+    wire: PreparedRequestV3
+    | PreparedRequestV4
+    | PreparedRequestV5
+    | vertex_types.PreparedRequestV7
+    | gemini_types.PreparedRequestV6,
+    capture: Literal["full", "minimal"],
+    *,
+    retry_owner: str | None = None,
+) -> tuple[ArtifactIdentity, ...]:
+    """Retain exact provider bytes, or their approved minimal commitments."""
+    identities: list[ArtifactIdentity] = []
+    run_id = wire.transport_commitment.identity.run_id
+    for name, content in wire.content_artifacts().items():
+        media = "text/plain" if name == "prompt" else "application/json"
+        if capture == "minimal":
+            identity = ArtifactStore.hash_only(
+                bytes_digest(content), len(content), media
+            )
+        elif retry_owner is not None:
+            if not isinstance(repository, AuthorityRepository):
+                raise IntegrityError("Live retry content requires managed authority.")
+            identity = repository.stage_batch_retry_content(
+                run_id, (content,), media, len(content), owner_token=retry_owner
+            )
+            if identity.sha256 != bytes_digest(content):
+                raise IntegrityError("Retry content changed during staging.")
+        elif repository.managed_authority:
+            digest = bytes_digest(content)
+            identity = repository.retain_prepared_content(
+                run_id,
+                ArtifactIdentity(
+                    sha256=digest,
+                    byte_length=len(content),
+                    media_type=media,
+                    relative_path=f"objects/{digest[:2]}/{digest}",
+                ),
+                BytesIO(content),
+            )
+        else:
+            if store is None:
+                raise IntegrityError(
+                    "Historical transport requires its original artifact store."
+                )
+            identity = store.put(content, media)
+        identities.append(identity)
+    return tuple(identities)
+
+
 def publish_prepared_transport(
     repository: Repository,
-    store: ArtifactStore,
+    store: ArtifactStore | None,
     wire: PreparedRequestV3
     | PreparedRequestV4
     | PreparedRequestV5
@@ -92,21 +145,24 @@ def publish_prepared_transport(
     | gemini_types.PreparedRequestV6,
     capture: Literal["full", "minimal"],
 ) -> tuple[ArtifactIdentity, ...]:
-    """Publish bytes before a transaction; caller registers returned identities.
-
-    Minimal capture hashes transient bytes directly, never staging those bytes.
-    The safe receipt is always retained and never replaces an earlier receipt.
-    """
-    identities: list[ArtifactIdentity] = []
-    for name, content in wire.content_artifacts().items():
-        media = "text/plain" if name == "prompt" else "application/json"
-        identity = (
-            store.put(content, media)
-            if capture == "full"
-            else store.hash_only(bytes_digest(content), len(content), media)
+    """Publish a prepared transport and return identities for registration."""
+    run_id = wire.transport_commitment.identity.run_id
+    identities = list(retain_transport_content(repository, store, wire, capture))
+    if repository.managed_authority:
+        with repository.transaction():
+            identities.append(
+                publish_transport_commitment(
+                    repository.receipt_store(run_id), wire.transport_commitment
+                )
+            )
+    else:
+        if store is None:
+            raise IntegrityError(
+                "Historical transport requires its original artifact store."
+            )
+        identities.append(
+            publish_transport_commitment(store, wire.transport_commitment)
         )
-        identities.append(identity)
-    identities.append(publish_transport_commitment(store, wire.transport_commitment))
     return tuple(identities)
 
 
@@ -322,16 +378,31 @@ def verify_initial_transports(prepared: PreparedRun) -> None:
         digest.add(
             digest.count, request, attempt, bytes_digest(canonical_bytes(receipt))
         )
-    receipt_count = 0
-    for receipt in iter_transport_commitments(prepared.store):
-        if receipt.parent_commitment_sha256 is None:
-            first = repository.get_attempt(run_id, receipt.identity.attempt_id)
-            if (
-                first.attempt_number != 1
-                or first.request_uid != receipt.identity.request_uid
-            ):
-                raise IntegrityError("initial receipt has no matching original attempt")
-            receipt_count += 1
+    if repository.managed_authority:
+        # Every original reference is verified above. Detect extra or missing
+        # references in the owned catalog without opening an external store.
+        refs, attempts = repository.connection.execute(
+            "SELECT (SELECT COUNT(*) FROM authority_references "
+            "WHERE run_id=? AND relative_name GLOB 'transports/*.json'), "
+            "(SELECT COUNT(*) FROM attempts WHERE run_id=?)",
+            (run_id, run_id),
+        ).fetchone()
+        if refs != attempts:
+            raise IntegrityError("managed transport references differ from attempts")
+        receipt_count = digest.count
+    else:
+        receipt_count = 0
+        for receipt in iter_transport_commitments(prepared.store):
+            if receipt.parent_commitment_sha256 is None:
+                first = repository.get_attempt(run_id, receipt.identity.attempt_id)
+                if (
+                    first.attempt_number != 1
+                    or first.request_uid != receipt.identity.request_uid
+                ):
+                    raise IntegrityError(
+                        "initial receipt has no matching original attempt"
+                    )
+                receipt_count += 1
     counts = repository.connection.execute(
         "SELECT (SELECT COUNT(*) FROM requests WHERE run_id=?),"
         "(SELECT COUNT(*) FROM attempts WHERE run_id=? AND attempt_number=1),"

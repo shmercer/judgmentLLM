@@ -733,6 +733,37 @@ judgmentllm batch result-cut --run RUN --store STORE --bundle-id BUNDLE_ID --rea
 
 ## Managed bulk-live
 
+### Managed V3 generative live retry
+
+Prepare a supported Responses, Messages, or Gemini Developer GenerateContent live
+or bulk-live configuration in a managed store using `runs prepare`. A new
+preparation permits explicit retry on verified eligible requests. Add
+`--automatic-retry` at preparation to permit the approved pacing classes on
+advancing calls. Check `data.generative_run.managed_live_retry` and retain the
+preparation seal. Saved original-only references retain their original policy.
+
+```console
+judgmentllm runs live-retry --run RUN --store STORE --inspect --json
+judgmentllm runs live-retry --run RUN --store STORE --selection-file SELECTORS.jsonl --json
+judgmentllm runs live-retry --run RUN --store STORE --action resume --json
+judgmentllm runs live-retry --run RUN --store STORE --action outcome --json
+judgmentllm results provenance --run RUN --store STORE --view original --json
+judgmentllm results provenance --run RUN --store STORE --view cumulative --json
+```
+
+Use `--page-size` and the returned `--cursor` to continue inspection. A selector
+file has one JSON object per line with `item_id` and `trait` for rubric
+assessments or `pair_uid` for comparison occurrences. Small selections can use
+matching repeated `--item-id` and `--trait` flags or repeated `--pair-uid`.
+Include all members of every selected physical request. Omitting the selector
+chooses all verified eligible groups. Repeating a selection refers to its
+saved operation. After it settles, use `--action new` for a disjoint selection.
+Inspection and outcome retrieval are local. An advancement uses the original
+credential and permits at most one additional physical send per original.
+Uncertain submissions stay held. The original view freezes at the first
+nonempty retry registration. A cumulative cut links separately recorded
+attempts, scientific results and provider-reported usage.
+
 ### Original V3 generative runs
 
 For a supported Responses, Messages, or Gemini Developer GenerateContent

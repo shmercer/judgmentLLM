@@ -31,6 +31,7 @@ from judgmentllm._lifecycle_store import (
 )
 from judgmentllm._live_progress import DecisionsProgressReporter, LiveProgressReporter
 from judgmentllm.config import (
+    ORIGINAL_LIVE_ROUTES,
     ConfigurationError,
     RunSpec,
     RunSpecification,
@@ -1332,16 +1333,20 @@ def _generative_usage_summary(
         if manifest.execution.mode not in ("live", "bulk_live"):
             return status.usage
         connection = repository.connection
-        connection.execute("BEGIN")
+        own_snapshot = not connection.in_transaction
+        if own_snapshot:
+            connection.execute("BEGIN")
         try:
             high = repository.usage_high_water_mark(run_id)
             physical = input_reported = output_reported = input_tokens = (
                 output_tokens
             ) = 0
             for (submission,) in connection.execute(
-                "SELECT submission_id FROM submissions WHERE run_id=? "
-                "AND certainty IN ('accepted','unknown')",
-                (run_id,),
+                "SELECT submission_id FROM submissions AS submission WHERE run_id=? "
+                "AND (certainty IN ('accepted','unknown') OR (? AND EXISTS "
+                "(SELECT 1 FROM submission_failures AS failure "
+                "WHERE failure.run_id=submission.run_id AND failure.submission_id=submission.submission_id)))",
+                (run_id, manifest.managed_live_retry is not None),
             ):
                 physical += 1
                 usage = repository.authoritative_usage(
@@ -1356,7 +1361,8 @@ def _generative_usage_summary(
                     output_reported += 1
                     output_tokens += usage.output_tokens
         finally:
-            connection.execute("ROLLBACK")
+            if own_snapshot:
+                connection.execute("ROLLBACK")
     return UsageSummary(
         physical_submissions=physical,
         input_tokens_reported=input_reported,
@@ -1874,6 +1880,95 @@ def prepare_original_live(
         return status
 
 
+def prepare_managed_generative_live(
+    config: Path, *, run_id: str, store: Path, automatic_retry: bool = False
+) -> RunStatus:
+    """Seal ordinary generative inputs in the existing managed catalog."""
+    root = store.resolve()
+    with _errors(run_id, root):
+        spec = _checked_spec(config)
+        if (
+            not isinstance(spec, RunSpecV3)
+            or (spec.provider, spec.endpoint) not in ORIGINAL_LIVE_ROUTES
+            or spec.execution.mode == "batch_native"
+            or spec.execution.original_only
+        ):
+            raise LifecycleError(
+                "validation",
+                "Choose a supported managed generative live configuration.",
+            )
+        _require_presentation(spec)
+        adapter = _managed_live_adapter(spec)
+        if not directory_uses_authority(root):
+            root.parent.mkdir(parents=True, exist_ok=True)
+            ManagedCatalog(root).bootstrap()
+        with (
+            ExitStack() as scope,
+            prepare_run(
+                config,
+                store=root,
+                run_id=run_id,
+                capabilities=adapter.capabilities(spec),
+                transport_context=adapter.transport_context,
+                _managed_scope=scope,
+                _managed_live_auto=automatic_retry,
+            ) as prepared,
+        ):
+            seal = prepared.manifest_sha256
+        status = get_run(run_id, store=root)
+        if (
+            status.generative_run is None
+            or status.generative_run.source_manifest_sha256 != seal
+        ):
+            raise IntegrityError("Managed live preparation could not be reopened.")
+        return status
+
+
+def _managed_live_adapter(spec: RunSpecV3):
+    from judgmentllm.execution.managed_live import LiveAdapter
+    from judgmentllm.providers.anthropic import AnthropicAdapter
+    from judgmentllm.providers.gemini import GeminiAdapter
+    from judgmentllm.providers.openai import OpenAIAdapter
+
+    kind = {
+        ("openai", "responses"): OpenAIAdapter,
+        ("anthropic", "messages"): AnthropicAdapter,
+        ("gemini", "models.generate_content"): GeminiAdapter,
+    }.get((spec.provider, spec.endpoint))
+    if kind is None:
+        raise LifecycleError(
+            "unsupported_capability", "Managed live retry is unavailable on this route."
+        )
+    adapter: LiveAdapter = kind(
+        spec.endpoint, spec.model, concurrency=spec.execution.concurrency
+    )
+    adapter.validate_new_run(spec)
+    return adapter
+
+
+def _managed_live_spec(root: Path, run_id: str) -> tuple[RunSpecV3, str, bool]:
+    from judgmentllm.preparation import _load_manifest, _restore_context  # pyright: ignore[reportPrivateUsage]
+
+    with status_repository(root) as repository:
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        policy = manifest.managed_live_retry
+        if policy is None:
+            raise LifecycleError(
+                "unsupported_capability",
+                "This saved run supports original continuation only.",
+            )
+        spec, _ = _restore_context(repository, manifest, None, read_only=True)
+        if not isinstance(spec, RunSpecV3):
+            raise IntegrityError(
+                "Managed generative live lacks its original specification."
+            )
+        return (
+            spec,
+            repository.get_manifest(run_id).artifact.sha256,
+            policy.automatic_retry,
+        )
+
+
 def export_managed_preparation(run_id: str, *, store: Path) -> PreparationProjectionV1:
     """Emit the original sealed executable manifest as a read-only evidence projection."""
     root = discover_store(store)
@@ -2056,6 +2151,78 @@ async def aresume_run(
 
         identifier = str(run_id)
         with _errors(identifier, managed_root):
+            reference = get_run(identifier, store=managed_root).generative_run
+            if reference is not None and reference.managed_live_retry:
+                from judgmentllm.execution.live_retry_selection import (
+                    latest_live_operation,
+                    live_operation_open,
+                )
+                from judgmentllm.execution.managed_live import (
+                    advance_managed_live_originals,
+                    advance_managed_live_retry,
+                )
+                from judgmentllm.persistence.authority_repository import (
+                    AuthorityRepository,
+                )
+
+                if (
+                    retry is not None
+                    or use_frozen_snapshot
+                    or spec is not None
+                    or mock is not None
+                ):
+                    raise LifecycleError(
+                        "validation",
+                        "Managed generative advance uses its exact saved preparation.",
+                    )
+                saved, seal, automatic = _managed_live_spec(managed_root, identifier)
+                if any(
+                    expected is not None and expected != seal
+                    for expected in (expected_manifest_sha256, _preparation_seal)
+                ):
+                    raise LifecycleError(
+                        "validation", "Saved managed live seal differs."
+                    )
+                adapter = _managed_live_adapter(saved)
+                try:
+                    if _bound_progress is not None:
+                        _bound_progress.mode = reference.mode
+                        _bound_progress.emit("executing")
+                    if max_new_requests is None:
+                        with status_repository(managed_root) as repository:
+                            if not isinstance(repository, AuthorityRepository):
+                                raise IntegrityError("The managed live store changed.")
+                            active = latest_live_operation(repository, identifier)
+                            active_pending = active is not None and live_operation_open(
+                                repository, identifier, active
+                            )
+                        if active_pending:
+                            await advance_managed_live_retry(
+                                managed_root,
+                                identifier,
+                                adapter,
+                                seal=seal,
+                                action="resume",
+                            )
+                    await advance_managed_live_originals(
+                        managed_root,
+                        identifier,
+                        adapter,
+                        seal=seal,
+                        max_new_requests=max_new_requests,
+                        progress=_bound_progress,
+                    )
+                    if automatic and max_new_requests is None:
+                        await advance_managed_live_retry(
+                            managed_root,
+                            identifier,
+                            adapter,
+                            seal=seal,
+                            automatic=True,
+                        )
+                finally:
+                    await _close_adapter(adapter)
+                return _summary(identifier, managed_root)
             if max_new_requests is not None:
                 raise LifecycleError(
                     "validation",
@@ -2416,6 +2583,7 @@ def export_run_provenance(
     *,
     store: str | Path | None = None,
     include_occurrences: bool = False,
+    live_view: Literal["original", "cumulative"] | None = None,
 ) -> (
     DecisionsProvenanceReportV1
     | BulkProvenanceReport
@@ -2442,6 +2610,20 @@ def export_run_provenance(
             if not managed:
                 preflight_run_write(repository, identifier, gemini_execution=True)
             manifest = _load_manifest(repository, identifier, unsealed=False)
+        if manifest.managed_live_retry is not None:
+            from judgmentllm.execution.bulk_provenance import (
+                export_managed_live_provenance,
+            )
+
+            return export_managed_live_provenance(
+                identifier,
+                root=root,
+                view=live_view or "cumulative",
+            )
+        if live_view == "cumulative" and manifest.original_live_store_sha256 is None:
+            raise LifecycleError(
+                "validation", "This run has no generative live result view."
+            )
         if include_occurrences and not isinstance(manifest, ExecutableRunManifestV8):
             raise ValueError(
                 "explicit occurrence export requires a frozen V4 Decisions run"
