@@ -73,6 +73,10 @@ class GeminiCacheIntent(EvidenceModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    batch_retry_partition: ID | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
     @property
     def identity(self) -> str:
         return semantic_digest("gemini-cache-create-v1", self)
@@ -488,6 +492,7 @@ class RunOwnedGeminiCache:
         authorize_create: Callable[[GeminiCacheIntent], None],
         max_creates: int | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        batch_retry_partition: str | None = None,
     ) -> tuple[GeminiCacheIntent, GeminiCacheReceipt | None]:
         """Return a usable generation or durably reserve one unsent create."""
         if (
@@ -501,6 +506,10 @@ class RunOwnedGeminiCache:
         raw = plan.create_body(ttl_seconds)
         cohort = plan.cohort
         with self._local(cohort) as (repository, store):
+            if batch_retry_partition is not None and not repository.managed_authority:
+                raise IntegrityError(
+                    "Gemini cache retry requires managed Batch authority."
+                )
 
             def require_create_slot() -> None:
                 if max_creates is None:
@@ -521,6 +530,10 @@ class RunOwnedGeminiCache:
                     if not _create_unsent(repository, store, prior):
                         raise GeminiCacheUnresolved(
                             "Original Gemini cache creation is unresolved. Possible charges remain."
+                        )
+                    if prior.batch_retry_partition not in (None, batch_retry_partition):
+                        raise GeminiCacheUnresolved(
+                            "Resume the original Gemini Batch cache creation."
                         )
                     if (prior.ttl_seconds, prior.payload_sha256) != (
                         ttl_seconds,
@@ -543,14 +556,23 @@ class RunOwnedGeminiCache:
                     return prior, None
                 current = now().timestamp()
                 if receipt is not None and receipt.expires_at > current:
-                    if (
-                        receipt.expires_at <= current + required_seconds
-                        or receipt.expires_at - receipt.created_at > prior.ttl_seconds
-                    ):
+                    if receipt.expires_at - receipt.created_at > prior.ttl_seconds:
+                        raise GeminiCacheLifetime(
+                            "The existing Gemini cache exceeds its sealed lifetime."
+                        )
+                    if receipt.expires_at > current + required_seconds:
+                        return prior, receipt
+                    if batch_retry_partition is None:
                         raise GeminiCacheLifetime(
                             "The existing Gemini cache may expire during this dispatch."
                         )
-                    return prior, receipt
+            if batch_retry_partition is not None and any(
+                prior.batch_retry_partition == batch_retry_partition
+                for prior, _, _ in generations
+            ):
+                raise GeminiCacheLifetime(
+                    "The Gemini Batch retry cache successor cannot cover dispatch."
+                )
             require_create_slot()
             intent = GeminiCacheIntent(
                 cohort=cohort,
@@ -558,6 +580,7 @@ class RunOwnedGeminiCache:
                 ttl_seconds=ttl_seconds,
                 payload_sha256=bytes_digest(raw),
                 forwarding_version=1,
+                batch_retry_partition=batch_retry_partition,
             )
             authorize_create(intent)
             identity = store.put(canonical_bytes(intent), _INTENT_MEDIA)

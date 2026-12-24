@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Literal, Self
+from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -16,6 +16,10 @@ from judgmentllm.persistence.models import SHA256
 
 GeminiBackend = Literal["developer", "vertex"]
 GeminiRetryCandidateCode = Literal[13, 14]
+
+
+if TYPE_CHECKING:
+    from judgmentllm.persistence.repository import Repository
 
 
 class GeminiBatchSettledSourceV1(EvidenceModel):
@@ -69,7 +73,7 @@ class GeminiBatchRetryInspectionV1(EvidenceModel):
     bundle_id: SHA256
     backend: GeminiBackend
     candidates: tuple[GeminiBatchRetryCandidateV1, ...]
-    dispatch_qualified: Literal[False] = False
+    dispatch_qualified: bool = False
 
 
 def partition_retry_inputs(
@@ -145,10 +149,11 @@ def require_gemini_retry_qualification(backend: GeminiBackend) -> None:
 def inspect_terminal_candidates(
     run_id: str,
     root: Path,
-    bundle_id: str,
+    bundle_id: str | None,
     request_uids: Sequence[str] | None,
     *,
     existing_retry: str | None = None,
+    visit: Callable[[Repository, GeminiBatchRetryCandidateV1], None] | None = None,
 ) -> GeminiBatchRetryInspectionV1:
     from judgmentllm._lifecycle_store import status_repository
     from judgmentllm.batch_models import (
@@ -169,12 +174,19 @@ def inspect_terminal_candidates(
         export_batch_audit,
     )
     from judgmentllm.execution.gemini_batch import SOURCE
-    from judgmentllm.execution.managed_batch_exports import inspect_managed_batch_audit
+    from judgmentllm.execution.managed_batch_exports import (
+        _current_cut,  # pyright: ignore[reportPrivateUsage]
+        inspect_managed_batch_audit,
+    )
     from judgmentllm.execution.native_batch import members_for_manifest
     from judgmentllm.persistence.artifacts import ArtifactStore
     from judgmentllm.persistence.authority import directory_uses_authority
     from judgmentllm.persistence.authority_repository import AuthorityRepository
-    from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+    from judgmentllm.persistence.hashing import (
+        bytes_digest,
+        canonical_bytes,
+        semantic_digest,
+    )
     from judgmentllm.persistence.models import IntegrityError
     from judgmentllm.persistence.native_batch import read_registered_metadata
     from judgmentllm.persistence.repository import ReadOnlyRepository
@@ -202,6 +214,7 @@ def inspect_terminal_candidates(
             "Gemini retry selection must contain unique original request UIDs",
         )
     candidates: list[GeminiBatchRetryCandidateV1] = []
+    selected_candidates: set[str] = set()
     reader = (
         status_repository(root)
         if managed
@@ -216,20 +229,32 @@ def inspect_terminal_candidates(
                 "Gemini study retry inspection has a different original seal"
             )
         backend = manifest.batch_context.study_capacity.backend
+        dispatch_qualified = (
+            managed
+            and isinstance(manifest, ExecutableRunManifestV20)
+            and manifest.native_batch_retry_version == 1
+        )
         vertex = backend == "vertex"
         store = ArtifactStore(
             repository.run_directory(run_id), create=False, bounded_reads=managed
         )
-        report = (
-            inspect_managed_batch_audit(repository, store, manifest, bundle_id)
-            if isinstance(repository, AuthorityRepository)
-            else historical_audit
-        )
-        if not isinstance(report, BatchAuditReportV5):
-            raise LifecycleError(
-                "validation", "Gemini retry inspection requires a study Batch audit"
+        if bundle_id is None and isinstance(repository, AuthorityRepository):
+            cut = _current_cut(
+                repository, run_id, repository.get_manifest(run_id).artifact.sha256
             )
-        cut = report.manifest.cut
+            bundle_id = semantic_digest("native-batch-audit-v1", [run_id, cut])
+        else:
+            report = (
+                inspect_managed_batch_audit(repository, store, manifest, bundle_id)
+                if isinstance(repository, AuthorityRepository) and bundle_id is not None
+                else historical_audit
+            )
+            if not isinstance(report, BatchAuditReportV5):
+                raise LifecycleError(
+                    "validation", "Gemini retry inspection requires a study Batch audit"
+                )
+            cut = report.manifest.cut
+            bundle_id = report.manifest.bundle_id
 
         for shard in iter_verified_gemini_study_shards(repository, manifest):
             submission = repository.connection.execute(
@@ -414,8 +439,13 @@ def inspect_terminal_candidates(
                     ),
                 )
                 if candidate is not None:
-                    candidates.append(candidate)
-    if selected and selected != {candidate.request_uid for candidate in candidates}:
+                    if selected:
+                        selected_candidates.add(candidate.request_uid)
+                    if visit is None:
+                        candidates.append(candidate)
+                    else:
+                        visit(repository, candidate)
+    if selected and selected != selected_candidates:
         raise LifecycleError(
             "validation",
             "At least one selected request has no verified terminal retry candidate",
@@ -425,4 +455,5 @@ def inspect_terminal_candidates(
         bundle_id=bundle_id,
         backend=backend,
         candidates=tuple(candidates),
+        dispatch_qualified=dispatch_qualified,
     )

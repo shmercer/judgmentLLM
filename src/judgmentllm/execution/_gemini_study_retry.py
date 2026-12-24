@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from hashlib import sha256
+from itertools import groupby
 from tempfile import TemporaryFile
 from typing import TYPE_CHECKING
 
 from pydantic import Field
 
-from judgmentllm.batch_models import BatchMemberV1, BatchShardV1, shard_model
+from judgmentllm.batch_models import (
+    BatchMemberV1,
+    BatchShardV1,
+    padded_input_tokens,
+    shard_model,
+)
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._gemini_batch_retry_evidence import (
     GeminiBackend,
@@ -19,6 +26,9 @@ from judgmentllm.execution._gemini_batch_retry_evidence import (
 )
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority_batch import ManagedBatchApprovalV1
+from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -26,6 +36,7 @@ from judgmentllm.persistence.hashing import (
 )
 from judgmentllm.persistence.models import (
     SHA256,
+    ArtifactIdentity,
     AttemptRecord,
     IntegrityError,
     RetryAuthorization,
@@ -35,6 +46,7 @@ from judgmentllm.persistence.native_batch import (
     fact,
     latest,
     put,
+    read_registered_metadata,
     register,
     rows,
     stopped,
@@ -48,6 +60,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV20,
     ExecutableRunManifestV21,
 )
+from judgmentllm.preparation.session import PreparedRun
 
 if TYPE_CHECKING:
     from judgmentllm.execution.native_batch import BatchSession
@@ -65,7 +78,14 @@ class GeminiRetryPlanV1(EvidenceModel):
     bundle_id: SHA256
     manifest_sha256: SHA256
     selection_sha256: SHA256
-    member_count: int = Field(gt=0)
+    member_count: int = Field(ge=0)
+    automatic: bool = Field(default=False, exclude_if=lambda value: not value)
+    submitted_selector: ArtifactIdentity | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    managed_approval_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class GeminiRetryShardV1(EvidenceModel):
@@ -78,8 +98,8 @@ class GeminiRetryShardV1(EvidenceModel):
 
 class GeminiRetryReadyV1(EvidenceModel):
     plan_sha256: SHA256
-    jobs: int = Field(gt=0)
-    members: int = Field(gt=0)
+    jobs: int = Field(ge=0)
+    members: int = Field(ge=0)
 
 
 def _plan_key(retry_id: str) -> str:
@@ -128,6 +148,73 @@ def _original(
     return member
 
 
+@dataclass(frozen=True)
+class _Registration:
+    repository: Repository
+    prepared: PreparedRun
+    manifest: ExecutableRunManifestV20 | ExecutableRunManifestV21
+    token: str
+    check: Callable[[], None]
+    checkpoint: Callable[[str, str], None]
+    managed_approval: ManagedBatchApprovalV1 | None = None
+    selector: ArtifactIdentity | None = None
+    automatic: bool = False
+
+
+def register_managed_retry(
+    repository: AuthorityRepository,
+    prepared: PreparedRun,
+    manifest: ExecutableRunManifestV20,
+    token: str,
+    approval: ManagedBatchApprovalV1,
+    retry_id: str,
+    inspection: GeminiBatchRetryInspectionV1,
+    *,
+    check: Callable[[], None],
+    checkpoint: Callable[[str, str], None],
+    requested: Sequence[str] | None,
+    automatic: bool,
+) -> None:
+    if manifest.native_batch_retry_version != 1 or inspection.backend != "developer":
+        raise LifecycleError(
+            "unsupported_capability",
+            "Gemini retry requires a managed retry-capable seal",
+        )
+    if automatic and (
+        not manifest.execution.automatic_retry
+        or any(candidate.code != 14 for candidate in inspection.candidates)
+    ):
+        raise IntegrityError(
+            "Gemini automatic retry requires its saved policy and verified code 14."
+        )
+    selector = None
+    if requested is not None:
+        canonical = tuple(sorted(requested))
+        size = sum(len(uid.encode("utf-8")) + 1 for uid in canonical)
+        selector = repository.stage_batch_retry_content(
+            manifest.run_id,
+            (uid.encode("utf-8") + b"\n" for uid in canonical),
+            "text/plain",
+            size,
+            owner_token=token,
+        )
+    _register(
+        _Registration(
+            repository,
+            prepared,
+            manifest,
+            token,
+            check,
+            checkpoint,
+            approval,
+            selector,
+            automatic,
+        ),
+        retry_id,
+        inspection,
+    )
+
+
 def register_retry(
     session: BatchSession, retry_id: str, inspection: GeminiBatchRetryInspectionV1
 ) -> None:
@@ -137,13 +224,34 @@ def register_retry(
     )
 
     require_gemini_retry_qualification(inspection.backend)
-    repository, run_id = session.repository, session.run_id
+    repository = session.repository
     manifest, prepared = session.manifest, session.prepared
     if (
         not isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21))
         or prepared is None
     ):
         raise IntegrityError("Gemini retry requires the original study preparation")
+    _register(
+        _Registration(
+            repository,
+            prepared,
+            manifest,
+            session.token,
+            session.budget.read_ready,
+            session.checkpoint,
+        ),
+        retry_id,
+        inspection,
+    )
+
+
+def _register(
+    registration: _Registration,
+    retry_id: str,
+    inspection: GeminiBatchRetryInspectionV1,
+) -> None:
+    repository, manifest = registration.repository, registration.manifest
+    run_id = manifest.run_id
     if stopped(repository, run_id):
         raise LifecycleError(
             "validation", "A stopped Gemini Batch cannot authorize a new attempt"
@@ -153,6 +261,7 @@ def register_retry(
         inspection.run_id != run_id
         or inspection.backend != manifest.batch_context.study_capacity.backend
         or not candidates
+        and registration.managed_approval is None
         or any(candidate.backend != inspection.backend for candidate in candidates)
         or len({candidate.request_uid for candidate in candidates}) != len(candidates)
     ):
@@ -167,9 +276,16 @@ def register_retry(
         retry_id=retry_id,
         backend=inspection.backend,
         bundle_id=inspection.bundle_id,
-        manifest_sha256=session.manifest_sha256,
+        manifest_sha256=registration.prepared.manifest_sha256,
         selection_sha256=digest.hexdigest(),
         member_count=len(candidates),
+        submitted_selector=registration.selector,
+        automatic=registration.automatic,
+        managed_approval_sha256=(
+            bytes_digest(canonical_bytes(registration.managed_approval))
+            if registration.managed_approval is not None
+            else None
+        ),
     )
     plan_sha = bytes_digest(canonical_bytes(command))
     existing = latest(
@@ -202,9 +318,11 @@ def register_retry(
                 "Gemini retry preparation differs from its authorized selection"
             )
         return
-    with repository.execution_transaction(run_id, session.token):
+    with repository.execution_transaction(run_id, registration.token):
         artifact = put(repository, run_id, command)
         register(repository, run_id, artifact)
+        if registration.selector is not None:
+            register(repository, run_id, registration.selector)
         repository.authorize_retry(
             RetryAuthorization(
                 run_id=run_id,
@@ -223,40 +341,54 @@ def register_retry(
                     canonical_bytes(command).decode(),
                 ),
             )
-    session.checkpoint("after_gemini_retry_authorization", retry_id)
+    registration.checkpoint("after_gemini_retry_authorization", retry_id)
 
     def inputs() -> Iterator[tuple[GeminiBatchRetryCandidateV1, int]]:
         for candidate in candidates:
-            session.budget.read_ready()
+            registration.check()
             yield candidate, _original(repository, run_id, candidate).row_bytes
 
     count = 0
-    for index, group in enumerate(
-        partition_retry_inputs(inputs(), manifest.batch_context.limits)
-    ):
-        _register_shard(session, command, index, group)
+
+    def groups() -> Iterator[tuple[GeminiBatchRetryCandidateV1, ...]]:
+        if command.managed_approval_sha256 is None:
+            yield from partition_retry_inputs(inputs(), manifest.batch_context.limits)
+            return
+
+        # A subset of one sealed original partition retains its request, byte
+        # and input-token envelope. Do not merge originals into a larger job.
+        def original_shard(candidate: GeminiBatchRetryCandidateV1) -> str:
+            registration.check()
+            return _original(repository, run_id, candidate).shard_id
+
+        for _, same_original in groupby(candidates, original_shard):
+            yield tuple(same_original)
+
+    for index, group in enumerate(groups()):
+        _register_shard(registration, command, index, group)
         count += 1
     fact(
         repository,
         run_id,
-        session.token,
+        registration.token,
         "cursor",
         RETRY_READY + plan_sha,
         GeminiRetryReadyV1(
             plan_sha256=plan_sha, jobs=count, members=command.member_count
         ),
-        settle=session.budget.read_ready,
+        settle=registration.check,
     )
 
 
 def _register_shard(
-    session: BatchSession,
+    registration: _Registration,
     command: GeminiRetryPlanV1,
     offset: int,
     candidates: tuple[GeminiBatchRetryCandidateV1, ...],
 ) -> None:
-    repository, run_id, prepared = session.repository, session.run_id, session.prepared
-    assert prepared is not None
+    repository, prepared = registration.repository, registration.prepared
+    manifest = registration.manifest
+    run_id = manifest.run_id
     shard_id = _shard_id(run_id, command.retry_id, offset)
     plan_sha = bytes_digest(canonical_bytes(command))
     candidate_shas = tuple(
@@ -295,10 +427,14 @@ def _register_shard(
         (run_id,),
     ).fetchone()[0]
     members: list[tuple[BatchMemberV1, AttemptRecord, tuple[str, ...]]] = []
-    with TemporaryFile("w+b", buffering=0) as spool:
+    with TemporaryFile(
+        "w+b",
+        buffering=0,
+        dir=repository.root if command.managed_approval_sha256 is not None else None,
+    ) as spool:
         digest = sha256()
         for index, candidate in enumerate(candidates):
-            session.budget.read_ready()
+            registration.check()
             parent = _original(repository, run_id, candidate)
             if (
                 repository.get_attempt_for_request(
@@ -361,32 +497,52 @@ def _register_shard(
                 )
             )
         size = spool.tell()
-        if size > session.manifest.batch_context.limits.max_input_bytes:
+        if size > manifest.batch_context.limits.max_input_bytes:
             raise IntegrityError("Gemini retry exceeds the sealed job byte limit")
         spool.seek(0)
-        source = (
-            session.store.put_stream(
+        media = "application/x-ndjson"
+        if manifest.capture != "full":
+            source = ArtifactStore.hash_only(digest.hexdigest(), size, media)
+        elif isinstance(repository, AuthorityRepository):
+            source = repository.stage_batch_retry_content(
+                run_id,
                 iter(lambda: spool.read(65_536), b""),
-                "application/x-ndjson",
+                media,
+                size,
+                owner_token=registration.token,
+            )
+        else:
+            source = ArtifactStore(
+                repository.run_directory(run_id), create=False
+            ).put_stream(
+                iter(lambda: spool.read(65_536), b""),
+                media,
                 expected_length=size,
                 expected_sha256=digest.hexdigest(),
             )
-            if session.manifest.capture == "full"
-            else session.store.hash_only(
-                digest.hexdigest(), size, "application/x-ndjson"
+        if source.sha256 != digest.hexdigest():
+            raise IntegrityError("Gemini retry spool changed before sealing")
+    size_evidence = (
+        {
+            "estimated_input_tokens": sum(
+                padded_input_tokens(member.row_bytes) for member, _, _ in members
             )
-        )
-    shard = shard_model(session.manifest.batch_context).model_validate(
+        }
+        if command.managed_approval_sha256 is not None
+        else {}
+    )
+    shard = shard_model(manifest.batch_context).model_validate(
         dict(
             run_id=run_id,
             shard_id=shard_id,
             ordinal=ordinal,
             member_count=len(members),
             membership_sha256=shard_membership_digest(
-                session.manifest, [member for member, _, _ in members]
+                manifest, [member for member, _, _ in members]
             ),
             input=source,
-            context=session.manifest.batch_context,
+            context=manifest.batch_context,
+            **size_evidence,
         )
     )
     shard_artifact = put(repository, run_id, shard)
@@ -398,16 +554,19 @@ def _register_shard(
         candidate_sha256=candidate_shas,
     )
     proof = put(repository, run_id, binding)
-    with repository.execution_transaction(run_id, session.token):
+    with repository.execution_transaction(run_id, registration.token):
         for artifact in (source, shard_artifact, proof):
             register(repository, run_id, artifact)
+        if command.managed_approval_sha256 is not None:
+            for candidate in candidates:
+                register(repository, run_id, put(repository, run_id, candidate))
         repository.connection.execute(
             "INSERT INTO batches(run_id,batch_uid,state,provider,mode,membership_sha256,created_at) "
             "VALUES (?,?,'prepared',?,'batch_native',?,?)",
             (
                 run_id,
                 shard_id,
-                session.manifest.generation.provider,
+                manifest.generation.provider,
                 shard.membership_sha256,
                 utc_now(),
             ),
@@ -423,7 +582,7 @@ def _register_shard(
             ),
         )
         for index, (member, attempt, tasks) in enumerate(members):
-            session.budget.read_ready()
+            registration.check()
             repository.create_attempt(attempt, tasks)
             artifact = put(repository, run_id, member)
             register(repository, run_id, artifact)
@@ -453,7 +612,7 @@ def _register_shard(
                 canonical_bytes(binding).decode(),
             ),
         )
-    session.checkpoint("after_gemini_retry_shard", shard_id)
+    registration.checkpoint("after_gemini_retry_shard", shard_id)
 
 
 def retry_shards(
@@ -578,3 +737,136 @@ def dispatch_shards(
             through=manifest.batch_shard_count - 1,
             bounded_reads=True,
         )
+
+
+def require_managed_retry_partition(
+    repository: AuthorityRepository,
+    approval: ManagedBatchApprovalV1,
+    shard: BatchShardV1,
+    *,
+    check: Callable[[], None],
+) -> None:
+    """Revalidate the checked partition and its original member evidence before forwarding."""
+    run_id = approval.run_id
+    proof = latest(
+        repository,
+        run_id,
+        "cursor",
+        RETRY_SHARD + shard.shard_id,
+        GeminiRetryShardV1,
+        require_retained=True,
+    )
+    if (
+        proof is None
+        or (proof.shard_id, proof.shard_sha256)
+        != (shard.shard_id, bytes_digest(canonical_bytes(shard)))
+        or len(proof.candidate_sha256) != shard.member_count
+    ):
+        raise IntegrityError("Gemini retry lacks its exact checked partition")
+    command = GeminiRetryPlanV1.model_validate_json(
+        read_registered_metadata(repository, run_id, proof.plan_sha256)
+    )
+    ready = latest(
+        repository,
+        run_id,
+        "cursor",
+        RETRY_READY + proof.plan_sha256,
+        GeminiRetryReadyV1,
+        require_retained=True,
+    )
+    if (
+        command.run_id != run_id
+        or command.backend != "developer"
+        or command.manifest_sha256 != approval.manifest_sha256
+        or command.managed_approval_sha256 != bytes_digest(canonical_bytes(approval))
+        or ready is None
+        or ready.plan_sha256 != proof.plan_sha256
+        or ready.members != command.member_count
+        or proof.command_ordinal >= ready.jobs
+        or _shard_id(run_id, command.retry_id, proof.command_ordinal) != shard.shard_id
+    ):
+        raise IntegrityError("Gemini retry lacks its original checked authority")
+    from judgmentllm.execution.native_batch import members_for_manifest
+
+    members = tuple(members_for_manifest(repository, run_id, shard.shard_id))
+    if len(members) != shard.member_count:
+        raise IntegrityError(
+            "Gemini retry membership differs from its checked partition"
+        )
+    for member, digest in zip(members, proof.candidate_sha256, strict=True):
+        check()
+        candidate = GeminiBatchRetryCandidateV1.model_validate_json(
+            read_registered_metadata(repository, run_id, digest)
+        )
+        if command.automatic and candidate.code != 14:
+            raise IntegrityError(
+                "Gemini automatic retry lacks an eligible member outcome."
+            )
+        original = _original(repository, run_id, candidate)
+        attempt = repository.get_attempt(run_id, member.attempt_id)
+        if (
+            member.request_uid != original.request_uid
+            or member.parent_receipt_sha256 != candidate.original_member_receipt_sha256
+            or member.membership_sha256 != original.membership_sha256
+            or member.payload != original.payload
+            or attempt.attempt_number != 2
+            or attempt.authorization_id != command.retry_id
+        ):
+            raise IntegrityError(
+                "Gemini retry attempt differs from its checked selection"
+            )
+
+
+def managed_retry_plan(
+    repository: AuthorityRepository, run_id: str, retry_id: str | None = None
+) -> GeminiRetryPlanV1 | None:
+    """Locate the checked operation by selector identity, or the latest operation."""
+    if retry_id is None:
+        row = repository.connection.execute(
+            "SELECT entity_id FROM batch_facts WHERE run_id=? AND kind='cursor' "
+            "AND entity_id LIKE ? ORDER BY fact_seq DESC LIMIT 1",
+            (run_id, RETRY_PLAN + "%"),
+        ).fetchone()
+        if row is None:
+            return None
+        reference: str = row[0]
+    else:
+        reference = _plan_key(retry_id)
+    plan = latest(
+        repository,
+        run_id,
+        "cursor",
+        reference,
+        GeminiRetryPlanV1,
+        require_retained=True,
+    )
+    if plan is None:
+        return None
+    if (
+        plan.run_id != run_id
+        or plan.managed_approval_sha256 is None
+        or reference != _plan_key(plan.retry_id)
+        or plan.manifest_sha256 != repository.get_manifest(run_id).artifact.sha256
+    ):
+        raise IntegrityError("Gemini retry plan differs from its managed registration")
+    return plan
+
+
+def managed_retry_selector(
+    repository: AuthorityRepository, plan: GeminiRetryPlanV1
+) -> tuple[str, ...] | None:
+    selector = plan.submitted_selector
+    if selector is None:
+        return None
+    if repository.get_registered_artifact(plan.run_id, selector.sha256) != selector:
+        raise IntegrityError("Gemini retry lost its registered selector")
+    with repository.open_retained_artifact(
+        plan.run_id, selector, max_bytes=selector.byte_length
+    ) as reader:
+        # Original request UIDs are fixed-size canonical identifiers.
+        out = tuple(line.decode("utf-8").rstrip("\n") for line in reader)
+    if len(out) != plan.member_count or len(set(out)) != len(out):
+        raise IntegrityError(
+            "Gemini retry selector differs from its registered membership"
+        )
+    return out

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import secrets
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
@@ -48,7 +48,10 @@ from judgmentllm.execution._batch_processing import (
     reserve_processing,
     unresolved_provider_pressure,
 )
-from judgmentllm.execution._managed_anthropic_retry import drive_managed_anthropic_retry
+from judgmentllm.execution._managed_anthropic_retry import (
+    _predecessor_settled,
+    drive_managed_anthropic_retry,
+)
 from judgmentllm.execution._managed_anthropic_sources import (
     collect_anthropic_original,
     publish_anthropic_diagnostic,
@@ -63,10 +66,17 @@ from judgmentllm.execution.anthropic_batch import (
     _CreateBinding,
     _fixture_create,
     _ordinary_sender,
+    _read_retry_creates,
     collector_eof_event,
     ordinary_batch_scope,
 )
-from judgmentllm.execution.anthropic_batch_retry import RetryCommand, read_plan
+from judgmentllm.execution.anthropic_batch_retry import (
+    RetryCommand,
+    inspect,
+    read_plan,
+    read_plans,
+)
+from judgmentllm.execution.managed_batch_exports import export_managed_batch_audit
 from judgmentllm.execution.native_batch import (
     Fault,
     InvocationBudget,
@@ -99,6 +109,7 @@ from judgmentllm.persistence.native_batch import (
     register,
     stopped,
 )
+from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _load_manifest, _reopen_prepared_run
 from judgmentllm.preparation.batch import (
     encode_row,
@@ -647,6 +658,16 @@ async def _drive_waves(
                 "Collect and verify all original Anthropic Batch jobs before retrying",
             )
         if candidate is None and action != "submit":
+            automatic = None
+            if (
+                retry_command is None
+                and partition.original_admission == "provider_capacity"
+                and manifest.execution.automatic_retry
+                and (action == "resume" or budget.advances_original_waves)
+            ):
+                automatic = _automatic_retry_command(
+                    owner, manifest, budget, seal, jobs, scope, account, adapter
+                )
             child = await drive_managed_anthropic_retry(
                 action,
                 owner,
@@ -657,7 +678,7 @@ async def _drive_waves(
                 scope,
                 account,
                 approval,
-                retry_command,
+                retry_command or automatic,
                 fault,
             )
             if retry_command is not None:
@@ -876,6 +897,71 @@ def _available_wave_release(
     if claim is not None:
         raise IntegrityError("Managed Anthropic wave lost its claimed release.")
     return None, None
+
+
+def _automatic_retry_command(
+    owner: ManagedExecutor,
+    manifest: ExecutableRunManifestV14,
+    budget: InvocationBudget,
+    seal: str,
+    originals: Sequence[OriginalJob],
+    scope: OrdinaryBatchScope,
+    account: BatchCredentialSenderV1,
+    adapter: AnthropicBatchAdapter,
+) -> RetryCommand | None:
+    run = owner.run_id
+    retry_id = stable_id("anthropic-batch-automatic-retry-v1", run)
+    bundle_id = None
+    with owner.repository(read_only=True) as repository:
+        if stopped(repository, run) or any(
+            _wave_release(repository, seal, job) is None for job in originals
+        ):
+            return None
+        plans = read_plans(repository, run)
+        for plan in plans:
+            if plan.command.retry_id == retry_id:
+                if not plan.command.automatic:
+                    raise IntegrityError(
+                        "Anthropic automatic retry identity conflicts with an explicit selection."
+                    )
+                return plan.command
+        for plan in plans:
+            previous = _read_retry_creates(
+                repository, plan, account, scope, adapter, seal
+            )
+            if any(
+                create is None
+                or create.receipt is None
+                or not _predecessor_settled(repository, seal, shard, create.receipt)
+                for shard, create in zip(plan.shards, previous, strict=True)
+            ):
+                return None
+            bundle_id = plan.command.bundle_id
+    budget.remaining()
+    if bundle_id is None:
+        bundle_id = export_managed_batch_audit(
+            run, owner.root, bundle_id=None
+        ).manifest.bundle_id
+    with owner.repository(read_only=True) as repository:
+        selection, _ = inspect(
+            repository, manifest, root=owner.root, scratch=None, bundle_id=bundle_id
+        )
+        selected = tuple(
+            sorted(
+                row.request_uid
+                for row in selection.requests
+                if row.reason == "verified_expiration"
+            )
+        )
+        if not selected:
+            return None
+    return RetryCommand(
+        retry_id=retry_id,
+        bundle_id=bundle_id,
+        request_uids=selected,
+        create_proof_sha256=selection.create_proof_sha256,
+        automatic=True,
+    )
 
 
 def _wave_release(

@@ -430,24 +430,21 @@ def retry_create_receipts(
     *,
     projected_only: bool = False,
 ) -> tuple[AnthropicBatchCreateReceiptV1, ...]:
-    plan = _ordinary_retry_plan(repository, manifest)
-    if plan is None:
+    from judgmentllm.execution.anthropic_batch_retry import read_plans
+
+    if _ordinary_retry_plan(repository, manifest) is None:
         return ()
     account = _account(repository, manifest.run_id)
     scope = ordinary_batch_scope(manifest)
     if account is None or scope is None:
         raise IntegrityError("Anthropic Batch retry lacks its original wave account")
-    creates = _read_retry_creates(
-        repository,
-        plan,
-        account,
-        scope,
-        AnthropicBatchAdapter(manifest.batch_context),
-        seal,
-    )
+    adapter = AnthropicBatchAdapter(manifest.batch_context)
     return tuple(
         create.receipt
-        for create in creates
+        for plan in read_plans(repository, manifest.run_id)
+        for create in _read_retry_creates(
+            repository, plan, account, scope, adapter, seal
+        )
         if create is not None
         and create.receipt is not None
         and (not projected_only or create.projected)
@@ -460,7 +457,7 @@ def wave_create_receipts_at_cut(
     seal: str,
     *,
     event_cut: int,
-    plan: RetryAuthorizationPlan | None,
+    plans: tuple[RetryAuthorizationPlan, ...],
 ) -> dict[str, AnthropicBatchCreateReceiptV1]:
     """Reopen the committed original and retry bindings acknowledged at the cut."""
     run_id = manifest.run_id
@@ -474,7 +471,8 @@ def wave_create_receipts_at_cut(
         (run_id, event_cut),
     ).fetchall()
     originals = manifest.batch_shard_count
-    retry_count = len(plan.shards) if plan is not None else 0
+    children = tuple((plan, shard) for plan in plans for shard in plan.shards)
+    retry_count = len(children)
     if len(acknowledgments) > originals + retry_count or [
         row[0] for row in acknowledgments
     ] != list(range(len(acknowledgments))):
@@ -498,9 +496,8 @@ def wave_create_receipts_at_cut(
         adapter,
         acknowledged_events=tuple(row[3] for row in acknowledgments[:originals]),
     )
-    if (
-        plan is not None
-        and tuple(job.acceptance(seal) for job in jobs) != plan.originals
+    if plans and any(
+        tuple(job.acceptance(seal) for job in jobs) != plan.originals for plan in plans
     ):
         raise IntegrityError(
             "Anthropic Batch retry authorization differs from the original creates"
@@ -517,8 +514,7 @@ def wave_create_receipts_at_cut(
             )
         receipts[job.shard.shard_id] = job.receipt
     for index, row in enumerate(acknowledgments[originals:]):
-        assert plan is not None
-        shard = plan.shards[index]
+        plan, shard = children[index]
         create = _read_retry_create(
             repository,
             plan,

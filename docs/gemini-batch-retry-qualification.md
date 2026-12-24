@@ -1,7 +1,9 @@
 # Qualifying selected-member Gemini Batch retries
 
-Gemini Developer and Vertex AI have independent production gates. Both remain
-unqualified. This campaign collects authentic evidence for one backend, model,
+Gemini Developer and Vertex AI have independent live qualification gates.
+New ordinary managed Developer runs can use the saved-run retry contract.
+Authentic selected-member replay remains unverified. This campaign collects
+authentic evidence for one backend, model,
 regional route where applicable, terminal-state class, and failure code at a
 time. It uses synthetic text only.
 

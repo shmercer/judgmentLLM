@@ -12,14 +12,15 @@ options(rubricllm.backend = console, pairwisellm.backend = console)
 
 direct <- package == "rubricLLM"
 limited <- file.exists("explicit-capacity")
+retry_case <- file.exists("native-batch-retry")
 study_scale <- file.exists("study-scale")
 benchmark <- file.exists("benchmark-requests")
 members <- if (benchmark) {
   scan("benchmark-requests", integer(), quiet = TRUE)
 } else if (study_scale) 10001L else 3L
-jobs_expected <- if (benchmark) scan("benchmark-jobs", integer(), quiet = TRUE) else 3L
+jobs_expected <- if (benchmark) scan("benchmark-jobs", integer(), quiet = TRUE) else if (retry_case) 1L else 3L
 capture <- if (benchmark) readLines("benchmark-capture", warn = FALSE) else "full"
-job_limit <- if (!study_scale) 1L
+job_limit <- if (retry_case) 3L else if (!study_scale) 1L
 capacity <- if (limited) list(basis = "total", amount = 2L)
 initial_jobs <- if (limited) 2L else jobs_expected
 store <- "batch-store"
@@ -44,7 +45,8 @@ create_run <- function() {
       execution = execution_spec("batch_native", grouping = "grouped",
                                  explanations = FALSE, cache_policy = "off"),
       prompt = prompt_spec(structured_output = "native", native_mechanism = route[[3L]]))
-    run <- prepare_scoring_batch(spec, store, max_job_requests = job_limit, batch_capacity = capacity)
+    run <- prepare_scoring_batch(spec, store, max_job_requests = job_limit, batch_capacity = capacity,
+                                 automatic_retry = retry_case)
     return(list(reference = store, seal = run$batch$manifest_sha256))
   }
   criteria <- data.frame(trait_id = "02", name = "Support", description = "Prefer a specific reason.")
@@ -66,7 +68,7 @@ create_run <- function() {
     generation = pairwise_generation(max_output_tokens = 500L),
     prompt = pairwise_prompt(structured_output = "native", native_mechanism = route[[3L]]))
   run <- prepare_pairwise_batch(spec, pairs, "park", store, max_job_requests = job_limit,
-                                batch_capacity = capacity, progress = FALSE)
+                                batch_capacity = capacity, progress = FALSE, automatic_retry = retry_case)
   list(reference = run$reference, pairs = pairs, seal = run$reference$source_manifest_sha256)
 }
 
@@ -103,6 +105,77 @@ collect <- function(saved, advance = FALSE, final = FALSE, seconds = NULL) {
   result <- collect_pairwise_batch(saved$reference, advance_waves = advance, progress = FALSE,
                                    wait_seconds = wait, poll_interval_seconds = 0.5)
   result$result_cut
+}
+
+if (retry_case) {
+  retry <- function(saved, ids = NULL, ...) {
+    if (direct) retry_scoring_batch(saved$reference, item_ids = ids, progress = FALSE, ...)
+    else retry_pairwise_batch(saved$reference, pair_uids = ids, progress = FALSE, ...)
+  }
+  group_ids <- function(group) unlist(if (direct) group$item_ids else group$pair_uids)
+  if (phase == "prepare") {
+    saved <- create_run()
+    saveRDS(saved, "saved-run.rds")
+    check_status(saved, 0L, members)
+  } else {
+    saved <- readRDS("saved-run.rds")
+    if (phase == "original") {
+      if (direct) submit_scoring_batch(saved$reference)
+      else submit_pairwise_batch(saved$reference, progress = FALSE)
+      cut <- collect(saved, final = TRUE, seconds = 12)
+      stopifnot(!is.null(cut))
+      saveRDS(cut, "original-cut.rds")
+    } else if (phase == "inspect") {
+      first <- retry(saved, inspect = TRUE, page_size = 1L)
+      second <- retry(saved, inspect = TRUE, cursor = first$next_cursor)
+      stopifnot(first$automatic_retry, first$total$physical_requests == 3L,
+                first$total$scientific_units == 3L,
+                first$eligible_explicit$physical_requests == 2L,
+                first$eligible_automatic$physical_requests == 0L,
+                length(first$groups) == 1L, length(second$groups) == 1L,
+                is.null(second$next_cursor))
+      saveRDS(list(group_ids(first$groups[[1L]]), group_ids(second$groups[[1L]])),
+              "selectors.rds")
+    } else if (phase == "retry") {
+      selections <- readRDS("selectors.rds")
+      retry(saved, selections[[1L]])
+      first <- collect(saved, final = TRUE, seconds = 12)
+      stopifnot(!is.null(first))
+      retry(saved, selections[[2L]], action = "new")
+      cumulative <- collect(saved, final = TRUE, seconds = 12)
+      stopifnot(!is.null(cumulative))
+      saveRDS(cumulative, "cumulative-cut.rds")
+    } else if (phase == "reopen") {
+      selections <- readRDS("selectors.rds")
+      first <- retry(saved, selections[[1L]])$data$retry_operation
+      second <- retry(saved, action = "outcome")$data$retry_operation
+      stopifnot(first$disposition == "settled", second$disposition == "settled",
+                first$operation_id != second$operation_id,
+                first$settled_requests == 1L, second$settled_requests == 1L)
+      cumulative <- readRDS("cumulative-cut.rds")
+      original <- readRDS("original-cut.rds")
+      if (direct) {
+        before <- scoring_batch_provenance(saved$reference, bundle_id = original)
+        after <- scoring_batch_provenance(saved$reference, bundle_id = cumulative,
+                                          include_retries = TRUE)
+        usage <- scoring_batch_usage(saved$reference, include_retries = TRUE)
+        stopifnot(sum(before$results$status == "complete") == 2L,
+                  sum(after$results$status == "complete") == 6L)
+      } else {
+        before <- import_pairwise_batch_results(
+          saved$pairs, reference = saved$reference, result_cut = original)
+        after <- import_pairwise_batch_results(
+          saved$pairs, reference = saved$reference, result_cut = cumulative)
+        usage <- pairwise_request_usage(after)
+        stopifnot(sum(before$scientific$status == "accepted") == 1L,
+                  all(after$scientific$status == "accepted"),
+                  identical(after$scientific$pair_uid, saved$pairs$pair_uid))
+      }
+      stopifnot(nrow(usage) == 5L, !anyDuplicated(usage$attempt_id))
+    } else stop("Unknown installed native Batch retry phase.")
+  }
+  cat("Verified installed native Batch retry", package, provider, phase, "\n")
+  quit(save = "no")
 }
 
 if (phase == "prepare") {

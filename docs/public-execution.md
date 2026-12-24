@@ -77,8 +77,10 @@ Provider model and schema documentation and exact-wire fixtures establish the
 candidate capability basis. Accepted study qualification requires independent
 review of actual installed public R results. Record accepted evidence in the study ledger. Acceptance of an unchanged scope
 keeps the original documented capability digest so the same run can reopen. Older reviewed scopes, including explicit service and account scopes and
-historical preparation identities, retain their original checks. Experimental
-cache qualification and Gemini selected-member retry retain their separate gates.
+historical preparation identities, retain their original checks. New managed Batch runs can opt in to verified automatic retries. Explicit
+retry and the opt-in share one additional physical attempt per original.
+Experimental cache routes and authentic replay have separate qualification.
+[Saved-run retry](native-batch.md#saved-run-retry)
 
 The first Pop!_OS ordinary native cases passed independent evidence review
 through both installed public R packages. [Accepted case scope and receipts](study-handoff/package-g-pop-native-evidence.md)
@@ -152,7 +154,7 @@ streams the requested versioned progress frames on stderr.
 | Generic OpenAI generative Batch V13 | Supported Responses and Chat Completions configurations already expose public submit and eligible resume. The uploaded bytes, original job and result-source roles govern recovery. Explicit-cache Batch remote controls remain unsupported. |
 | Historical sealed OpenAI Responses study Batch V13 | The direct-rubric environment and keyring runners retain their one-job approvals. Comparative first submission on this historical route requires its keyring runner and a trusted budget issuer. Comparative collection remains receipt-backed and uses the original credential binding. |
 | Earlier Anthropic Messages Batch V14 scopes | Ordinary submit and original-job collection cover the [single-member Haiku 5.5 rubric scope](native-batch.md#ordinary-haiku-submission-and-collection) and the [bounded Sonnet 5.5 direct rubric scope](native-batch.md#ordinary-sonnet-submission-and-collection). The historical study fixture retains its original admission, credential binding and receipts. A lost create acknowledgment without an authoritative receipt stays unresolved. |
-| Historical Gemini Developer generative Batch V15/V16 seals | V15 covers offline preparation. V16 has a keyring approval path for eligible rubric runs and offline comparative preparation. Remote cancellation and scientific retry are unavailable on these historical seals. Managed Gemini Developer selected-member retry retains its separate qualification gate. |
+| Historical Gemini Developer generative Batch V15/V16 seals | V15 covers offline preparation. V16 has a keyring approval path for eligible rubric runs and offline comparative preparation. Remote cancellation and scientific retry are unavailable on these historical seals. New managed Developer retry uses the versioned saved-run contract. |
 | Vertex native Batch and Decisions native Batch | No public execution route. A live adapter or a preparation fixture supplies no Batch capability. |
 
 Recovery continues from the original durable attempts and receipts. A

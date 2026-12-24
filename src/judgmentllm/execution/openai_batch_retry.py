@@ -691,6 +691,7 @@ def select_managed_openai_batch_retry(
     bundle_id: str,
     request_uids: Sequence[str] | None,
     operation_id: str | None = None,
+    visit: Callable[[Repository, OpenAIBatchRetryRequest], None] | None = None,
 ) -> OpenAIBatchRetrySelection:
     seal = repository.get_run(run_id).manifest_sha256
     if seal is None:
@@ -720,6 +721,7 @@ def select_managed_openai_batch_retry(
         audit,
         selected if request_uids is not None else None,
         operation_id,
+        visit=visit,
     )
 
 
@@ -729,6 +731,8 @@ def _select_audit(
     audit: BatchAuditManifestV2,
     selected: set[str] | None,
     operation_id: str | None,
+    *,
+    visit: Callable[[Repository, OpenAIBatchRetryRequest], None] | None = None,
 ) -> OpenAIBatchRetrySelection:
     run_id, bundle_id = audit.run_id, audit.bundle_id
     jobs = {
@@ -755,6 +759,7 @@ def _select_audit(
     is_stopped = _has_stop_command(repository, run_id)
     verified_sources: dict[str, str | None] = {}
     requests: list[OpenAIBatchRetryRequest] = []
+    seen: set[str] = set()
     for member in _companion_rows(artifacts, audit, "members", BatchMemberProvenanceV1):
         original = member.preparation
         if original.parent_receipt_sha256 is not None or (
@@ -781,25 +786,26 @@ def _select_audit(
                 and member.evidence.source_id == verified_sources[original.shard_id]
                 else "original_job_or_sources_unverified"
             )
-        requests.append(
-            OpenAIBatchRetryRequest(
-                request_uid=original.request_uid,
-                task_ids=tasks,
-                original_attempt_id=original.attempt_id,
-                member_key=original.member_key,
-                shard_id=original.shard_id,
-                submission_id=job.submission_id,
-                reason=reason,
-                failure_category=category,
-            )
+        row = OpenAIBatchRetryRequest(
+            request_uid=original.request_uid,
+            task_ids=tasks,
+            original_attempt_id=original.attempt_id,
+            member_key=original.member_key,
+            shard_id=original.shard_id,
+            submission_id=job.submission_id,
+            reason=reason,
+            failure_category=category,
         )
-    if selected is not None and len(requests) != len(selected):
+        if row.request_uid in seen:
+            raise IntegrityError("Retry inspection found a duplicate original request.")
+        seen.add(row.request_uid)
+        if visit is None:
+            requests.append(row)
+        else:
+            visit(repository, row)
+    if selected is not None and seen != selected:
         raise ValueError(
             "retry inspection selection contains a request outside the named audit"
-        )
-    if len({row.request_uid for row in requests}) != len(requests):
-        raise IntegrityError(
-            "retry inspection found duplicate original physical requests"
         )
     return OpenAIBatchRetrySelection(
         run_id=run_id,

@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx2
 import pytest
@@ -31,6 +31,7 @@ from judgmentllm.native_batch import (
     export_batch_provenance,
     get_batch_status,
     inspect_anthropic_batch_retry,
+    managed_batch_retry,
     prepare_batch,
     resume_batch,
     retry_anthropic_batch,
@@ -866,3 +867,112 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
         assert {json.loads(row[0])["provider_result"] for row in receipts} == (
             {"succeeded", "expired"} if expire else {"succeeded"}
         )
+
+
+@pytest.mark.parametrize("automatic_retry", [False, True])
+def test_managed_anthropic_retry_disjoint_eligibility_and_saved_auto_policy(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    automatic_retry: bool,
+) -> None:
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    config = write_case(private_directory / "inputs", capture="full", count=2)
+    spec = json.loads(config.read_bytes())
+    spec["model"] = "claude-haiku-5-5"
+    spec["generation"] = {"max_output_tokens": 1024}
+    spec["prompt"].update(
+        structured_output="native",
+        native_mechanism="anthropic.messages.output_config.format",
+    )
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    ledger = Service(private_directory / "provider.sqlite")
+    ledger.set("first_result", "server_error")
+    ledger.set("expire_original_positions", [1])
+    original = AnthropicBatchAdapter.__init__
+
+    def initialize(
+        self: AnthropicBatchAdapter, context: AnthropicBatchContextV1, **kwargs: Any
+    ) -> None:
+        kwargs["fixture_transport"] = httpx2.MockTransport(ledger.request)
+        original(self, context, **kwargs)
+
+    monkeypatch.setattr(AnthropicBatchAdapter, "__init__", initialize)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
+    run = "disjoint"
+    store = catalog.root
+    with installed(ledger, admit_legacy=False):
+        prepare_batch(
+            config,
+            run_id=run,
+            automatic_retry=automatic_retry,
+            job_size=BatchJobSizeV1(max_requests=2, max_input_bytes=65536),
+            store=store,
+        )
+        submit_batch(run, store=store)
+        collect_batch(run, store=store)
+        assert ledger.events().count(("POST", "/v1/messages/batches")) == 1
+        report = managed_batch_retry(run, inspect=True, store=store)
+        from judgmentllm.execution.anthropic_batch_retry import (
+            AnthropicBatchRetrySelectionV1,
+        )
+
+        assert isinstance(report, AnthropicBatchRetrySelectionV1)
+        from judgmentllm.execution.native_retry_inspection import (
+            inspect_managed_retry_page,
+        )
+
+        page = inspect_managed_retry_page(run, catalog.root, page_size=1, cursor=None)
+        assert page.eligible_explicit.physical_requests == 2
+        assert page.eligible_automatic.physical_requests == 1
+        assert len(page.requests) == 1 and page.next_cursor is not None
+
+        cut = report.bundle_id
+        (expired,) = [
+            row for row in report.requests if row.reason == "verified_expiration"
+        ]
+        (server,) = [
+            row for row in report.requests if row.reason == "verified_server_error"
+        ]
+        resume_batch(run, store=store)
+        assert (
+            ledger.events().count(("POST", "/v1/messages/batches"))
+            == 1 + automatic_retry
+        )
+
+        def retry(member: str, action: Literal["retry", "new"] = "retry"):
+            return managed_batch_retry(
+                run, action=action, request_uids=(member,), store=store
+            )
+
+        if not automatic_retry:
+            retry(expired.request_uid)
+            with pytest.raises(LifecycleError, match="active Anthropic Batch retry"):
+                retry(server.request_uid, "new")
+        collect_batch(run, store=store)
+        retry(server.request_uid, "new" if not automatic_retry else "retry")
+        collect_batch(run, store=store)
+        with monkeypatch.context() as offline:
+            offline.delenv("ANTHROPIC_API_KEY", raising=False)
+            from judgmentllm.batch_models import BatchRunStatusV1
+
+            reopened = retry(server.request_uid)
+            assert isinstance(reopened, BatchRunStatusV1)
+            assert reopened.retry_operation is not None
+            assert reopened.retry_operation.disposition == "settled"
+            assert reopened.retry_operation.authorized_requests == 1
+            if not automatic_retry:
+                first = retry(expired.request_uid)
+                assert isinstance(first, BatchRunStatusV1)
+                assert first.retry_operation is not None
+                assert (
+                    first.retry_operation.operation_id
+                    != reopened.retry_operation.operation_id
+                )
+        assert ledger.events().count(("POST", "/v1/messages/batches")) == 3
+        cumulative = export_batch_provenance(run, store=store)
+        assert cumulative.manifest.bundle_id != cut
+    with authority_repository(catalog, read_only=True) as repository:
+        results = tuple(repository.iter_results(run))
+        assert len(results) == 4 * 2
+        assert sum(row.status == "complete" for row in results) == 4

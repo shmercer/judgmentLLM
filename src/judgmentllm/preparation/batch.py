@@ -1019,6 +1019,7 @@ def iter_verified_batch_shards(
             manifest,
             (
                 ExecutableRunManifestV13,
+                ExecutableRunManifestV14,
                 ExecutableRunManifestV20,
                 ExecutableRunManifestV21,
             ),
@@ -1031,23 +1032,6 @@ def iter_verified_batch_shards(
             "ON p.run_id=m.run_id AND p.shard_id=m.shard_id WHERE p.run_id=? AND p.ordinal<=?",
             (run_id, through),
         ).fetchone()[0]
-    if (
-        isinstance(manifest, ExecutableRunManifestV14)
-        and through is not None
-        and through >= manifest.batch_shard_count
-    ):
-        from judgmentllm.execution.anthropic_batch_retry import read_plan
-
-        plan = read_plan(repository, run_id)
-        if plan is not None:
-            if len(plan.request_uids) > manifest.batch_member_count:
-                raise IntegrityError("Anthropic Batch retry exceeds its member bound")
-            child_count = through + 1 - manifest.batch_shard_count
-            member_end = (
-                manifest.batch_member_count
-                + sum(shard.member_count for shard in plan.shards[:child_count])
-                - 1
-            )
     members = rows(
         repository,
         "batch_prepared_members",

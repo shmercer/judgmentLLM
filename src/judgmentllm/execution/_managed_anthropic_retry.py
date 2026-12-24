@@ -31,6 +31,7 @@ from judgmentllm.execution.anthropic_batch_retry import (
     inspect,
     prepare,
     read_plan,
+    read_plans,
     retry_references,
     verify_retry_members,
 )
@@ -77,8 +78,69 @@ async def drive_managed_anthropic_retry(
 
     run, seal = owner.run_id, prepared.manifest_sha256
     partition = manifest.ordinary_partition
+    concurrent = (
+        command is not None
+        and (command.concurrent_partitions or command.automatic)
+        and partition is not None
+        and partition.original_admission == "provider_capacity"
+    )
     with owner.repository(read_only=True) as repository:
-        plan = read_plan(repository, run)
+        disjoint = partition is not None and partition.envelope_version == 2
+        if (
+            command is not None
+            and command.automatic
+            and (
+                not manifest.execution.automatic_retry
+                or not disjoint
+                or partition is None
+                or partition.original_admission != "provider_capacity"
+                or command.request_uids is None
+            )
+        ):
+            raise IntegrityError(
+                "Anthropic automatic retry lacks its sealed expiry policy."
+            )
+        plans = read_plans(repository, run)
+        plan = (
+            next(
+                (
+                    saved
+                    for saved in plans
+                    if saved.command.retry_id == command.retry_id
+                ),
+                None,
+            )
+            if command is not None and disjoint
+            else plans[-1]
+            if plans
+            else None
+        )
+        if command is not None and disjoint and plan is None:
+            from judgmentllm.execution.native_retry_public import (
+                require_new_for_later_selection,
+            )
+
+            require_new_for_later_selection(
+                repository,
+                run,
+                has_explicit=any(not saved.command.automatic for saved in plans),
+            )
+            for saved in plans:
+                previous_creates = _read_retry_creates(
+                    repository, saved, account, scope, adapter, seal
+                )
+                if any(
+                    create is None
+                    or create.receipt is None
+                    or not _predecessor_settled(repository, seal, shard, create.receipt)
+                    for shard, create in zip(
+                        saved.shards, previous_creates, strict=True
+                    )
+                ):
+                    raise LifecycleError(
+                        "validation",
+                        "Resume the active Anthropic Batch retry selection first.",
+                    )
         if plan is None and command is None:
             return None
         if plan is not None and command is not None and plan.command != command:
@@ -163,7 +225,7 @@ async def drive_managed_anthropic_retry(
             return previous
         if command is None:
             return previous
-        if index:
+        if index and not concurrent:
             assert previous is not None
             with owner.repository(read_only=True) as repository:
                 if not _predecessor_settled(
@@ -186,6 +248,15 @@ async def drive_managed_anthropic_retry(
             expected_create_proof_sha256=command.create_proof_sha256,
             retry_id=command.retry_id,
         )
+        if command.automatic:
+            wanted_auto = set(command.request_uids or ())
+            if any(
+                row.request_uid in wanted_auto and row.reason != "verified_expiration"
+                for row in selection.requests
+            ):
+                raise IntegrityError(
+                    "Anthropic automatic retry requires verified member expiry."
+                )
         if saved is not None:
             wanted = set(saved.request_uids)
             eligible = tuple(
@@ -238,7 +309,7 @@ async def drive_managed_anthropic_retry(
     def bind(repository: AuthorityRepository, intent: BatchOperationIntentV1) -> None:
         if (
             intent.shard_id != shard.shard_id
-            or read_plan(repository, run) != registered
+            or read_plan(repository, run, registered.command.retry_id) != registered
         ):
             raise IntegrityError(
                 "Managed Anthropic retry authority changed before create"
@@ -250,10 +321,14 @@ async def drive_managed_anthropic_retry(
             shard,
             tuple(members_for_manifest(repository, run, shard.shard_id)),
         )
-        if index and (
-            previous is None
-            or not _predecessor_settled(
-                repository, seal, registered.shards[index - 1], previous
+        if (
+            index
+            and not concurrent
+            and (
+                previous is None
+                or not _predecessor_settled(
+                    repository, seal, registered.shards[index - 1], previous
+                )
             )
         ):
             raise IntegrityError("Managed Anthropic retry predecessor release changed")

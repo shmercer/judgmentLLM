@@ -89,6 +89,10 @@ class OpenAIBatchRetryCommand(EvidenceModel):
     retry_id: ID
     bundle_id: SHA256
     request_uids: tuple[ID, ...] | None
+    automatic: bool = Field(default=False, exclude_if=lambda value: not value)
+    concurrent_partitions: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 class OpenAIBatchRetryStatusV1(BatchRunStatusV1):
@@ -176,6 +180,10 @@ class RetryPreparation(EvidenceModel):
     source_manifest_sha256: SHA256
     audit_manifest_sha256: SHA256
     explicit_selection_sha256: SHA256 | None
+    automatic: bool = Field(default=False, exclude_if=lambda value: not value)
+    concurrent_partitions: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
     eligible_requests: int = Field(gt=0)
     first_ordinal: int = Field(ge=0)
     first_position: int = Field(ge=0)
@@ -197,6 +205,8 @@ class RegisteredRetryPreparation:
             retry_id=self.retry_id,
             bundle_id=self.preparation.bundle_id,
             request_uids=None,
+            automatic=self.preparation.automatic,
+            concurrent_partitions=self.preparation.concurrent_partitions,
         )
 
     @property
@@ -228,10 +238,14 @@ def matches_retry_command(
             command.retry_id,
             command.bundle_id,
             _selection_digest(command),
+            command.automatic,
+            command.concurrent_partitions,
         ) == (
             plan.retry_id,
             plan.preparation.bundle_id,
             plan.preparation.explicit_selection_sha256,
+            plan.preparation.automatic,
+            plan.preparation.concurrent_partitions,
         )
     return plan.command == command
 
@@ -1065,6 +1079,8 @@ def _begin_registration(
         source_manifest_sha256=selection.source_manifest_sha256,
         audit_manifest_sha256=selection.audit_manifest_sha256,
         explicit_selection_sha256=_selection_digest(command),
+        automatic=command.automatic,
+        concurrent_partitions=command.concurrent_partitions,
         eligible_requests=len(selection.candidates),
         first_ordinal=ordinal,
         first_position=position,

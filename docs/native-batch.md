@@ -2389,26 +2389,58 @@ jobs, and usage. Join by stable IDs such as `request_uid`, `attempt_id`, and
 rubricLLM and pairwiseLLM integrations can use the same wait and export commands
 with their chosen backend seal.
 
-`batch retry --inspect --bundle-id ID` reads candidates from a verified audit.
-Candidate codes are a keyed terminal `google.rpc.Status` INTERNAL (13) or
-UNAVAILABLE (14) after complete original source reconciliation. Production
-dispatch is gated independently for both backends. Developer's Batch API
-documents structured per-member errors. Vertex documents provider-managed
-resume and internal retries. The available records do not establish an
-eligible selected-subset replay for either surface.
-[Developer member results](https://ai.google.dev/gemini-api/docs/batch-api)
-· [Vertex resume](https://docs.cloud.google.com/gemini/platform/models/consumption-options/batch-inference/resume-job)
-· [Vertex retry strategy](https://docs.cloud.google.cn/gemini/platform/models/retry-strategy?hl=en)
+### Saved-run retry
 
-A qualification campaign needs separate paid-execution approval for each
-backend. Start with a small consented synthetic original containing a successful
-control and a naturally observed qualifying terminal member failure. Retain
-the accepted job, complete bound output, and original account identity. When
-that evidence exists, independently approve one explicit new attempt for
-only the failed member. Verify that the new job used the same request bytes
-and scientific IDs, and reconcile usage across the two attempts. Obtain Google
-clarification on Vertex's selected-subset use before enabling that route.
-[Campaign, registry proposal, and evidence template](gemini-batch-retry-qualification.md)
+New ordinary managed Responses, Messages and Gemini Developer Batch runs
+can authorize one extra physical attempt per original request. Automatic
+retry is off by default. Use `batch prepare --automatic-retry` to seal the
+opt-in. Explicit and automatic retry share the same allowance.
+
+| Saved route | Explicit eligibility | Automatic eligibility when opted in |
+| --- | --- | --- |
+| OpenAI Responses | Verified keyed member expiration | Verified keyed member expiration |
+| Anthropic Messages | Verified member expiration or typed eligible `server_error` | Verified member expiration |
+| Gemini Developer | Verified keyed terminal RPC status 13 or 14 | Verified keyed terminal RPC status 14 |
+
+The original source must have settled under the saved credential and job
+scope. Successful members, partially successful scientific groups and
+ambiguous or missing evidence are ineligible. An explicit research-ID
+selection must name every member of each affected physical request.
+
+```sh
+judgmentllm batch retry --run study --store runs --inspect --json
+judgmentllm batch retry --run study --store runs --item-id 001 --json
+judgmentllm batch retry --run study --store runs --action new --item-id 002 --json
+judgmentllm batch retry --run study --store runs --action resume --json
+judgmentllm batch retry --run study --store runs --action outcome --json
+judgmentllm batch result-cut --run study --store runs --scope cumulative --json
+```
+
+Use `--pair-uid` for comparative occurrences and `--item-id-file` or
+`--pair-uid-file` for a larger selection. A request UID selects its whole
+physical group. With no IDs, the first explicit selection includes every
+eligible request. Repeating an accepted selection recovers its own operation.
+Use `new` for a later disjoint selection after the active operation settles.
+Inspection and outcome lookup work without provider credentials. The
+inspection envelope includes original scientific and physical denominators
+and a cursor for the next page.
+
+Ordinary resume and `batch collect --wait --advance-waves` can advance an
+opted-in run. Ordinary collection settles accepted jobs. An uncertain upload,
+cache create or Batch create holds its original operation for reconciliation.
+Keep the original credential for any remote continuation. When Gemini cache
+is enabled, the retry must use the original sealed prefix and a verified
+run-owned generation with enough lifetime. A bound File with insufficient
+remaining lifetime awaits checked reconciliation.
+
+Use `--scope original` to reopen the original audit and `--scope cumulative`
+to reopen verified retry results. Older named-cut calls remain available.
+The current Gemini retry seal adds explicit authority at preparation.
+Existing G2 Gemini Developer seals continue to support original recovery and
+verified candidate inspection. They lack the retained proof of retry
+authority required to dispatch through this release. The Vertex retry gate
+is unchanged. Authentic provider replay requires separately authorized
+qualification. [Gemini qualification protocol](gemini-batch-retry-qualification.md)
 
 ## Historical Gemini Developer Batch preparation (V15–V19)
 

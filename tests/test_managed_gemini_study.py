@@ -10,7 +10,11 @@ import pytest
 from test_managed_decisions_cut import private_directory as private_directory
 
 from judgmentllm.batch_job_plan import BatchJobSizeV1
-from judgmentllm.batch_models import BatchControlOptionsV1, GeminiStudyOriginalJobV1
+from judgmentllm.batch_models import (
+    BatchControlOptionsV1,
+    BatchRunStatusV1,
+    GeminiStudyOriginalJobV1,
+)
 from judgmentllm.execution.batch_exports import BatchAuditReportV5
 from judgmentllm.lifecycle import export_run_provenance, export_run_results
 from judgmentllm.lifecycle_models import LifecycleError
@@ -19,6 +23,8 @@ from judgmentllm.native_batch import (
     export_batch_provenance,
     get_batch_status,
     inspect_gemini_batch_retry,
+    managed_batch_retry,
+    poll_batch,
     prepare_batch,
     resume_batch,
     retry_gemini_batch,
@@ -59,10 +65,13 @@ def _case(
     provider_capacity: bool = False,
     allowance: int | None = None,
     max_requests: int | None = None,
+    automatic_retry: bool = False,
+    count: int = 3,
+    max_input_bytes: int = 65536,
 ) -> tuple[Service, ManagedCatalog, StoreSeal]:
     config = write_case(
         private_directory,
-        count=3,
+        count=count,
         pairwise=comparative,
         capture="minimal" if comparative else "full",
     )
@@ -99,7 +108,7 @@ def _case(
     catalog.bootstrap()
     service.set("study_prepare", True)
     job_limit = max_requests or (1 if provider_capacity else 2)
-    service.set("shards", (3 + job_limit - 1) // job_limit)
+    service.set("shards", (count + job_limit - 1) // job_limit)
     service.set("hold_job", True, 1)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", CONFIGURED_KEY)
@@ -120,7 +129,10 @@ def _case(
         config,
         store=catalog.root,
         run_id=run,
-        job_size=BatchJobSizeV1(max_requests=job_limit, max_input_bytes=65536),
+        job_size=BatchJobSizeV1(
+            max_requests=job_limit, max_input_bytes=max_input_bytes
+        ),
+        automatic_retry=automatic_retry,
     )
     assert prepared.source_manifest_sha256 is not None
     kwargs: StoreSeal = {
@@ -590,3 +602,246 @@ def test_managed_gemini_terminal_no_file_releases_only_unused_capacity(
         assert calls.count("create") == calls.count("job") == 1
         assert "file" not in calls and "results" not in calls
         assert not service.calls(1)
+
+
+@pytest.mark.parametrize("comparative", [False, True])
+def test_managed_gemini_retries_verified_member_under_original_run(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, comparative: bool
+) -> None:
+    service, catalog, kwargs = _case(
+        private_directory,
+        monkeypatch,
+        comparative,
+        provider_capacity=True,
+        max_requests=2,
+    )
+    service.set("shards", 3)
+    service.set("study_failure_count", 1, 0)
+    service.set("hold_job", False, 1)
+    run = "001"
+
+    with installed(service, developer_wire=True, configured=True):
+        original = submit_batch(run, **kwargs)
+        assert original.batch.accepted_jobs == 2
+        resume_batch(run, **kwargs)
+        cut = export_batch_provenance(run, store=catalog.root).manifest.bundle_id
+        evidence = inspect_gemini_batch_retry(run, store=catalog.root, bundle_id=cut)
+        (candidate,) = evidence.candidates
+        assert evidence.dispatch_qualified
+
+        def retry(retry_id: str = "retry-one") -> None:
+            retry_gemini_batch(
+                run,
+                store=catalog.root,
+                bundle_id=cut,
+                retry_id=retry_id,
+                request_uids=(candidate.request_uid,),
+            )
+
+        with monkeypatch.context() as wrong:
+            wrong.setenv("GEMINI_API_KEY", "synthetic-wrong-Gemini-retry-key")
+            with pytest.raises(LifecycleError, match="credential"):
+                retry()
+        assert service.calls(2) == []
+        retry()
+        sent = service.calls(2)
+        assert sent == ["start", "finalize", "input", "create"]
+        retry()
+        assert service.calls(2) == sent
+        resume_batch(run, **kwargs)
+        assert service.calls(2).count("create") == 1
+        cumulative = export_batch_provenance(run, store=catalog.root)
+        assert cumulative.manifest.bundle_id != cut
+        assert not inspect_gemini_batch_retry(
+            run, store=catalog.root, bundle_id=cut
+        ).candidates
+        with pytest.raises(LifecycleError, match="no verified terminal"):
+            retry("retry-twice")
+        assert service.calls(2).count("create") == 1
+
+
+def test_installed_gemini_saved_run_retry_looks_up_selector_after_reopen(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_gemini_cache_batch import installed_cli
+
+    service, catalog, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True, max_requests=2
+    )
+    service.set("shards", 3)
+    service.set("study_failure_count", 1, 0)
+    service.set("hold_job", False, 1)
+    run = "001"
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        resume_batch(run, **kwargs)
+    args = ("batch", "retry", "--store", str(catalog.root), "--run", run)
+    inspected = installed_cli(private_directory, *args, "--inspect")
+    assert inspected["data"]["dispatch_qualified"]
+    assert inspected["data"]["total"]["physical_requests"] == 3
+    assert inspected["data"]["total"]["scientific_units"] == 3
+    assert inspected["data"]["eligible_explicit"]["physical_requests"] == 1
+    assert inspected["data"]["eligible_automatic"]["physical_requests"] == 0
+    original_cut_args = (
+        "batch",
+        "result-cut",
+        "--store",
+        str(catalog.root),
+        "--run",
+        run,
+    )
+    original = installed_cli(private_directory, *original_cut_args, "--scope=original")
+    (candidate,) = inspected["data"]["candidates"]
+    with catalog.snapshot_session() as session:
+        repository = AuthorityRepository(session)
+        item_ids = {
+            repository.get_task(run, task).item_id
+            for task in repository.request_task_ids(run, candidate["request_uid"])
+        }
+    (item_id,) = item_ids
+    assert item_id is not None
+    selected = (*args, "--item-id", item_id)
+    installed_cli(
+        private_directory,
+        *selected,
+        credential=("GEMINI_API_KEY", CONFIGURED_KEY),
+        expected=3,
+    )
+    assert service.calls(2) == ["start", "finalize", "input", "create"]
+    with installed(service, developer_wire=True, configured=True):
+        resume_batch(run, **kwargs)
+    before = service.calls(2)
+    installed_cli(private_directory, *selected)
+    outcome = installed_cli(private_directory, *args, "--action", "outcome")
+    assert outcome["data"]["retry_operation"]["disposition"] == "settled"
+    assert outcome["data"]["retry_operation"]["authorized_requests"] == 1
+    assert outcome["data"]["retry_operation"]["settled_requests"] == 1
+    cumulative = installed_cli(
+        private_directory, *original_cut_args, "--scope=cumulative"
+    )
+    assert cumulative["data"]["manifest"]["cut"]["member_receipt_count"] == 4
+    restored = installed_cli(private_directory, *original_cut_args, "--scope=original")
+    assert restored["data"]["manifest"] == original["data"]["manifest"]
+    assert service.calls(2) == before
+
+
+def test_installed_gemini_retry_holds_missing_create_acknowledgment(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_gemini_cache_batch import installed_cli
+
+    service, catalog, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True, max_requests=2
+    )
+    service.set("shards", 3)
+    service.set("study_failure_count", 1, 0)
+    service.set("hold_job", False, 1)
+    run = "001"
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        resume_batch(run, **kwargs)
+    args = ("batch", "retry", "--store", str(catalog.root), "--run", run)
+    service.set("configured_cut", "lost_create")
+    credential = ("GEMINI_API_KEY", CONFIGURED_KEY)
+    installed_cli(private_directory, *args, credential=credential, expected=73)
+    service.set("configured_cut", "none")
+    calls = service.calls(2)
+    assert calls == ["start", "finalize", "input", "create"]
+    outcome = installed_cli(private_directory, *args, "--action=outcome", expected=3)
+    assert outcome["data"]["retry_operation"]["disposition"] == "pending"
+    installed_cli(private_directory, *args, credential=credential, expected=3)
+    installed_cli(
+        private_directory, *args, "--action=resume", credential=credential, expected=3
+    )
+    assert service.calls(2) == calls
+
+
+@pytest.mark.parametrize(
+    ("automatic_retry", "code", "expected"),
+    [(False, 14, 0), (True, 13, 0), (True, 14, 1)],
+)
+def test_managed_gemini_automatic_retry_needs_saved_policy_and_advancing_action(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    automatic_retry: bool,
+    code: int,
+    expected: int,
+) -> None:
+    service, catalog, kwargs = _case(
+        private_directory,
+        monkeypatch,
+        False,
+        provider_capacity=True,
+        max_requests=2,
+        automatic_retry=automatic_retry,
+    )
+    service.set("shards", 3)
+    service.set("study_failure_count", 1, 0)
+    service.set("study_failure_code", code, 0)
+    service.set("hold_job", False, 1)
+    service.set("study_failure_count", 1, 2)
+    service.set("study_failure_code", 14, 2)
+    run = "001"
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        poll_batch(run, **kwargs)
+        collect_batch(run, **kwargs)
+        assert service.calls(2) == []
+        resume_batch(run, **kwargs)
+        assert service.calls(2).count("create") == expected
+        resume_batch(run, **kwargs)
+        resume_batch(run, **kwargs)
+        assert service.calls(2).count("create") == expected
+        status = get_batch_status(run, store=catalog.root)
+        assert status.batch.jobs == 2 + expected
+
+
+@pytest.mark.resource
+@pytest.mark.parametrize(("ceiling", "mib"), [(5_000, 32), (25_000, 128)])
+def test_managed_gemini_retry_crosses_original_partition_boundary(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ceiling: int,
+    mib: int,
+) -> None:
+    service, catalog, kwargs = _case(
+        private_directory,
+        monkeypatch,
+        False,
+        provider_capacity=True,
+        count=ceiling + 1,
+        max_requests=ceiling,
+        max_input_bytes=mib * 1024**2,
+    )
+    service.set("shards", 4)
+    service.set("hold_job", False, 1)
+    service.set("all_terminal_failures", True, 0)
+    service.set("all_terminal_failures", True, 1)
+    controls = BatchControlOptionsV1(deadline_seconds=1200, max_result_rows=ceiling + 1)
+    with installed(service, developer_wire=True, configured=True):
+        prepared = get_batch_status("001", store=catalog.root)
+        assert prepared.original_jobs is not None
+        first, last = prepared.original_jobs
+        assert isinstance(first, GeminiStudyOriginalJobV1)
+        assert isinstance(last, GeminiStudyOriginalJobV1)
+        assert (first.member_count, last.member_count) == (ceiling, 1)
+        original = submit_batch("001", **kwargs, options=controls)
+        assert original.batch.accepted_jobs == 2
+        resume_batch("001", **kwargs, options=controls)
+        assert (
+            get_batch_status("001", store=catalog.root).batch.recovery_required is False
+        )
+        selected = managed_batch_retry("001", store=catalog.root)
+        assert isinstance(selected, BatchRunStatusV1)
+        assert selected.batch.jobs == 4
+        assert service.calls(2).count("create") == service.calls(3).count("create") == 1
+        managed_batch_retry("001", store=catalog.root)
+        assert service.calls(2).count("create") == service.calls(3).count("create") == 1
+        status = selected
+        for _ in range(3):
+            status = resume_batch("001", **kwargs, options=controls)
+            if not status.batch.recovery_required:
+                break
+        assert not status.batch.recovery_required
+        cumulative = export_batch_provenance("001", store=catalog.root)
+        assert cumulative.manifest.cut.member_receipt_count == 2 * (ceiling + 1)

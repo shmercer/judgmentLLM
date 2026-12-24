@@ -365,8 +365,12 @@ routes, and ordinary managed remote cancellation remain gated.
 `results provenance` publishes the existing provider-specific Batch audit from
 a pinned managed snapshot. Save its bundle ID to reopen the checked companion
 files, including earlier cuts after later admissions. The original catalog
-records the audit manifest and companion digests. Export files alone do not
-authorize a retry.
+records the audit manifest and companion digests. Managed retry dispatch
+binds the original seal, verified terminal evidence, selection, planned
+physical partitions and original credential under the run owner. A retry
+uses the same one-use send safeguards and the shared one-attempt allowance.
+An uncertain send must preserve its recorded authority state and await
+receipt reconciliation. [Saved-run retry](native-batch.md#saved-run-retry)
 
 Ordinary Anthropic retry uses the existing verified failure selection and
 the original credential and create proofs. The explicit retry control binds

@@ -179,6 +179,19 @@ async def drive_managed_openai_retry(
 
     run, seal = owner.run_id, prepared.manifest_sha256
     partition = manifest.ordinary_partition
+    if (
+        command is not None
+        and command.automatic
+        and (
+            not manifest.execution.automatic_retry
+            or partition is None
+            or partition.original_admission != "provider_capacity"
+            or command.request_uids is not None
+        )
+    ):
+        raise IntegrityError(
+            "OpenAI automatic retry lacks its sealed policy and eligible selector."
+        )
     with owner.repository(read_only=True) as repository:
         plans = _read_plans(repository, run)
         selected = (
@@ -186,6 +199,16 @@ async def drive_managed_openai_retry(
             if command is not None
             else None
         )
+        if command is not None and selected is None:
+            from judgmentllm.execution.native_retry_public import (
+                require_new_for_later_selection,
+            )
+
+            require_new_for_later_selection(
+                repository,
+                run,
+                has_explicit=any(not plan.command.automatic for plan in plans),
+            )
         if (
             command is not None
             and selected is not None
@@ -205,12 +228,22 @@ async def drive_managed_openai_retry(
                 "Retry wait requires a registered multi-job retry selection",
             )
 
-    previous: tuple[OpenAIBatchShardV1, BatchOperationReceiptV1 | None] | None = None
+    previous: tuple[OpenAIBatchShardV1, BatchOperationReceiptV1 | None, str] | None = (
+        None
+    )
+    others: list[tuple[OpenAIBatchShardV1, BatchOperationReceiptV1 | None]] = []
+    staging_elsewhere = False
     candidate: RetryPlan | None = None
     uploaded: BatchOperationReceiptV1 | None = None
     last = None
     for plan in plans:
         chosen = selected == plan and command is not None
+        if (
+            not chosen
+            and isinstance(plan, RegisteredRetryPreparation)
+            and not plan.complete
+        ):
+            staging_elsewhere = True
         for job in retry_jobs(plan):
             with owner.repository(read_only=True) as repository:
                 intents = _verify_job(repository, manifest, job, approval)
@@ -237,7 +270,8 @@ async def drive_managed_openai_retry(
                 if acceptance is None:
                     if chosen:
                         return last
-                    previous = (job.shard, None)
+                    previous = (job.shard, None, plan.retry_id)
+                    others.append((job.shard, None))
                     continue
                 if action != "retry" or budget.advances_retry_jobs:
                     await collect_original(
@@ -251,12 +285,15 @@ async def drive_managed_openai_retry(
                         approval,
                         intents,
                     )
-                previous = job.shard, acceptance
+                previous = job.shard, acceptance, plan.retry_id
                 if chosen:
                     last = acceptance
+                else:
+                    others.append((job.shard, acceptance))
                 continue
             if not chosen:
-                previous = (job.shard, None)
+                previous = (job.shard, None, plan.retry_id)
+                others.append((job.shard, None))
                 continue
             if intents:
                 uploaded = await _recover_retry_receipt(
@@ -294,9 +331,25 @@ async def drive_managed_openai_retry(
                 "validation",
                 "Collect and verify all original OpenAI Batch waves before retrying",
             )
+        if partition.original_admission == "provider_capacity":
+            if staging_elsewhere or any(
+                accepted is None
+                or verified_openai_wave_release(
+                    repository, manifest, seal, shard, accepted, budget
+                )
+                is None
+                for shard, accepted in others
+            ):
+                return False
         if previous is None:
             return True
-        prior, accepted = previous
+        prior, accepted, prior_operation = previous
+        if (
+            partition.original_admission == "provider_capacity"
+            and prior_operation == command.retry_id
+            and (command.concurrent_partitions or command.automatic)
+        ):
+            return accepted is not None
         return (
             accepted is not None
             and verified_openai_wave_release(
@@ -312,6 +365,10 @@ async def drive_managed_openai_retry(
 
     with owner.repository() as repository, prepared.use_managed_repository(repository):
         if not require_capacity(repository):
+            if selected is None:
+                raise LifecycleError(
+                    "validation", "Resume the active OpenAI Batch retry selection."
+                )
             return last
         if (
             selected is None

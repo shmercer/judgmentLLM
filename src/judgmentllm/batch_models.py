@@ -459,7 +459,28 @@ class GeminiCacheUsageV1(EvidenceModel):
     actual_charge_usd: float | None = None
 
 
+class BatchRetryOutcomeV1(EvidenceModel):
+    """Operation-scoped result and observed usage for a saved Batch retry."""
+
+    operation_id: ID
+    original_bundle_id: SHA256
+    origin: Literal["explicit", "automatic"]
+    disposition: Literal["pending", "settled", "no_eligible_members"]
+    authorized_requests: int = Field(ge=0)
+    settled_requests: int = Field(ge=0)
+    complete_scientific_units: int = Field(ge=0)
+    planned_partitions: int = Field(ge=0)
+    known_input_tokens: int | None
+    known_output_tokens: int | None
+    known_cache_read_tokens: int | None
+    known_cache_write_tokens: int | None
+    actual_charge_usd: float | None = None
+
+
 class BatchRunStatusV1(EvidenceModel):
+    retry_operation: BatchRetryOutcomeV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     result_expirations: tuple[BatchResultExpiryV1, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )

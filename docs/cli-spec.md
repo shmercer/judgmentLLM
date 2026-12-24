@@ -2188,6 +2188,28 @@ outcome before proof admission may omit the echo. Continue to select
 result cuts with `results provenance --bundle-id`.
 [Proof fields and commitment](data-contracts.md#original-openai-batch-create-proof-v1)
 
+## Retry a saved ordinary managed native Batch
+
+Use `batch retry --run RUN --store STORE --inspect --json` to read verified
+eligibility offline. Set `--page-size` from 1 to 256 and pass the returned
+`next_cursor` with `--cursor` to continue the same evidence snapshot.
+Start from the first page if saved evidence changes.
+
+Supply `--item-id` for rubric or `--pair-uid` for comparative selection.
+Use `--item-id-file` or `--pair-uid-file` for one ID per UTF-8 line.
+Omitting IDs selects all verified eligible original requests. A different
+selection after the first explicit operation requires `--action new`.
+Recover the saved operation with `--action resume` or query it offline
+with `--action outcome`. The matched original credential is required
+for any provider operation.
+
+Ordinary preparation accepts `--automatic-retry`, which defaults to off.
+See the [saved-run matrix](native-batch.md#saved-run-retry) for the
+provider-specific evidence and the shared automatic and explicit allowance.
+Use `batch result-cut --scope original` or `--scope cumulative` with run
+and store to reopen verified audit references. The exact named-cut syntax
+continues to verify saved comparative crosswalks.
+
 ## Retry eligible OpenAI Responses Batch failures
 
 Collect the original ordinary Responses run and save the bundle ID from

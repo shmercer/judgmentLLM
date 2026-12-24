@@ -247,6 +247,63 @@ def generative_witnesses(
         run_case(provider, mode, exercise)
 
 
+def native_batch_retry_witness(
+    package: str,
+    stage: Path,
+    source: Path,
+    scratch: Path,
+    rscript: str,
+    env: dict[str, str],
+) -> None:
+    work = scratch / "native-batch-retry-gemini"
+    work.mkdir(mode=0o700)
+    (work / "native-batch-retry").touch()
+    (work / "scheduled-provider").write_text("gemini\n", encoding="ascii")
+    console = launcher(stage, source, "batch-scheduling", work)
+    fixture = runpy.run_path(str(source / "scripts/gemini_batch_fixture.py"))
+    service = fixture["Service"](work)
+    for name, value in {
+        "study_prepare": True,
+        "study_pure_success": True,
+        "configured_media_chunks": True,
+        "shards": 3,
+        "model": "models/gemini-3.5-flash-lite",
+        "pairwise": package == "pairwiseLLM",
+        "study_failure_count": 2,
+    }.items():
+        service.set(name, value)
+    driver = HERE / "batch-scheduling.R"
+    local = dict(env, MANAGED_R_CONSOLE=str(console))
+
+    def phase(name: str, *, with_key: bool = False) -> None:
+        execute(
+            rscript,
+            "--vanilla",
+            driver,
+            package,
+            name,
+            "gemini",
+            cwd=work,
+            env=dict(local, GEMINI_API_KEY="synthetic-gemini-developer-original")
+            if with_key
+            else local,
+            timeout=180,
+        )
+
+    phase("prepare")
+    assert not service.calls()
+    phase("original", with_key=True)
+    before_inspect = service.calls()
+    assert before_inspect.count("create") == 1
+    phase("inspect")
+    assert service.calls() == before_inspect
+    phase("retry", with_key=True)
+    before_reopen = service.calls()
+    assert before_reopen.count("create") == before_reopen.count("finalize") == 3
+    phase("reopen")
+    assert service.calls() == before_reopen
+
+
 def batch_scheduling_witnesses(
     package: str,
     stage: Path,
@@ -863,6 +920,8 @@ def main() -> None:
             [str(console), "--capabilities"], cwd=scratch, env=env, timeout=30
         )
     )
+    if "managed-native-batch-retry-v1" in capabilities:
+        native_batch_retry_witness(package, stage, source, scratch, rscript, env)
     if "generative-original-live-v1" in capabilities:
         generative_witnesses(
             package,
