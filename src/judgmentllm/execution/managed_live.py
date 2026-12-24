@@ -20,14 +20,13 @@ from judgmentllm._bulk_dispatch import (
 )
 from judgmentllm._live_progress import LiveProgressReporter
 from judgmentllm.config import RunSpecV3
+from judgmentllm.execution.cancellation import cancel_owned
 from judgmentllm.execution.evidence import committed_authorization
 from judgmentllm.execution.gemini_cache import (
     GeminiCacheCohort,
-    GeminiCacheDispatchBinding,
     GeminiCacheLifetime,
     GeminiCacheUnresolved,
     RunOwnedGeminiCache,
-    gemini_cache_generations,
     seal_gemini_cache_plan,
 )
 from judgmentllm.execution.live_retry_basis import live_retry_basis
@@ -70,7 +69,10 @@ from judgmentllm.persistence.original_live_account import (
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.persistence.transport_receipts import publish_transport_commitment
 from judgmentllm.planning import stable_id
-from judgmentllm.preparation import _reopen_prepared_run  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation import (
+    _load_manifest,  # pyright: ignore[reportPrivateUsage]
+    _reopen_prepared_run,  # pyright: ignore[reportPrivateUsage]
+)
 from judgmentllm.preparation.native import retain_transport_content
 from judgmentllm.preparation.session import PreparedRun
 from judgmentllm.providers.anthropic import AnthropicAdapter, AnthropicRequestRejected
@@ -254,39 +256,18 @@ async def _gemini_cache(
 
     cache = RunOwnedGeminiCache(borrow, executor.require_live)
     dispatch_digest = bytes_digest(work.submission_id.encode("utf-8"))
-    # A bound generation is held if it loses its required lifetime. This route
-    # does not acquire a replacement resource before checking the old binding.
-    with executor.repository(read_only=True) as repository:
-        store = repository.receipt_store(run_id)
-        try:
-            saved = GeminiCacheDispatchBinding.model_validate_json(
-                store.read_reference(
-                    f"receipts/gemini-cache/dispatch/{dispatch_digest}.json",
-                    max_bytes=64 * 1024,
-                )
-            )
-        except FileNotFoundError:
-            saved = None
-        if saved is not None and not any(
-            receipt is not None
-            and intent.identity == saved.cache_create_sha256
-            and bytes_digest(canonical_bytes(receipt)) == saved.cache_receipt_sha256
-            and receipt.expires_at > datetime.now(UTC).timestamp() + required
-            for intent, receipt, _ in gemini_cache_generations(store, cohort)
-        ):
-            raise GeminiCacheLifetime(
-                "The bound Gemini cache lacks its required lifetime."
-            )
     intent, receipt = cache.reserve(
         plan,
         ttl_seconds=ttl,
         required_seconds=required,
         authorize_create=lambda _: executor.require_dispatch_scope(),
         max_creates=spec.prompt.gemini_cache_max_creates,
+        live_dispatch_sha256=dispatch_digest,
     )
     if receipt is None:
 
         async def arm() -> None:
+            executor.require_dispatch_scope()
             cache.arm_create(intent)
 
         try:
@@ -453,6 +434,18 @@ async def _send(
         if not flight.cancelled():
             flight.exception()
         raise
+
+
+def cancel_managed_live(root: Path, run_id: str) -> None:
+    """Stop local scheduling under the original managed generative run fence."""
+    with (
+        managed_executor(ManagedCatalog(root, wait_for_scope=True), run_id) as executor,
+        executor.repository() as repository,
+    ):
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        if manifest.managed_live_retry is None:
+            raise IntegrityError("This saved run has no managed live authority.")
+        cancel_owned(repository, run_id, executor.owner.token)
 
 
 async def advance_managed_live_originals(
@@ -706,6 +699,8 @@ async def advance_managed_live_retry(
                 raise IntegrityError(
                     "This saved run has no managed live retry authority."
                 )
+            if run.state == "cancelled" and (automatic or action == "resume"):
+                return latest_live_operation(repository, run_id)
             adapter.validate_new_run(spec)
         if action == "resume":
             if selection is not None:

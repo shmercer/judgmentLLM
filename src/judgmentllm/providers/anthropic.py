@@ -568,7 +568,11 @@ class AnthropicAdapter:
                         )
                     state["raw"] = bytes(body)
                     state["live_rejection"] = live_rejection(
-                        "messages", response.status_code, bytes(body), response.headers
+                        "messages",
+                        response.status_code,
+                        bytes(body),
+                        response.headers,
+                        credential=key,
                     )
                     headers = {
                         key: value

@@ -724,3 +724,106 @@ def test_managed_batch_retry_short_cache_successor_is_bounded(
             (intent.generation, receipt.remote_id if receipt else None)
             for intent, receipt, _ in generations
         ] == [(1, "cachedContents/old"), (2, "cachedContents/new")]
+
+
+@pytest.mark.parametrize("original", ["managed"], indirect=True)
+def test_managed_live_cache_keeps_expired_postbind_dispatch(
+    original: tuple[Path, bool, str],
+) -> None:
+    root, managed, seal = original
+    plan, wire = prompt_parts(seal)
+    dispatch = bytes_digest(b"original scoring dispatch")
+    now = _EPOCH
+
+    def reserve(cache: RunOwnedGeminiCache):
+        return cache.reserve(
+            plan,
+            ttl_seconds=90,
+            required_seconds=10,
+            authorize_create=allow,
+            now=lambda: now,
+            max_creates=2,
+            live_dispatch_sha256=dispatch,
+        )
+
+    with owner(root, managed) as (cache, _):
+        first, receipt = reserve(cache)
+        assert receipt is None
+        cache.arm_create(first)
+        accepted = cache.record_acceptance(
+            first, ack("bound", now, 90), required_seconds=10, now=lambda: now
+        )
+        cache.seal_dispatch(
+            plan,
+            wire,
+            first,
+            accepted,
+            dispatch_sha256=dispatch,
+            max_request_bytes=4096,
+        )
+    now += timedelta(seconds=91)
+    with owner(root, managed) as (cache, borrow):
+        with pytest.raises(GeminiCacheLifetime, match="bound"):
+            reserve(cache)
+        with borrow as (repository, _):
+            assert list(
+                gemini_cache_generations(
+                    repository.receipt_store("original"), plan.cohort
+                )
+            ) == [(first, accepted, False)]
+
+
+@pytest.mark.parametrize("original", ["managed"], indirect=True)
+def test_managed_live_expired_prebind_selection_is_fenced_and_shared(
+    original: tuple[Path, bool, str],
+) -> None:
+    root, managed, seal = original
+    plan, _ = prompt_parts(seal)
+    first_dispatch = bytes_digest(b"first scoring dispatch")
+    second_dispatch = bytes_digest(b"second scoring dispatch")
+    now = _EPOCH
+
+    def reserve(cache: RunOwnedGeminiCache, dispatch: str):
+        return cache.reserve(
+            plan,
+            ttl_seconds=90,
+            required_seconds=10,
+            authorize_create=allow,
+            now=lambda: now,
+            max_creates=3,
+            live_dispatch_sha256=dispatch,
+        )
+
+    with owner(root, managed) as (cache, _):
+        first, _ = reserve(cache, first_dispatch)
+        assert reserve(cache, second_dispatch) == (first, None)
+        cache.arm_create(first)
+        cache.record_acceptance(
+            first, ack("expired", now, 90), required_seconds=10, now=lambda: now
+        )
+    now += timedelta(seconds=91)
+    with owner(root, managed) as (cache, _):
+        successor, _ = reserve(cache, first_dispatch)
+        assert successor.generation == 2
+        assert reserve(cache, second_dispatch) == (successor, None)
+        cache.arm_create(successor)
+    with owner(root, managed) as (cache, _):
+        for dispatch in (first_dispatch, second_dispatch):
+            with pytest.raises(GeminiCacheUnresolved, match="unresolved"):
+                reserve(cache, dispatch)
+        accepted = cache.record_acceptance(
+            successor, ack("successor", now, 90), required_seconds=10, now=lambda: now
+        )
+        assert reserve(cache, first_dispatch) == (successor, accepted)
+    now += timedelta(seconds=91)
+    with owner(root, managed) as (cache, borrow):
+        for dispatch in (first_dispatch, second_dispatch):
+            with pytest.raises(GeminiCacheLifetime, match="successor"):
+                reserve(cache, dispatch)
+        with borrow as (repository, _):
+            found = list(
+                gemini_cache_generations(
+                    repository.receipt_store("original"), plan.cohort
+                )
+            )
+        assert [intent for intent, _, _ in found] == [first, successor]

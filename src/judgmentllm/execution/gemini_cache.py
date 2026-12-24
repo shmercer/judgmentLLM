@@ -132,6 +132,14 @@ class GeminiCacheDispatchBinding(EvidenceModel):
     final_payload_bytes: int = Field(gt=0)
 
 
+class _LiveCacheSelection(EvidenceModel):
+    dispatch_sha256: SHA256
+    original_payload_sha256: SHA256
+    generation: int = Field(gt=0)
+    intent_sha256: SHA256
+    predecessor_sha256: SHA256 | None
+
+
 @dataclass(frozen=True)
 class GeminiCachePlan:
     cohort: GeminiCacheCohort
@@ -508,6 +516,149 @@ class RunOwnedGeminiCache:
                 raise IntegrityError("Gemini cache requires the original sealed run.")
             yield repository, repository.receipt_store(cohort.run_id)
 
+    @staticmethod
+    def _live_generation(
+        store: ReceiptWriter[object],
+        plan: GeminiCachePlan,
+        generations: tuple[
+            tuple[GeminiCacheIntent, GeminiCacheReceipt | None, bool], ...
+        ],
+        dispatch: str,
+        required_seconds: int,
+        now: Callable[[], datetime],
+        create: Callable[[], GeminiCacheIntent],
+        resume_unsent: Callable[[GeminiCacheIntent], None],
+    ) -> tuple[GeminiCacheIntent, GeminiCacheReceipt | None]:
+        """Pin one pre-bind successor per physical dispatch under the cache fence."""
+        root = f"receipts/gemini-cache/live-selection/{dispatch}"
+        binding = _read(
+            store,
+            f"receipts/gemini-cache/dispatch/{dispatch}.json",
+            GeminiCacheDispatchBinding,
+        )
+
+        def usable(intent: GeminiCacheIntent, receipt: GeminiCacheReceipt) -> bool:
+            if receipt.expires_at - receipt.created_at > intent.ttl_seconds:
+                raise GeminiCacheLifetime(
+                    "The existing Gemini cache exceeds its sealed lifetime."
+                )
+            return receipt.expires_at > now().timestamp() + required_seconds
+
+        if binding is not None:
+            if (
+                binding.dispatch_sha256 != dispatch
+                or binding.original_payload_sha256 != plan.original_payload_sha256
+            ):
+                raise IntegrityError(
+                    "The Gemini cache binding differs from its saved dispatch."
+                )
+            for intent, receipt, _ in generations:
+                if (
+                    receipt is not None
+                    and intent.batch_retry_partition is None
+                    and intent.identity == binding.cache_create_sha256
+                    and bytes_digest(canonical_bytes(receipt))
+                    == binding.cache_receipt_sha256
+                    and usable(intent, receipt)
+                ):
+                    return intent, receipt
+            raise GeminiCacheLifetime(
+                "The bound Gemini cache lacks its required lifetime."
+            )
+
+        initial = _read(store, f"{root}/initial.json", _LiveCacheSelection)
+        successor = _read(store, f"{root}/successor.json", _LiveCacheSelection)
+
+        def select(
+            intent: GeminiCacheIntent, predecessor: GeminiCacheIntent | None = None
+        ) -> _LiveCacheSelection:
+            choice = _LiveCacheSelection(
+                dispatch_sha256=dispatch,
+                original_payload_sha256=plan.original_payload_sha256,
+                generation=intent.generation,
+                intent_sha256=intent.identity,
+                predecessor_sha256=predecessor.identity if predecessor else None,
+            )
+            name = "successor" if predecessor is not None else "initial"
+            _publish(store, f"{root}/{name}.json", choice)
+            return choice
+
+        def checked(
+            choice: _LiveCacheSelection, predecessor: _LiveCacheSelection | None = None
+        ) -> tuple[GeminiCacheIntent, GeminiCacheReceipt | None, bool]:
+            if not (
+                choice.dispatch_sha256 == dispatch
+                and choice.original_payload_sha256 == plan.original_payload_sha256
+                and choice.generation <= len(generations)
+                and choice.predecessor_sha256
+                == (predecessor.intent_sha256 if predecessor else None)
+                and (
+                    predecessor is None
+                    or choice.generation == predecessor.generation + 1
+                )
+            ):
+                raise IntegrityError(
+                    "The Gemini live cache selection differs from its dispatch."
+                )
+            generation = generations[choice.generation - 1]
+            if (
+                generation[0].identity != choice.intent_sha256
+                or generation[0].batch_retry_partition is not None
+            ):
+                raise IntegrityError(
+                    "The Gemini live cache selection differs from its cohort."
+                )
+            return generation
+
+        if initial is None:
+            if successor is not None:
+                raise IntegrityError(
+                    "The Gemini cache successor lacks its original selection."
+                )
+            if not generations:
+                intent = create()
+                select(intent)
+                return intent, None
+            initial = select(generations[-1][0])
+
+        original, receipt, rejected = checked(initial)
+        if successor is not None:
+            intent, receipt, rejected = checked(successor, predecessor=initial)
+        else:
+            intent = original
+
+        if receipt is not None and usable(intent, receipt):
+            return intent, receipt
+        if rejected:
+            raise GeminiCacheLifetime("The selected Gemini cache create was rejected.")
+        if receipt is None:
+            resume_unsent(intent)
+            return intent, None
+        if successor is not None:
+            raise GeminiCacheLifetime(
+                "The Gemini live cache successor cannot cover dispatch."
+            )
+
+        # An adjacent generation is the single successor for this predecessor.
+        # Other dispatches with the same cohort can reuse it under their own fence.
+        if original.generation == len(generations):
+            intent = create()
+            select(intent, original)
+            return intent, None
+        intent, receipt, rejected = generations[original.generation]
+        if intent.batch_retry_partition is not None:
+            raise IntegrityError(
+                "A Batch cache generation cannot replace a live dispatch resource."
+            )
+        select(intent, original)
+        if rejected or receipt is not None and not usable(intent, receipt):
+            raise GeminiCacheLifetime(
+                "The Gemini live cache successor cannot cover dispatch."
+            )
+        if receipt is None:
+            resume_unsent(intent)
+        return intent, receipt
+
     def reserve(
         self,
         plan: GeminiCachePlan,
@@ -518,6 +669,7 @@ class RunOwnedGeminiCache:
         max_creates: int | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         batch_retry_partition: str | None = None,
+        live_dispatch_sha256: str | None = None,
     ) -> tuple[GeminiCacheIntent, GeminiCacheReceipt | None]:
         """Return a usable generation or durably reserve one unsent create."""
         if (
@@ -545,35 +697,76 @@ class RunOwnedGeminiCache:
                     raise GeminiCacheCreateLimit(max_creates)
 
             generations = tuple(gemini_cache_generations(store, cohort))
+
+            def resume_unsent(prior: GeminiCacheIntent) -> None:
+                if not _create_unsent(repository, store, prior):
+                    raise GeminiCacheUnresolved(
+                        "Original Gemini cache creation is unresolved. Possible charges remain."
+                    )
+                if prior.batch_retry_partition not in (None, batch_retry_partition):
+                    raise GeminiCacheUnresolved(
+                        "Resume the original Gemini Batch cache creation."
+                    )
+                if (prior.ttl_seconds, prior.payload_sha256) != (
+                    ttl_seconds,
+                    bytes_digest(raw),
+                ):
+                    raise IntegrityError(
+                        "Unsent Gemini cache intent differs from its exact payload."
+                    )
+                if not _registered(repository, prior):
+                    require_create_slot()
+                authorize_create(prior)
+                if prior.forwarding_version is None:
+                    _publish(
+                        store,
+                        _ref(cohort, prior.generation, "legacy-unsent"),
+                        _CreatePhase(intent_sha256=prior.identity),
+                    )
+                identity = store.put(canonical_bytes(prior), _INTENT_MEDIA)
+                repository.register_artifact(cohort.run_id, identity)
+
+            def create_next() -> GeminiCacheIntent:
+                require_create_slot()
+                intent = GeminiCacheIntent(
+                    cohort=cohort,
+                    generation=len(generations) + 1,
+                    ttl_seconds=ttl_seconds,
+                    payload_sha256=bytes_digest(raw),
+                    forwarding_version=1,
+                    batch_retry_partition=batch_retry_partition,
+                )
+                authorize_create(intent)
+                identity = store.put(canonical_bytes(intent), _INTENT_MEDIA)
+                store.publish_reference(
+                    identity, _ref(cohort, intent.generation, "intent")
+                )
+                repository.register_artifact(cohort.run_id, identity)
+                return intent
+
+            if live_dispatch_sha256 is not None:
+                if (
+                    not repository.managed_authority
+                    or batch_retry_partition is not None
+                    or not _COHORT_NAME.fullmatch(live_dispatch_sha256)
+                ):
+                    raise IntegrityError(
+                        "Gemini live cache selection requires managed live authority."
+                    )
+                return self._live_generation(
+                    store,
+                    plan,
+                    generations,
+                    live_dispatch_sha256,
+                    required_seconds,
+                    now,
+                    create_next,
+                    resume_unsent,
+                )
             if generations:
                 prior, receipt, rejected = generations[-1]
                 if receipt is None and not rejected:
-                    if not _create_unsent(repository, store, prior):
-                        raise GeminiCacheUnresolved(
-                            "Original Gemini cache creation is unresolved. Possible charges remain."
-                        )
-                    if prior.batch_retry_partition not in (None, batch_retry_partition):
-                        raise GeminiCacheUnresolved(
-                            "Resume the original Gemini Batch cache creation."
-                        )
-                    if (prior.ttl_seconds, prior.payload_sha256) != (
-                        ttl_seconds,
-                        bytes_digest(raw),
-                    ):
-                        raise IntegrityError(
-                            "Unsent Gemini cache intent differs from its exact payload."
-                        )
-                    if not _registered(repository, prior):
-                        require_create_slot()
-                    authorize_create(prior)
-                    if prior.forwarding_version is None:
-                        _publish(
-                            store,
-                            _ref(cohort, prior.generation, "legacy-unsent"),
-                            _CreatePhase(intent_sha256=prior.identity),
-                        )
-                    identity = store.put(canonical_bytes(prior), _INTENT_MEDIA)
-                    repository.register_artifact(cohort.run_id, identity)
+                    resume_unsent(prior)
                     return prior, None
                 current = now().timestamp()
                 if receipt is not None and receipt.expires_at > current:
@@ -594,20 +787,7 @@ class RunOwnedGeminiCache:
                 raise GeminiCacheLifetime(
                     "The Gemini Batch retry cache successor cannot cover dispatch."
                 )
-            require_create_slot()
-            intent = GeminiCacheIntent(
-                cohort=cohort,
-                generation=len(generations) + 1,
-                ttl_seconds=ttl_seconds,
-                payload_sha256=bytes_digest(raw),
-                forwarding_version=1,
-                batch_retry_partition=batch_retry_partition,
-            )
-            authorize_create(intent)
-            identity = store.put(canonical_bytes(intent), _INTENT_MEDIA)
-            store.publish_reference(identity, _ref(cohort, intent.generation, "intent"))
-            repository.register_artifact(cohort.run_id, identity)
-        return intent, None
+            return create_next(), None
 
     def arm_create(self, intent: GeminiCacheIntent) -> None:
         """Commit the one-use forwarding permit before the SDK sends exact bytes."""

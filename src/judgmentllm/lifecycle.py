@@ -2932,10 +2932,18 @@ def cancel_run(run_id: str | Path, *, store: str | Path | None = None) -> RunSta
 
         identifier = str(run_id)
         with _errors(identifier, selected):
-            if get_run(identifier, store=selected).batch is not None:
+            status = get_run(identifier, store=selected)
+            if status.batch is not None:
                 from judgmentllm.native_batch import stop_batch
 
                 stop_batch(identifier, store=selected)
+            elif (
+                status.generative_run is not None
+                and status.generative_run.managed_live_retry
+            ):
+                from judgmentllm.execution.managed_live import cancel_managed_live
+
+                cancel_managed_live(selected, identifier)
             else:
                 cancel_managed_decisions(selected, identifier)
             return get_run(identifier, store=selected)

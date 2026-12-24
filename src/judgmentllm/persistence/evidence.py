@@ -183,7 +183,9 @@ class EvidenceReceipt(EvidenceModel):
             or self.observation_key is None
             or self.live_terminal_failure.evidence_sha256
             != LiveTerminalFailure.digest(
-                self.observation_key, self.live_terminal_failure.reason
+                self.observation_key,
+                self.live_terminal_failure.reason,
+                classifier_version=self.live_terminal_failure.classifier_version or 1,
             )
             or self.remote_id != self.observation_key
         ):

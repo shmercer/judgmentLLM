@@ -542,6 +542,7 @@ class OpenAIAdapter:
                             response.status_code,
                             bytes(body),
                             response.headers,
+                            credential=key,
                         )
                     headers = {
                         key: value

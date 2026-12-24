@@ -144,6 +144,7 @@ def live_retry_basis(
         and original.state == "normalized"
         and submission.state == "resolved"
         and evidence.live_terminal_failure is not None
+        and evidence.live_terminal_failure.classifier_version == 2
         and evidence.identity.observation_id is not None
         and submission.remote_id == evidence.observation_key
         and all(row.status == "errored" for row in rows)

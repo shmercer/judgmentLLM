@@ -127,7 +127,10 @@ def live_operation_open(
     ).fetchone()
     if int(count) > operation.physical_count:
         raise IntegrityError("Managed live retry exceeds its registered selection.")
-    return int(settled) != operation.physical_count
+    return (
+        repository.get_run(run_id).state != "cancelled"
+        and int(settled) != operation.physical_count
+    )
 
 
 def _stage_scientific_selection(
@@ -474,7 +477,12 @@ def saved_live_retry_outcome(
             "origin": operation.origin,
             "physical_count": operation.physical_count,
             "scientific_count": operation.scientific_count,
-            "registered_unsent": operation.physical_count - sum(states.values()),
+            "registered_unsent": (
+                operation.physical_count
+                - sum(states.values())
+                + states.get("prepared", 0)
+                + states.get("claimed", 0)
+            ),
             "attempt_states": states,
             "active": live_operation_open(repository, run_id, operation),
         },

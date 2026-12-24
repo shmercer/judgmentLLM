@@ -552,6 +552,8 @@ async def test_live_retry_pacing_requires_affirmative_messages_evidence(
         if eligible:
             assert evidence is not None and evidence.pacing_supported
             assert evidence.reason == "anthropic_ramp_limit"
+            assert evidence.cause_code == "ramp_limit_exceeded"
+            assert evidence.provider_request_id == "req_synthetic"
             assert evidence.retry_after_seconds == 5
             assert "PRIVATE_ERROR_CANARY" not in evidence.model_dump_json()
         else:

@@ -3,10 +3,11 @@
 import json
 import os
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 import typer
 from pydantic import TypeAdapter, ValidationError
+from typer._click.types import Tuple as ClickTuple
 
 from judgmentllm import __version__
 from judgmentllm._auth import _select_providers  # pyright: ignore[reportPrivateUsage]
@@ -821,6 +822,14 @@ def runs_live_retry(
     action: Annotated[
         Literal["retry", "new", "resume", "outcome"], typer.Option()
     ] = "retry",
+    assessment: Annotated[
+        list[str] | None,
+        typer.Option(
+            click_type=ClickTuple([str, str]),
+            metavar="ITEM TRAIT",
+            help="Direct assessment item and trait IDs. Repeat for a complete group.",
+        ),
+    ] = None,
     item_id: Annotated[
         list[str] | None,
         typer.Option(help="Direct assessment item ID. Pair each with a trait."),
@@ -861,13 +870,16 @@ def runs_live_retry(
     from judgmentllm.persistence.authority_repository import AuthorityRepository
 
     root = store.resolve()
-    selectors = bool(item_id or trait or pair_uid or selection_file is not None)
+    selectors = bool(
+        assessment or item_id or trait or pair_uid or selection_file is not None
+    )
     if (
         (inspect and action != "retry")
         or (not inspect and cursor is not None)
         or (action in {"resume", "outcome"} and selectors)
-        or (selection_file is not None and (item_id or trait or pair_uid))
-        or (pair_uid and (item_id or trait))
+        or (selection_file is not None and (assessment or item_id or trait or pair_uid))
+        or (pair_uid and (assessment or item_id or trait))
+        or (assessment and (item_id or trait))
         or len(item_id or []) != len(trait or [])
     ):
         fail("usage", "Use one research selector and the appropriate retry action.")
@@ -886,7 +898,14 @@ def runs_live_retry(
             for uid in pair_uid:
                 yield LiveResearchID(pair_uid=uid)
         else:
-            for item, criterion in zip(item_id or [], trait or [], strict=True):
+            # ClickTuple yields one pair per occurrence. Typer's list annotation
+            # sets multiple=True and delegates value conversion to ClickTuple.
+            pairs = (
+                cast(list[tuple[str, str]], assessment)
+                if assessment is not None
+                else zip(item_id or [], trait or [], strict=True)
+            )
+            for item, criterion in pairs:
                 yield LiveResearchID(item_id=item, trait=criterion)
 
     def operation() -> RootModel[dict[str, object]]:
@@ -927,7 +946,13 @@ def runs_live_retry(
                 finally:
                     await _close_adapter(adapter)
 
-        finished = asyncio.run(advance())
+        try:
+            finished = asyncio.run(advance())
+        except TimeoutError:
+            raise LifecycleError(
+                "execution",
+                "The live retry deadline elapsed. Inspect the saved operation before continuing.",
+            ) from None
         with status_repository(root) as repository:
             if not isinstance(repository, AuthorityRepository):
                 raise LifecycleError("validation", "The managed live store changed.")
