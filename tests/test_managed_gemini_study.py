@@ -838,7 +838,7 @@ def test_managed_gemini_retry_crosses_original_partition_boundary(
         managed_batch_retry("001", store=catalog.root)
         assert service.calls(2).count("create") == service.calls(3).count("create") == 1
         status = selected
-        for _ in range(3):
+        for _ in range(4):
             status = resume_batch("001", **kwargs, options=controls)
             if not status.batch.recovery_required:
                 break

@@ -113,6 +113,17 @@ if (retry_case) {
     else retry_pairwise_batch(saved$reference, pair_uids = ids, progress = FALSE, ...)
   }
   group_ids <- function(group) unlist(if (direct) group$item_ids else group$pair_uids)
+  settle_retry_case <- function(saved, jobs) {
+    for (i in seq_len(4L)) {
+      cut <- collect(saved, final = TRUE, seconds = 20)
+      status <- if (direct) scoring_status(saved$reference) else pairwise_batch_status(saved$reference)
+      if (!status$data$batch$recovery_required && status$data$batch$accepted_jobs == jobs) {
+        stopifnot(!is.null(cut))
+        return(cut)
+      }
+    }
+    stop("The synthetic Batch did not settle within the controlled collection passes.")
+  }
   if (phase == "prepare") {
     saved <- create_run()
     saveRDS(saved, "saved-run.rds")
@@ -122,8 +133,7 @@ if (retry_case) {
     if (phase == "original") {
       if (direct) submit_scoring_batch(saved$reference)
       else submit_pairwise_batch(saved$reference, progress = FALSE)
-      cut <- collect(saved, final = TRUE, seconds = 12)
-      stopifnot(!is.null(cut))
+      cut <- settle_retry_case(saved, 1L)
       saveRDS(cut, "original-cut.rds")
     } else if (phase == "inspect") {
       first <- retry(saved, inspect = TRUE, page_size = 1L)
@@ -131,7 +141,8 @@ if (retry_case) {
       stopifnot(first$automatic_retry, first$total$physical_requests == 3L,
                 first$total$scientific_units == 3L,
                 first$eligible_explicit$physical_requests == 2L,
-                first$eligible_automatic$physical_requests == 0L,
+                first$eligible_automatic$physical_requests ==
+                  switch(provider, openai = 2L, anthropic = 1L, gemini = 0L),
                 length(first$groups) == 1L, length(second$groups) == 1L,
                 is.null(second$next_cursor))
       saveRDS(list(group_ids(first$groups[[1L]]), group_ids(second$groups[[1L]])),
@@ -139,11 +150,9 @@ if (retry_case) {
     } else if (phase == "retry") {
       selections <- readRDS("selectors.rds")
       retry(saved, selections[[1L]])
-      first <- collect(saved, final = TRUE, seconds = 12)
-      stopifnot(!is.null(first))
+      settle_retry_case(saved, 2L)
       retry(saved, selections[[2L]], action = "new")
-      cumulative <- collect(saved, final = TRUE, seconds = 12)
-      stopifnot(!is.null(cumulative))
+      cumulative <- settle_retry_case(saved, 3L)
       saveRDS(cumulative, "cumulative-cut.rds")
     } else if (phase == "reopen") {
       selections <- readRDS("selectors.rds")

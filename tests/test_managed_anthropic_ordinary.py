@@ -976,3 +976,58 @@ def test_managed_anthropic_retry_disjoint_eligibility_and_saved_auto_policy(
         results = tuple(repository.iter_results(run))
         assert len(results) == 4 * 2
         assert sum(row.status == "complete" for row in results) == 4
+
+
+def test_anthropic_saved_retry_partitions_can_run_together(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.batch_models import BatchRunStatusV1
+
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    config = write_case(private_directory / "inputs", capture="full", count=2)
+    values = json.loads(config.read_bytes())
+    values["model"] = "claude-haiku-5-5"
+    values["generation"] = {"max_output_tokens": 1024}
+    values["prompt"].update(
+        structured_output="native",
+        native_mechanism="anthropic.messages.output_config.format",
+    )
+    config.write_text(json.dumps(values), encoding="utf-8")
+    ledger = Service(private_directory / "provider.sqlite")
+    ledger.set("expire_entire_jobs", [1, 2])
+    original_adapter = AnthropicBatchAdapter.__init__
+
+    def initialize(
+        self: AnthropicBatchAdapter, context: AnthropicBatchContextV1, **kwargs: Any
+    ) -> None:
+        kwargs["fixture_transport"] = httpx2.MockTransport(ledger.request)
+        original_adapter(self, context, **kwargs)
+
+    monkeypatch.setattr(AnthropicBatchAdapter, "__init__", initialize)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
+    run, root = "concurrent-retry", catalog.root
+    with installed(ledger, admit_legacy=False):
+        prepare_batch(
+            config,
+            run_id=run,
+            store=root,
+            job_size=BatchJobSizeV1(max_requests=1, max_input_bytes=65536),
+        )
+        assert submit_batch(run, store=root).batch.accepted_jobs == 2
+        collect_batch(run, store=root)
+        ledger.set("status", "in_progress")
+        first = managed_batch_retry(run, store=root)
+        second = managed_batch_retry(run, store=root, action="resume")
+        assert isinstance(first, BatchRunStatusV1)
+        assert isinstance(second, BatchRunStatusV1)
+        assert first.batch.accepted_jobs == 3
+        assert second.batch.accepted_jobs == 4 and second.batch.recovery_required
+        assert ledger.events().count(("POST", "/v1/messages/batches")) == 4
+        ledger.set("status", "ended")
+        collect_batch(run, store=root)
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    completed = managed_batch_retry(run, store=root)
+    assert isinstance(completed, BatchRunStatusV1)
+    assert completed.retry_operation is not None
+    assert completed.retry_operation.settled_requests == 2
