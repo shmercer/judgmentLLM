@@ -137,16 +137,26 @@ if (retry_case) {
       saveRDS(cut, "original-cut.rds")
     } else if (phase == "inspect") {
       first <- retry(saved, inspect = TRUE, page_size = 1L)
-      second <- retry(saved, inspect = TRUE, cursor = first$next_cursor)
       stopifnot(first$automatic_retry, first$total$physical_requests == 3L,
                 first$total$scientific_units == 3L,
                 first$eligible_explicit$physical_requests == 2L,
                 first$eligible_automatic$physical_requests ==
                   switch(provider, openai = 2L, anthropic = 1L, gemini = 0L),
-                length(first$groups) == 1L, length(second$groups) == 1L,
-                is.null(second$next_cursor))
-      saveRDS(list(group_ids(first$groups[[1L]]), group_ids(second$groups[[1L]])),
-              "selectors.rds")
+                length(first$groups) == 1L)
+      page <- first
+      selected <- list()
+      for (i in seq_len(first$total$physical_requests)) {
+        eligible <- if (provider == "gemini") rep(TRUE, length(page$groups)) else
+          vapply(page$requests, function(row) {
+            row$reason %in% c("verified_expiration", "verified_server_error")
+          }, logical(1L))
+        selected <- c(selected, lapply(page$groups[eligible], group_ids))
+        if (is.null(page$next_cursor)) break
+        page <- retry(saved, inspect = TRUE, page_size = 1L, cursor = page$next_cursor)
+        stopifnot(length(page$groups) == 1L)
+      }
+      stopifnot(length(selected) == 2L, is.null(page$next_cursor))
+      saveRDS(selected, "selectors.rds")
     } else if (phase == "retry") {
       selections <- readRDS("selectors.rds")
       retry(saved, selections[[1L]])
