@@ -2407,14 +2407,9 @@ scope. Successful members, partially successful scientific groups and
 ambiguous or missing evidence are ineligible. An explicit research-ID
 selection must name every member of each affected physical request.
 
-```sh
-judgmentllm batch retry --run study --store runs --inspect --json
-judgmentllm batch retry --run study --store runs --item-id 001 --json
-judgmentllm batch retry --run study --store runs --action new --item-id 002 --json
-judgmentllm batch retry --run study --store runs --action resume --json
-judgmentllm batch retry --run study --store runs --action outcome --json
-judgmentllm batch result-cut --run study --store runs --scope cumulative --json
-```
+Use the [CLI walkthrough](cli-spec.md#retry-a-saved-ordinary-managed-native-batch)
+for preparation, saved-run discovery, complete inspection paging, dispatch,
+fresh-process recovery and verified result cuts.
 
 Use `--pair-uid` for comparative occurrences and `--item-id-file` or
 `--pair-uid-file` for a larger selection. A request UID selects its whole

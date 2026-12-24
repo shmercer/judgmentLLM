@@ -735,6 +735,66 @@ def test_installed_gemini_saved_run_retry_looks_up_selector_after_reopen(
     assert service.calls(2) == before
 
 
+def test_installed_gemini_recovers_a_frozen_all_selection_after_lost_return(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_gemini_cache_batch import installed_cli
+
+    service, catalog, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True, max_requests=2
+    )
+    service.set("shards", 4)
+    service.set("study_failure_count", 1, 0)
+    service.set("study_failure_count", 1, 1)
+    service.set("hold_job", False, 1)
+    service.set("hold_job", True, 2)
+    service.set("hold_job", True, 3)
+    run = "001"
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        resume_batch(run, **kwargs)
+    args = ("batch", "retry", "--run", run, "--store", str(catalog.root))
+    inspected = installed_cli(private_directory, *args, "--inspect")
+    assert inspected["data"]["eligible_explicit"]["physical_requests"] == 2
+    essay = inspected["data"]["groups"][0]["item_ids"][0]
+    selected = (*args, "--item-id", essay)
+    credential = ("GEMINI_API_KEY", CONFIGURED_KEY)
+    first = installed_cli(
+        private_directory, *selected, credential=credential, expected=3
+    )
+    first_id = first["data"]["retry_operation"]["operation_id"]
+    service.set("hold_job", False, 2)
+    settled = installed_cli(
+        private_directory, *args, "--action=resume", credential=credential, expected=3
+    )
+    assert settled["data"]["retry_operation"]["operation_id"] == first_id
+    assert settled["data"]["retry_operation"]["disposition"] == "settled"
+
+    # Discard a successful dispatch reply before any caller records its ID.
+    new = (*args, "--action=new")
+    installed_cli(private_directory, *new, credential=credential, expected=3)
+    calls = service.calls(3)
+    assert calls.count("create") == 1
+    active = installed_cli(private_directory, *args, "--action=outcome", expected=3)
+    second_id = active["data"]["retry_operation"]["operation_id"]
+    replay = installed_cli(private_directory, *new, credential=credential, expected=3)
+    assert replay["data"]["retry_operation"]["operation_id"] == second_id
+    assert service.calls(3).count("create") == 1
+
+    service.set("hold_job", False, 3)
+    installed_cli(private_directory, *args, "--action=resume", credential=credential)
+    inspected = installed_cli(private_directory, *args, "--inspect")
+    assert inspected["data"]["eligible_explicit"]["physical_requests"] == 0
+    before = service.calls()
+    original = installed_cli(private_directory, *selected)["data"]["retry_operation"]
+    frozen = installed_cli(private_directory, *new)["data"]["retry_operation"]
+    assert original["operation_id"] == first_id != second_id
+    assert frozen["operation_id"] == second_id
+    assert original["disposition"] == frozen["disposition"] == "settled"
+    assert original["authorized_requests"] == frozen["authorized_requests"] == 1
+    assert service.calls() == before
+
+
 def test_installed_gemini_retry_holds_missing_create_acknowledgment(
     private_directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1155,6 +1215,25 @@ def test_managed_gemini_automatic_retry_needs_saved_policy_and_advancing_action(
         poll_batch(run, **kwargs)
         collect_batch(run, **kwargs)
         assert service.calls(2) == []
+        from test_gemini_cache_batch import installed_cli
+
+        before = service.calls()
+        coordinates = ("--run", run, "--store", str(catalog.root))
+        installed_cli(private_directory, "batch", "status", *coordinates)
+        inspected = installed_cli(
+            private_directory, "batch", "retry", *coordinates, "--inspect"
+        )
+        assert inspected["data"]["automatic_retry"] is automatic_retry
+        outcome = installed_cli(
+            private_directory,
+            "batch",
+            "retry",
+            *coordinates,
+            "--action=outcome",
+            expected=3,
+        )
+        assert "retry_operation" not in outcome["data"]
+        assert service.calls() == before
         resume_batch(run, **kwargs)
         assert service.calls(2).count("create") == expected
         resume_batch(run, **kwargs)
