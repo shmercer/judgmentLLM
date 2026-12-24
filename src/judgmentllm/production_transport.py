@@ -545,6 +545,10 @@ class OutputCommitmentV4(_TransportModel):
 
     @model_validator(mode="after")
     def exact_representation(self) -> OutputCommitmentV4:
+        ordinary_reasoning = self.selection.authority_kind in {
+            "documented",
+            "unqualified",
+        }
         if (self.cache_policy_version == 3) != (self.cache_breakpoints is not None):
             raise ValueError("cache revision differs from breakpoint intent")
         if self.cache_policy_version == 2:
@@ -579,10 +583,13 @@ class OutputCommitmentV4(_TransportModel):
                 or (batch and self.service_policy.requested_tier is not None)
             ):
                 raise ValueError("explicit cache candidate scope differs")
-        ordinary_reasoning = self.selection.authority_kind in {
-            "documented",
-            "unqualified",
-        }
+            if not batch and model is not None:
+                live_context = production_context_for_identity(
+                    "openai", "responses", model
+                )
+                ordinary_reasoning = self.context_sha256 == production_context_digest(
+                    live_context
+                ) and self.selection.authority_sha256 == _authority_sha256(live_context)
         if (
             self.reasoning_policy is not None
             and self.reasoning_policy.capabilities.sdk_shape_only
@@ -719,7 +726,8 @@ def _build_output_commitment_v4(
         reasoning_policy=build_reasoning_policy(
             spec,
             context.scope,
-            ordinary=selection.authority_kind in {"documented", "unqualified"},
+            ordinary=selection.authority_kind in {"documented", "unqualified"}
+            or cache_revision == 3,
         ),
         service_policy=service,
         scope=context.scope,
@@ -1133,7 +1141,7 @@ class PreparedRequestV4(PreparedRequest, _TransportModel):
 
 
 def cache_candidate_capabilities(
-    spec: RunSpecV3, scope: NativeProjectionScopeV1
+    spec: RunSpecV3, scope: NativeProjectionScopeV1, *, ordinary: bool = False
 ) -> CapabilityProfile:
     """Supported offline wire shapes, with no assertion of serving eligibility."""
     validate_openai_explicit_scope(scope)
@@ -1151,7 +1159,14 @@ def cache_candidate_capabilities(
         grouped=True,
         explanations=True,
         ties=True,
-        generation=generation_capabilities(spec, scope, generation),
+        generation=generation_capabilities(
+            spec,
+            scope,
+            generation,
+            ordinary=ordinary
+            and spec.generation is not None
+            and spec.generation.reasoning is not None,
+        ),
     )
 
 
@@ -1170,7 +1185,7 @@ def _validate_scope(spec: RunSpecV3, context: ProductionContext) -> None:
         except PackageNotFoundError:
             raise TransportIntegrityError() from None
         generation_profile = cache_candidate_capabilities(
-            checked, context.scope
+            checked, context.scope, ordinary=context.kind == "openai-production-v1"
         ).generation
     elif context.kind == "openai-study-candidate-v1":
         from judgmentllm.study.admission import study_generation

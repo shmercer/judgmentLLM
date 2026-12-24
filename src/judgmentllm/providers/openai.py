@@ -288,7 +288,11 @@ class OpenAIAdapter:
         if spec.cache_policy_version == 3 and isinstance(spec, RunSpecV3):
             from judgmentllm.production_transport import cache_candidate_capabilities
 
-            return cache_candidate_capabilities(spec, self.transport_context.scope)
+            return cache_candidate_capabilities(
+                spec,
+                self.transport_context.scope,
+                ordinary=self.transport_context.kind == "openai-production-v1",
+            )
         if self.transport_context.kind == "openai-study-candidate-v1":
             from judgmentllm.study.admission import guarded_capabilities
 

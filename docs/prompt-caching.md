@@ -143,6 +143,14 @@ Selected cumulative text boundaries carry ephemeral block annotations. The
 student suffix is unmarked. The native format, eligible generation controls
 and provider defaults retain their existing behavior.
 
+OpenAI Responses live and managed bulk-live and Anthropic Messages native
+Batch preparation can validate the SDK fields for requested reasoning
+alongside explicit caching. For a compatible new model without documented
+reasoning behavior, the reported validation is limited to the SDK wire
+shape. Known incompatibilities still fail validation. Cache eligibility,
+scientific projection, and the selected Batch route's dispatch requirements
+remain independent checks.
+
 ```yaml
 prompt:
   structured_output: native

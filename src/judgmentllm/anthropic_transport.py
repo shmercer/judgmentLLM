@@ -581,7 +581,7 @@ class OutputCommitmentV5(_TransportModel):
             ordinary=(
                 self.selection.authority_kind in {"documented", "unqualified"}
                 or is_batch
-                and self.request_policy.cache == "off"
+                and self.request_policy.cache in {"off", "explicit_semantic"}
                 and self.projection is not None
             ),
         )

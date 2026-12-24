@@ -30,6 +30,7 @@ from judgmentllm import (
 from judgmentllm.cache_policy import CacheBreakpoint, validate_openai_explicit_scope
 from judgmentllm.cli import app
 from judgmentllm.config import RunSpecV3, load_run_spec
+from judgmentllm.execution import execute_run
 from judgmentllm.output_contracts import RubricOutputContract, wire_winner_ids
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
@@ -1291,6 +1292,81 @@ def test_failed_changed_subset_leaves_no_new_intent(
     assert not (
         directory / "cache-advisories" / f"{new_receipt.commitment_sha256}.json"
     ).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["live", "bulk_live"])
+async def test_sdk_shape_reasoning_with_explicit_responses_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    config = _config(tmp_path)
+    data = json.loads(config.read_text())
+    data.update(model="gpt-6.3-astra", account_scope=None)
+    data["execution"]["mode"] = mode
+    data["generation"] = {"max_output_tokens": 256, "reasoning": {"effort": "low"}}
+    config.write_text(json.dumps(data), encoding="utf-8")
+    store = tmp_path / "run"
+    with _prepare(config, store) as prepared:
+        wire = _frozen_wires(prepared)[0]
+        spec = prepared.spec
+    policy = wire.output_commitment.reasoning_policy
+    assert policy is not None and policy.capabilities.sdk_shape_only
+    assert policy.capabilities.documented_default_effort is None
+    body = json.loads(wire.payload)
+    assert body["model"] == "gpt-6.3-astra"
+    assert body["reasoning"] == {"effort": "low"}
+    assert body["prompt_cache_options"] == {"mode": "explicit"}
+    assert body["input"][0]["content"][0]["prompt_cache_breakpoint"] == {
+        "mode": "explicit"
+    }
+
+    calls: list[httpx2.Request] = []
+
+    def receive(request: httpx2.Request) -> httpx2.Response:
+        sending = openai._INVOKING.get()
+        assert isinstance(sending, PreparedRequestV4)
+        calls.append(request)
+        assert request.content == sending.payload
+        request_body = json.loads(request.content)
+        assert request_body["reasoning"] == body["reasoning"]
+        assert request_body["prompt_cache_options"] == body["prompt_cache_options"]
+        contract = sending.output_commitment.contract
+        assert isinstance(contract, RubricOutputContract)
+        response = envelope(
+            "responses",
+            json.dumps(
+                {
+                    "scores": [
+                        {
+                            "trait_id": trait.trait_id,
+                            "category_label": trait.levels[0].label,
+                        }
+                        for trait in contract.traits
+                    ]
+                }
+            ),
+        )
+        response["service_tier"] = "default"
+        return httpx2.Response(200, json=response)
+
+    monkeypatch.setattr(openai, "_resolve_credentials", _synthetic_credentials)
+    monkeypatch.setattr(_auth, "_resolve_credentials", _synthetic_credentials)
+    adapter = openai.OpenAIAdapter(
+        wire.endpoint, wire.model, http_transport=httpx2.MockTransport(receive)
+    )
+    try:
+        report = await execute_run(_RUN_ID, spec=spec, store=store, adapter=adapter)
+        assert not report.recovery_required
+        assert report.summary.successful_results > 0 and len(calls) == 2
+    finally:
+        await adapter.aclose()
+
+    data["model"] = "gpt-6-luna"
+    data["generation"]["reasoning"]["effort"] = "minimal"
+    config.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises((PreparationError, ValueError)):
+        _prepare(config, tmp_path / "known-incompatibility")
+    assert len(calls) == 2
 
 
 @pytest.mark.asyncio

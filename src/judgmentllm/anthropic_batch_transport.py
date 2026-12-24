@@ -194,7 +194,7 @@ def require_anthropic_batch(
         or spec.execution.cache_policy != "explicit"
     ):
         raise ValueError(
-            "Anthropic explicit caching is limited to offline Batch preparation"
+            "On this Anthropic Batch route, explicit caching is limited to offline Batch preparation"
         )
     native = spec.prompt.structured_output == "native"
     if (
@@ -286,7 +286,11 @@ def batch_capabilities(spec: RunSpecification) -> CapabilityProfile:
             anthropic_batch=True,
             ordinary=isinstance(spec, RunSpecV3)
             and spec.prompt.structured_output == "native"
-            and spec.execution.cache_policy == "off",
+            and (
+                spec.execution.cache_policy == "off"
+                or spec.generation is not None
+                and spec.generation.reasoning is not None
+            ),
         ),
     )
 
@@ -307,8 +311,7 @@ def _output(spec: RunSpecV3, request: PlannedRequest) -> OutputCommitmentV5:
             spec,
             scope,
             anthropic_batch=True,
-            ordinary=spec.prompt.structured_output == "native"
-            and spec.execution.cache_policy == "off",
+            ordinary=projection is not None,
         ),
         scope=scope,
         contract=contract,

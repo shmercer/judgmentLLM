@@ -272,13 +272,18 @@ def test_batch_output_commitment_requires_agreeing_identities(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ttl", ["5m", "1h"])
+@pytest.mark.parametrize("ttl, reasoning", [("5m", False), ("1h", False), ("5m", True)])
 async def test_semantic_markers_survive_pinned_batch_sdk(
-    tmp_path: Path, ttl: str
+    tmp_path: Path, ttl: str, reasoning: bool
 ) -> None:
     config = write_case(tmp_path, capture="full", count=2)
     data = load_run_spec(config).model_dump(mode="json")
-    data["model"] = "claude-sonnet-5-5"
+    data["model"] = "claude-sonnet-5-6" if reasoning else "claude-sonnet-5-5"
+    if reasoning:
+        data["generation"] = {
+            "max_output_tokens": 256,
+            "reasoning": {"effort": "medium", "mode": "adaptive"},
+        }
     data["execution"]["cache_policy"] = "explicit"
     data["prompt"].update(
         structured_output="native",
@@ -303,8 +308,25 @@ async def test_semantic_markers_survive_pinned_batch_sdk(
             _, wire = reconstruct(prepared, adapter, member)
             assert isinstance(wire, transport.PreparedAnthropicBatchRequest)
             assert wire.output_commitment.request_policy.cache_ttl == ttl
+            if reasoning:
+                policy = wire.output_commitment.reasoning_policy
+                assert policy is not None and policy.capabilities.sdk_shape_only
+                assert policy.capabilities.documented_default_effort is None
             assert wire.payload == prepared.store.read(member.payload)
     parsed = json.loads(sealed)["requests"]
+    if reasoning:
+        for row in parsed:
+            params = row["params"]
+            assert params["model"] == "claude-sonnet-5-6"
+            assert params["thinking"] == {"type": "adaptive"}
+            assert params["output_config"]["effort"] == "medium"
+        with pytest.raises(ValueError, match="limited to offline Batch preparation"):
+            transport.require_anthropic_batch(spec, for_dispatch=True)
+        data["model"] = "claude-sonnet-5-5"
+        data["generation"]["reasoning"]["mode"] = "between_tools"
+        config.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(ValueError, match="reasoning"):
+            transport.require_anthropic_batch(load_run_spec(config))
     blocks = [row["params"]["messages"][0]["content"] for row in parsed]
     assert blocks[0][0] == blocks[1][0]
     assert blocks[0][-1]["text"] != blocks[1][-1]["text"]
