@@ -159,21 +159,29 @@ def retry_disposition(
     empty: bool = False,
 ) -> BatchRunStatusV1:
     """Return this operation's evidence, even after a later selection."""
+    # Batch projects usage into a verified member receipt. The attempt table
+    # need not carry those counters, including for accepted Gemini retries.
     counts = repository.connection.execute(
-        "SELECT count(*),sum(EXISTS (SELECT 1 FROM batch_member_receipts r "
-        "WHERE r.run_id=a.run_id AND r.attempt_id=a.attempt_id)), "
-        "sum(a.input_tokens),sum(a.output_tokens),"
-        "sum(a.cache_read_tokens),sum(a.cache_write_tokens), "
-        "sum(EXISTS (SELECT 1 FROM batch_member_receipts r "
-        "WHERE r.run_id=a.run_id AND r.attempt_id=a.attempt_id "
-        "AND (json_extract(r.record_json,'$.kind')<>'response' OR EXISTS ("
-        "SELECT 1 FROM attempt_tasks t JOIN results s ON s.run_id=t.run_id "
-        "AND s.attempt_id=t.attempt_id AND s.task_id=t.task_id WHERE t.run_id=a.run_id "
-        "AND t.attempt_id=a.attempt_id AND s.status<>'complete')))), "
-        "sum((a.input_tokens IS NULL OR a.output_tokens IS NULL) AND EXISTS ("
-        "SELECT 1 FROM batch_members m JOIN submissions s ON s.run_id=m.run_id AND s.batch_uid=m.batch_uid "
-        "WHERE m.run_id=a.run_id AND m.attempt_id=a.attempt_id AND s.certainty IN ('accepted','unknown'))) "
-        "FROM attempts a WHERE a.run_id=? AND a.authorization_id=?",
+        """SELECT count(*),count(r.attempt_id),
+          sum(json_extract(r.record_json,'$.usage.input_tokens')),
+          sum(json_extract(r.record_json,'$.usage.output_tokens')),
+          sum(json_extract(r.record_json,'$.usage.cache_read_tokens')),
+          sum(json_extract(r.record_json,'$.usage.cache_write_tokens')),
+          sum(r.attempt_id IS NOT NULL AND (json_extract(r.record_json,'$.kind')<>'response'
+            OR EXISTS (
+              SELECT 1 FROM attempt_tasks t JOIN results s ON s.run_id=t.run_id
+                AND s.attempt_id=t.attempt_id AND s.task_id=t.task_id
+              WHERE t.run_id=a.run_id AND t.attempt_id=a.attempt_id AND s.status<>'complete'
+            ))),
+          sum((json_extract(r.record_json,'$.usage.input_tokens') IS NULL
+            OR json_extract(r.record_json,'$.usage.output_tokens') IS NULL) AND EXISTS (
+              SELECT 1 FROM batch_members m JOIN submissions s ON s.run_id=m.run_id
+                AND s.batch_uid=m.batch_uid
+              WHERE m.run_id=a.run_id AND m.attempt_id=a.attempt_id AND s.certainty IN ('accepted','unknown')
+            ))
+        FROM attempts a LEFT JOIN batch_member_receipts r
+          ON r.run_id=a.run_id AND r.attempt_id=a.attempt_id
+        WHERE a.run_id=? AND a.authorization_id=?""",
         (status.run_id, operation_id),
     ).fetchone()
     science = repository.connection.execute(

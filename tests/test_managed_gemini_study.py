@@ -792,6 +792,10 @@ def test_installed_gemini_recovers_a_frozen_all_selection_after_lost_return(
     assert frozen["operation_id"] == second_id
     assert original["disposition"] == frozen["disposition"] == "settled"
     assert original["authorized_requests"] == frozen["authorized_requests"] == 1
+    for operation in (original, frozen):
+        assert operation["known_input_tokens"] == 7
+        assert operation["known_output_tokens"] == 3
+        assert operation["unknown_usage_requests"] == 0
     assert service.calls() == before
 
 
