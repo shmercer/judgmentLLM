@@ -136,7 +136,16 @@ if (phase == "prepare") {
   saveRDS(seal(before), "prepared-seal.rds")
   if (provider == "openai" && is_launch) {
     unsupported <- spec
-    unsupported$execution$explanations <- TRUE
+    if (direct && current) {
+      explained <- spec
+      explained$execution$explanations <- TRUE
+      explained_run <- prepare_scoring_live(explained, "explained")
+      explained_wire <- preview_scoring_live(explained_run, ids[[1L]])$requests[[1L]]
+      stopifnot(grepl('"explanation"', explained_wire$payload_text, fixed = TRUE))
+      unsupported$generation <- generation_spec(max_output_tokens = 128001L)
+    } else {
+      unsupported$execution$explanations <- TRUE
+    }
     fault <- tryCatch({
       if (direct) prepare_scoring_live(unsupported, "unsupported")
       else {
@@ -144,8 +153,14 @@ if (phase == "prepare") {
         prepare_pairwise_live(unsupported, "unsupported", "unsupported", "unsupported.json")
       }
     }, error = identity)
-    stopifnot(inherits(fault, "error"), grepl("native output|native schema", conditionMessage(fault),
-                                              ignore.case = TRUE))
+    stopifnot(inherits(fault, "error"))
+    if (direct && current) {
+      stopifnot(inherits(fault, "rubricllm_backend_command_error"),
+                identical(fault$category, "unsupported_capability"),
+                identical(fault$retryable, FALSE))
+    } else {
+      stopifnot(grepl("native output|native schema", conditionMessage(fault), ignore.case = TRUE))
+    }
   }
 } else if (phase == "launch") {
   spec <- readRDS("configuration.rds")
