@@ -573,6 +573,99 @@ def batch_scheduling_witnesses(
     run_case("anthropic", limited=True)
 
 
+def g2_ordinary_witness(
+    package: str,
+    checkout: Path,
+    stage: Path,
+    source: Path,
+    scratch: Path,
+    rscript: str,
+    env: dict[str, str],
+) -> None:
+    model = runpy.run_path(str(HERE / "fixture.py"))["G2_FIXTURE_MODEL"]
+    driver = checkout / (
+        "scripts/check-g2-ordinary.R"
+        if package == "rubricLLM"
+        else ".github/scripts/check-g2-ordinary.R"
+    )
+
+    def check_route(route: str, expected: int, gemini: str | None = None) -> None:
+        work = scratch / f"g2-{route}"
+        work.mkdir(mode=0o700)
+        batch = gemini == "batch_native"
+        console = launcher(
+            stage, source, "batch-scheduling" if batch else "generative", work
+        )
+        wire = work / "generative-wire.jsonl"
+        keys = {"OPENAI_API_KEY": "synthetic-managed-r-generative"}
+        service = None
+        environment = {
+            **env,
+            "G2_OFFLINE_R_FIXTURE": "true",
+            "G2_FIXTURE_OPENAI_MODEL": model,
+            "MANAGED_R_CONSOLE": str(console),
+        }
+        if route == "decisions":
+            environment["G2_FIXTURE_DECISIONS"] = "true"
+        if gemini:
+            environment["G2_FIXTURE_GEMINI_MODE"] = gemini
+            keys = {"GOOGLE_API_KEY": "synthetic-managed-r-generative"}
+        if batch:
+            (work / "scheduled-provider").write_text("gemini\n", encoding="ascii")
+            fixture = runpy.run_path(str(source / "scripts/gemini_batch_fixture.py"))
+            service = fixture["Service"](work)
+            keys = {"GOOGLE_API_KEY": fixture["CONFIGURED_KEY"]}
+            for name, value in {
+                "study_prepare": True,
+                "study_pure_success": True,
+                "named_cache": True,
+                "shards": 2,
+                "model": "models/gemini-compatible-synthetic-vnext",
+                "pairwise": package == "pairwiseLLM",
+            }.items():
+                service.set(name, value)
+        execute(rscript, "--vanilla", driver, "prepare", cwd=work, env=environment)
+        assert not wire.exists()
+        if service is not None:
+            assert not service.calls()
+        execute(
+            rscript,
+            "--vanilla",
+            driver,
+            "execute",
+            cwd=work,
+            timeout=420,
+            env={**environment, **keys},
+        )
+        if service is not None:
+            before = service.calls()
+            assert before.count("cache") == 1 and before.count("create") == expected
+            for slot in range(expected):
+                (row,) = service.get("named_rows", slot)
+                assert (
+                    row["request"]["cachedContent"]
+                    == "cachedContents/Synthetic_Cache_1"
+                )
+        else:
+            before = wire.read_bytes()
+            records = [json.loads(line) for line in before.splitlines()]
+            assert sum(record["event"] == "send" for record in records) == expected
+            assert sum(record["event"] == "cache" for record in records) == int(
+                bool(gemini)
+            )
+        execute(rscript, "--vanilla", driver, "reopen", cwd=work, env=environment)
+        if service is not None:
+            assert service.calls() == before
+        else:
+            assert wire.read_bytes() == before
+
+    check_route("cached-live", 2)
+    if package == "pairwiseLLM":
+        check_route("decisions", 4)
+    for mode in ("live", "bulk_live", "batch_native"):
+        check_route(f"gemini-{mode}", 2, gemini=mode)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", choices=["rubricLLM", "pairwiseLLM"])
@@ -580,6 +673,8 @@ def main() -> None:
         parser.add_argument(name, type=lambda value: Path(value).resolve())
     parser.add_argument("--require-public-generative", action="store_true")
     parser.add_argument("--require-batch-scheduling", action="store_true")
+    parser.add_argument("--require-g2-ordinary", action="store_true")
+    parser.add_argument("--only-g2-ordinary", action="store_true")
     parser.add_argument(
         "--batch-study-scale", choices=["openai", "anthropic", "gemini"]
     )
@@ -666,6 +761,11 @@ def main() -> None:
         env=env,
         timeout=420,
     )
+
+    if options.require_g2_ordinary or options.only_g2_ordinary:
+        g2_ordinary_witness(package, checkout, stage, source, scratch, rscript, env)
+        if options.only_g2_ordinary:
+            return
 
     if options.batch_study_scale:
         batch_scheduling_witnesses(

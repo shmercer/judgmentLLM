@@ -88,14 +88,20 @@ def require_openai_batch(spec: RunSpecification) -> RunSpecV3:
         raise ValueError("OpenAI Batch requires V3 generative and no tier/bulk limits")
     if spec.prompt.structured_output == "native" and (
         spec.endpoint != "responses"
-        or spec.model not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
         or spec.prompt.native_mechanism != OPENAI_CACHE_MECHANISM
     ):
         raise ValueError(
-            "OpenAI Batch native output requires exact "
-            "gpt-6-luna or gpt-6.1-terra Responses with openai.responses.text.format"
+            "OpenAI Batch native output requires Responses with openai.responses.text.format"
         )
     if is_native_comparative(spec):
+        if spec.model not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS:
+            from judgmentllm.lifecycle_models import LifecycleError
+
+            raise LifecycleError(
+                "unsupported_capability",
+                "The OpenAI native comparative Batch seal supports "
+                "gpt-6-luna and gpt-6.1-terra",
+            )
         if (
             spec.allow_ties
             or spec.execution.explanations
@@ -118,7 +124,7 @@ def require_openai_batch(spec: RunSpecification) -> RunSpecV3:
         )
     scope = scope_for(spec.endpoint, spec.model)
     if spec.cache_policy_version == 3 and spec.execution.cache_policy == "explicit":
-        validate_openai_explicit_scope(scope, batch=True)
+        validate_openai_explicit_scope(scope)
     elif spec.execution.cache_policy == "off" and spec.prompt.cache_breakpoints is None:
         validate_openai_off(scope)
     else:
@@ -135,7 +141,6 @@ def ordinary_partition(
         isinstance(spec, RunSpecV3)
         and spec.provider == "openai"
         and spec.endpoint == "responses"
-        and spec.model in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
         and spec.prompt.structured_output == "native"
         and (
             spec.execution.cache_policy == "off"
@@ -159,14 +164,22 @@ def _ordinary_job_partition(
     # https://developers.openai.com/api/docs/models/gpt-6.1-terra
     baseline = {"gpt-6-luna": 20_000_000, "gpt-6.1-terra": 3_000_000}
     requests = min(options.max_requests, OPENAI_STUDY_MAX_REQUESTS)
+    queue_tokens = options.queue_input_tokens or baseline.get(model)
     return OpenAIOrdinaryPartitionV1(
         envelope_version=3,
         max_requests=requests,
         max_input_bytes=min(options.max_input_bytes, OPENAI_STUDY_MAX_INPUT_BYTES),
         max_result_source_bytes=requests * OPENAI_ORDINARY_RESULT_RECORD_BYTES,
-        queue_input_tokens=options.queue_input_tokens or baseline[model],
-        utilization_percent=options.utilization_percent,
-        queue_source="caller" if options.queue_input_tokens else "openai_build_2026_12",
+        queue_input_tokens=queue_tokens,
+        utilization_percent=options.utilization_percent
+        if queue_tokens is not None
+        else None,
+        queue_source=(
+            "caller" if options.queue_input_tokens else "openai_build_2026_12"
+        )
+        if queue_tokens is not None
+        else None,
+        original_admission="provider_capacity" if queue_tokens is None else None,
         requested=options,
     )
 
@@ -227,7 +240,11 @@ def build_output(spec: RunSpecification, request: PlannedRequest) -> OutputCommi
             if checked.prompt.cache_breakpoints is not None
             else None
         ),
-        reasoning_policy=build_reasoning_policy(checked, scope),
+        reasoning_policy=build_reasoning_policy(
+            checked,
+            scope,
+            ordinary=ordinary_partition(checked) is not None,
+        ),
         service_policy=service_policy(checked),
         scope=scope,
         contract=contract,

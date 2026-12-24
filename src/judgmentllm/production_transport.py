@@ -19,7 +19,6 @@ from pydantic import Field, field_validator, model_validator
 from judgmentllm.cache_policy import (
     OPENAI_CACHE_MECHANISM,
     OPENAI_CACHE_TTL,
-    OPENAI_EXPLICIT_BATCH_ROUTES,
     CacheAnchor,
     CacheBreakpoint,
     CachePolicyVersion,
@@ -546,6 +545,10 @@ class OutputCommitmentV4(_TransportModel):
 
     @model_validator(mode="after")
     def exact_representation(self) -> OutputCommitmentV4:
+        ordinary_reasoning = self.selection.authority_kind in {
+            "documented",
+            "unqualified",
+        }
         if (self.cache_policy_version == 3) != (self.cache_breakpoints is not None):
             raise ValueError("cache revision differs from breakpoint intent")
         if self.cache_policy_version == 2:
@@ -553,11 +556,10 @@ class OutputCommitmentV4(_TransportModel):
         if self.cache_policy_version == 3:
             batch = False
             model = self.scope.model
-            if (
-                self.scope.provider,
-                self.scope.endpoint,
-                model,
-            ) in OPENAI_EXPLICIT_BATCH_ROUTES and model is not None:
+            if (self.scope.provider, self.scope.endpoint) == (
+                "openai",
+                "responses",
+            ) and model is not None:
                 from judgmentllm.batch_models import OpenAIBatchContextV1
                 from judgmentllm.openai_batch_transport import (
                     native_responses_authority,
@@ -570,7 +572,7 @@ class OutputCommitmentV4(_TransportModel):
                 batch = (
                     self.context_sha256 == self.selection.authority_sha256 == authority
                 )
-            validate_openai_explicit_scope(self.scope, batch=batch)
+            validate_openai_explicit_scope(self.scope)
             if (
                 self.contract.presentation_version != 2
                 or self.selection.mechanism != OPENAI_CACHE_MECHANISM
@@ -581,11 +583,38 @@ class OutputCommitmentV4(_TransportModel):
                 or (batch and self.service_policy.requested_tier is not None)
             ):
                 raise ValueError("explicit cache candidate scope differs")
+            if not batch and model is not None:
+                live_context = production_context_for_identity(
+                    "openai", "responses", model
+                )
+                ordinary_reasoning = self.context_sha256 == production_context_digest(
+                    live_context
+                ) and self.selection.authority_sha256 == _authority_sha256(live_context)
+        if (
+            self.reasoning_policy is not None
+            and self.reasoning_policy.capabilities.sdk_shape_only
+            and self.selection.authority_kind == "qualification_probe"
+            and self.cache_policy_version == 2
+            and self.scope.endpoint == "responses"
+            and self.scope.model is not None
+            and self.selection.mechanism == "openai.responses.text.format"
+        ):
+            from judgmentllm.batch_models import OpenAIBatchContextV1
+            from judgmentllm.openai_batch_transport import native_responses_authority
+
+            ordinary_reasoning = (
+                self.context_sha256
+                == self.selection.authority_sha256
+                == native_responses_authority(
+                    OpenAIBatchContextV1(endpoint="responses", model=self.scope.model)
+                )
+            )
         verify_policy_scope(
             self.reasoning_policy,
             self.scope,
             self.service_policy,
             self.selection.requested_mechanism,
+            ordinary=ordinary_reasoning,
         )
         raw = serialize_output_schema(self.contract)
         if (
@@ -666,6 +695,7 @@ def _build_output_commitment_v4(
         strict=spec.strict_capabilities,
         qualification="qualification" in context.kind
         or context.kind.endswith("-study-candidate-v1"),
+        provider_entitlement=context.kind == "openai-production-v1",
     )
     contract = _contract(
         spec,
@@ -693,7 +723,12 @@ def _build_output_commitment_v4(
             if spec.prompt.cache_breakpoints is not None
             else None
         ),
-        reasoning_policy=build_reasoning_policy(spec, context.scope),
+        reasoning_policy=build_reasoning_policy(
+            spec,
+            context.scope,
+            ordinary=selection.authority_kind in {"documented", "unqualified"}
+            or cache_revision == 3,
+        ),
         service_policy=service,
         scope=context.scope,
         contract=contract,
@@ -898,8 +933,7 @@ class TransportCommitmentV2(_TransportModel):
         if self.explicit_cache is not None:
             validate_openai_explicit_scope(self.scope)
             if (
-                self.bulk_live
-                or self.presentation_version != 2
+                self.presentation_version != 2
                 or self.context_kind != "openai-production-v1"
                 or self.mechanism != OPENAI_CACHE_MECHANISM
                 or self.selection.policy != "native"
@@ -1107,7 +1141,7 @@ class PreparedRequestV4(PreparedRequest, _TransportModel):
 
 
 def cache_candidate_capabilities(
-    spec: RunSpecV3, scope: NativeProjectionScopeV1
+    spec: RunSpecV3, scope: NativeProjectionScopeV1, *, ordinary: bool = False
 ) -> CapabilityProfile:
     """Supported offline wire shapes, with no assertion of serving eligibility."""
     validate_openai_explicit_scope(scope)
@@ -1121,11 +1155,16 @@ def cache_candidate_capabilities(
         ),
     )
     return CapabilityProfile(
-        modes=("live",),
+        modes=("live", "bulk_live"),
         grouped=True,
         explanations=True,
         ties=True,
-        generation=generation_capabilities(spec, scope, generation),
+        generation=generation_capabilities(
+            spec,
+            scope,
+            generation,
+            ordinary=ordinary,
+        ),
     )
 
 
@@ -1144,7 +1183,7 @@ def _validate_scope(spec: RunSpecV3, context: ProductionContext) -> None:
         except PackageNotFoundError:
             raise TransportIntegrityError() from None
         generation_profile = cache_candidate_capabilities(
-            checked, context.scope
+            checked, context.scope, ordinary=context.kind == "openai-production-v1"
         ).generation
     elif context.kind == "openai-study-candidate-v1":
         from judgmentllm.study.admission import study_generation
@@ -1160,6 +1199,7 @@ def _validate_scope(spec: RunSpecV3, context: ProductionContext) -> None:
                 if context.kind == "openai-production-v1"
                 else None
             ),
+            ordinary=context.kind == "openai-production-v1",
         )
     report = validate_generation(checked, capabilities=generation_profile)
     if not report.valid:

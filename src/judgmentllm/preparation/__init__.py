@@ -327,6 +327,12 @@ def _manifest(
             batch_member_count=0,
             batch_index_sha256="0" * 64,
         )
+        if spec.provider == "gemini" and spec.cache_policy_version == 3:
+            if gemini_manifest_type is not ExecutableRunManifestV20:
+                raise PreparationError(
+                    "Gemini Batch named caching requires a managed study partition"
+                )
+            manifest_data.update(cache_policy_version=3, gemini_cache_binding_version=1)
         if gemini_stream_result_file:
             from judgmentllm.batch_models import GEMINI_STREAM_RESULT_FILE_BYTES
 
@@ -685,7 +691,11 @@ def prepare_run(
                 )
             else:
                 gemini_batch = (
-                    study_execution_context(spec, _gemini_study_capacity)
+                    study_execution_context(
+                        spec,
+                        _gemini_study_capacity,
+                        ordinary=_managed_scope is not None,
+                    )
                     if _gemini_study_capacity is not None
                     else execution_context(spec)
                     if _gemini_execution
@@ -771,8 +781,14 @@ def prepare_run(
             from judgmentllm.transport_dispatch import context_protocol
 
             protocol = context_protocol(transport_context)
-            if spec.cache_policy_version == 3 and protocol != "production":
-                raise PreparationError("explicit caching requires the OpenAI transport")
+            if spec.cache_policy_version == 3 and protocol not in {
+                "production",
+                "anthropic",
+                "gemini",
+            }:
+                raise PreparationError(
+                    "Explicit caching is unsupported for this live transport"
+                )
             if protocol == "production":
                 from judgmentllm.cache_policy import (
                     validate_openai_explicit_scope,
@@ -806,6 +822,9 @@ def prepare_run(
                 from judgmentllm.persistence.authority_repository import (
                     authority_repository,
                 )
+                from judgmentllm.persistence.runtime_provenance import (
+                    record_managed_runtime_provenance,
+                )
 
                 with authority_repository(store) as catalog:
                     _require_new_run(catalog, run_id)
@@ -820,6 +839,8 @@ def prepare_run(
                                 "INSERT INTO batch_runs VALUES (?,?)",
                                 (run_id, canonical_bytes(gemini_batch).decode()),
                             )
+                    original_generation = catalog.original_generation
+                record_managed_runtime_provenance(store, run_id, original_generation)
                 executor = _managed_scope.enter_context(managed_executor(store, run_id))
                 repository = _managed_scope.enter_context(executor.repository())
                 token = executor.owner.token
@@ -951,6 +972,9 @@ def prepare_run(
                 from judgmentllm.anthropic_batch_transport import (
                     ordinary_partition as anthropic_partition,
                 )
+                from judgmentllm.cache_policy import (
+                    OPENAI_RESPONSES_BATCH_NATIVE_MODELS,
+                )
                 from judgmentllm.openai_batch_transport import ordinary_partition
 
                 managed_explicit = (
@@ -975,11 +999,7 @@ def prepare_run(
                     and manifest.batch_context.limits == BatchLimitsV1()
                     else None
                 )
-                if (
-                    partition is not None
-                    and repository.managed_authority
-                    and not managed_explicit
-                ):
+                if partition is not None and repository.managed_authority:
                     partition = partition.with_provider_capacity()
                 messages_partition = None
                 if (
@@ -1002,11 +1022,7 @@ def prepare_run(
                         if concurrency_supplied is not None
                         else "concurrency" in spec.execution.model_fields_set
                     )
-                    if (
-                        messages_partition is not None
-                        and repository.managed_authority
-                        and not managed_explicit
-                    ):
+                    if messages_partition is not None and repository.managed_authority:
                         if messages_partition.envelope_version == 2:
                             messages_partition = (
                                 messages_partition.with_provider_capacity(
@@ -1061,6 +1077,8 @@ def prepare_run(
                         or _openai_partition_override is not None
                         or processing_capacity is not None
                         or manifest.cache_policy_version == 3
+                        or manifest.batch_context.model
+                        not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
                     )
                     if not wave_run:
                         ((shard, _),) = iter_verified_batch_shards(repository, manifest)

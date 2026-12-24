@@ -201,6 +201,12 @@ _HAIKU_DIRECT = replace(_HAIKU, bind_responses=True)
 _SONNET = OrdinaryBatchScope(
     "Sonnet", SONNET_SENDER, "batch/anthropic-ordinary-sonnet-create.json", True
 )
+_MESSAGES = OrdinaryBatchScope(
+    "Messages",
+    "anthropic-ordinary-messages-sender",
+    "batch/anthropic-ordinary-messages-create.json",
+    True,
+)
 
 
 def _read_screened_reference(
@@ -2376,8 +2382,15 @@ def ordinary_batch_scope(
     manifest: ExecutableRunManifestV14,
 ) -> OrdinaryBatchScope | None:
     settings = manifest.generation.settings
+    managed = (
+        manifest.ordinary_partition is not None
+        and manifest.ordinary_partition.original_admission == "provider_capacity"
+    )
     if (
-        manifest.execution.cache_policy != "off"
+        (
+            manifest.execution.cache_policy != "off"
+            and not (managed and manifest.cache_policy_version == 3)
+        )
         or (manifest.batch_shard_count != 1 and manifest.ordinary_partition is None)
         or settings is None
         or settings.max_output_tokens is None
@@ -2391,7 +2404,9 @@ def ordinary_batch_scope(
             manifest.ordinary_partition is not None
             or 1 <= manifest.batch_member_count <= ORDINARY_COMPARATIVE_MAX_MEMBERS
         ) and settings.max_output_tokens <= 2048:
-            return {"claude-haiku-5-5": _HAIKU, "claude-sonnet-5-5": _SONNET}.get(model)
+            return {"claude-haiku-5-5": _HAIKU, "claude-sonnet-5-5": _SONNET}.get(
+                model, _MESSAGES if managed else None
+            )
         return None
     if manifest.task_kind != "rubric":
         return None
@@ -2417,6 +2432,8 @@ def ordinary_batch_scope(
             return _HAIKU_DIRECT
         if model == "claude-sonnet-5-5":
             return _SONNET
+        if managed:
+            return _MESSAGES
     return None
 
 

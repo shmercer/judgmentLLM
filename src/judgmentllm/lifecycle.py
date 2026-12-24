@@ -77,6 +77,11 @@ from judgmentllm.execution.decisions_retry import (
     register_decisions_retry,
 )
 from judgmentllm.execution.exports import export_run
+from judgmentllm.execution.gemini_cache import (
+    GeminiCacheLifetime,
+    GeminiCacheUnresolved,
+    gemini_cache_usage,
+)
 from judgmentllm.execution.retry import (
     authorize_subset_retry,
     require_additional_attempts,
@@ -114,6 +119,7 @@ from judgmentllm.persistence._authority_io import (
     AuthorityVolumeError,
     FileIdentity,
     named_identity,
+    qualify_volume,
     sync_file,
     verified_descriptor,
 )
@@ -463,6 +469,8 @@ def _safe_provider_diagnostic(error: BaseException) -> tuple[ErrorCategory, str]
 
     if isinstance(error, BulkTokenBoundError):
         return "validation", str(error)
+    if isinstance(error, (GeminiCacheLifetime, GeminiCacheUnresolved)):
+        return "execution", str(error)
 
     if isinstance(
         error,
@@ -671,7 +679,7 @@ def _require_presentation(spec: RunSpecification) -> None:
     if spec.provider == "gemini" and spec.execution.mode == "batch_native":
         from judgmentllm.gemini_batch_transport import require_gemini_batch
 
-        require_gemini_batch(spec)
+        require_gemini_batch(spec, ordinary=True)
         return
     if isinstance(spec, RunSpecV3) and spec.execution.mode == "batch_native":
         if spec.provider == "anthropic":
@@ -714,7 +722,7 @@ def _profile(
     if spec.provider == "gemini" and spec.execution.mode == "batch_native":
         from judgmentllm.gemini_batch_transport import require_gemini_batch
 
-        require_gemini_batch(spec)
+        require_gemini_batch(spec, ordinary=True)
         if capabilities is not None:
             raise ValueError(
                 "Gemini Batch preparation cannot acquire serving capabilities"
@@ -876,8 +884,6 @@ def _profile(
             spec.endpoint, spec.model, concurrency=spec.execution.concurrency
         )
         profile = adapter.capabilities(spec)
-        if spec.cache_policy_version == 3:
-            return profile
         if allow_invalid and not validate_run(spec, capabilities=profile).valid:
             return profile
         from judgmentllm.providers.openai import OpenAIConfigurationError
@@ -894,6 +900,50 @@ def _profile(
     return profile
 
 
+def _gemini_validation_scratch(
+    validation: ExitStack,
+    configuration: RunSpecification | str | Path,
+    spec: RunSpecV3,
+) -> Path:
+    """Select a writable qualified location for the disposable offline compiler."""
+    candidates = [
+        discover_store(None, spec).parent,
+        spec.input.path.parent,
+        Path.cwd(),
+        Path.home(),
+    ]
+    if isinstance(configuration, (str, Path)):
+        candidates.insert(0, Path(configuration).parent)
+    try:
+        candidates.insert(0, Path(tempfile.gettempdir()))
+    except OSError:
+        pass
+
+    checked: set[Path] = set()
+    for candidate in candidates:
+        try:
+            parent = candidate.resolve(strict=True)
+            if parent in checked:
+                continue
+            checked.add(parent)
+            qualify_volume(parent)
+            temporary = validation.enter_context(
+                tempfile.TemporaryDirectory(
+                    prefix="judgmentllm-validation-", dir=parent
+                )
+            )
+        except (AuthorityVolumeError, OSError, RuntimeError):
+            continue
+        return Path(temporary) / "store"
+
+    raise AuthorityVolumeError(
+        "Gemini Batch validation needs private writable scratch on a supported "
+        "local filesystem. Run validation from a trusted local directory or set "
+        "the system temporary directory to one on ext4 with barriers, APFS, or "
+        "fixed NTFS as appropriate for your platform."
+    )
+
+
 def validate_inputs(
     spec_or_path: RunSpecification | str | Path,
     *,
@@ -902,6 +952,8 @@ def validate_inputs(
 ) -> InputValidationReport:
     """Validate all inputs offline; return at most 100 safe issues, with totals."""
     from judgmentllm.cache_advisory import cache_advisory_report
+    from judgmentllm.gemini_batch_capacity import GeminiBatchStudyCapacityV1
+    from judgmentllm.gemini_batch_transport import GEMINI_BATCH_NATIVE_MODELS
 
     issues: tuple[ValidationIssue, ...] = ()
     try:
@@ -921,20 +973,63 @@ def validate_inputs(
                     total_issues=len(issues),
                     truncated=len(issues) > 100,
                 )
-            with (
-                tempfile.TemporaryDirectory(
-                    prefix="judgmentllm-validation-"
-                ) as temporary,
-                prepare_run(
-                    spec_or_path,
-                    store=Path(temporary) / "store",
-                    run_id="validation",
-                    capabilities=profile,
-                    exhaustive_rendering=exhaustive_rendering,
-                    transport_context=_offline_context(spec),
-                    _batch_adapter=_offline_batch_adapter(spec),
-                ) as prepared,
-            ):
+            with ExitStack() as validation:
+                managed_scope = None
+                gemini_capacity = None
+                if (
+                    isinstance(spec, RunSpecV3)
+                    and spec.provider == "gemini"
+                    and spec.execution.mode == "batch_native"
+                    and spec.prompt.structured_output == "native"
+                    and (
+                        spec.cache_policy_version == 3
+                        or spec.model not in GEMINI_BATCH_NATIVE_MODELS
+                        or spec.execution.batch_capacity is not None
+                    )
+                ):
+                    # Run the configured compiler in disposable storage, without
+                    # minting a seal in the user's actual run directory.
+                    try:
+                        root = _gemini_validation_scratch(
+                            validation, spec_or_path, spec
+                        )
+                        ManagedCatalog(root).bootstrap()
+                    except (AuthorityRuntimeError, AuthorityVolumeError) as error:
+                        issues += (
+                            ValidationIssue(
+                                code="unsupported_capability",
+                                field="storage",
+                                message=str(error),
+                                severity="error",
+                            ),
+                        )
+                        return InputValidationReport(
+                            valid=False,
+                            issues=issues[:100],
+                            total_issues=len(issues),
+                            truncated=len(issues) > 100,
+                        )
+                    managed_scope = validation.enter_context(ExitStack())
+                    gemini_capacity = GeminiBatchStudyCapacityV1(backend="developer")
+                else:
+                    temporary = validation.enter_context(
+                        tempfile.TemporaryDirectory(prefix="judgmentllm-validation-")
+                    )
+                    root = Path(temporary).resolve() / "store"
+                prepared = validation.enter_context(
+                    prepare_run(
+                        spec_or_path,
+                        store=root,
+                        run_id="validation",
+                        capabilities=profile,
+                        exhaustive_rendering=exhaustive_rendering,
+                        transport_context=_offline_context(spec),
+                        _batch_adapter=_offline_batch_adapter(spec),
+                        _gemini_execution=gemini_capacity is not None,
+                        _gemini_study_capacity=gemini_capacity,
+                        _managed_scope=managed_scope,
+                    )
+                )
                 sources = prepared.manifest.sources
                 return InputValidationReport(
                     valid=True,
@@ -1384,7 +1479,6 @@ async def _arun(
             readiness = getattr(adapter, "validate_credentials", None)
             if (
                 not bulk
-                and spec.cache_policy_version != 3
                 and readiness is not None
                 and (spec.provider, spec.endpoint)
                 not in {
@@ -1657,29 +1751,35 @@ def _run_with_live_progress(
     )
 
     async def execute() -> RunSummary:
-        if common is None:
-            return await operation(reporter, None)
-        heartbeat = asyncio.create_task(common.heartbeat())
+        heartbeats = [
+            asyncio.create_task(active.heartbeat())
+            for active in (reporter, common)
+            if active is not None
+        ]
         try:
             result = await operation(reporter, common)
         except asyncio.CancelledError:
-            common.emit("interrupted")
+            if common is not None:
+                common.emit("interrupted")
             raise
         except Exception:
-            common.emit("failed")
+            if common is not None:
+                common.emit("failed")
             raise
         else:
-            match result.outcome:
-                case "ok":
-                    common.emit("settled", result.decisions_progress)
-                case "partial":
-                    common.emit("partial", result.decisions_progress)
-                case "error":
-                    common.emit("failed", result.decisions_progress)
+            if common is not None:
+                match result.outcome:
+                    case "ok":
+                        common.emit("settled", result.decisions_progress)
+                    case "partial":
+                        common.emit("partial", result.decisions_progress)
+                    case "error":
+                        common.emit("failed", result.decisions_progress)
             return result
         finally:
-            heartbeat.cancel()
-            await asyncio.gather(heartbeat, return_exceptions=True)
+            for heartbeat in heartbeats:
+                heartbeat.cancel()
+            await asyncio.gather(*heartbeats, return_exceptions=True)
 
     try:
         result = asyncio.run(execute())
@@ -2700,7 +2800,21 @@ def _get_run_status(
         _errors(identifier, root),
         status_repository(root, preserve=preserve) as repository,
     ):
-        return inspect_run(repository, identifier, allow_v12_posix_read=True)
+        status = inspect_run(repository, identifier, allow_v12_posix_read=True)
+        if not control_preflight and (status.provider, status.endpoint) == (
+            "gemini",
+            "models.generate_content",
+        ):
+            cache = gemini_cache_usage(repository, identifier)
+            if cache is not None:
+                return status.model_copy(
+                    update={
+                        "gemini_cache_usage": cache,
+                        "recovery_required": status.recovery_required
+                        or cache.unresolved_creates > 0,
+                    }
+                )
+        return status
 
 
 def list_runs(

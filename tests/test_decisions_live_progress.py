@@ -69,13 +69,14 @@ def test_bulk_progress_counts_commits_when_frames_are_dropped_or_throttled(
     reporter.emit("preparing")
     reporter.bulk_started(1_000_000, 250_000, prior_debits=False)
     reporter.after_bulk_result(3)
-    now += 1
+    now += 14
     reporter.after_bulk_result(2)
     assert len(frames) == 2
 
-    now += 9
+    now += 1
     reporter.after_bulk_result(1)
     assert len(frames) == 3
+    assert frames[-1].elapsed_seconds == 15
     assert frames[-1].local is not None
     assert frames[-1].local.completed_tasks == 6
 

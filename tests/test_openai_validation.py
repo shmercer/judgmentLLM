@@ -32,6 +32,8 @@ def strict_case(
 
     monkeypatch.setattr(socket, "getaddrinfo", forbidden)
     monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr("judgmentllm.providers.openai._resolve_credentials", forbidden)
+    monkeypatch.setattr("judgmentllm._auth._resolve_credentials", forbidden)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     production_spec(directory, explanations=False, grouping="independent", traits=1)
     path = directory / "run.json"
@@ -54,20 +56,15 @@ def test_public_validation_preserves_specific_issues(
     report = validate_inputs(spec)
     assert not report.valid
     assert {issue.field for issue in report.issues if issue.severity == "error"} == {
-        "execution.cache_policy",
         "generation.temperature",
         "generation.max_output_tokens",
     }
-    assert {issue.code for issue in report.issues} == {
-        "unsupported_cache_policy",
-        "unknown_capability",
-    }
+    assert {issue.code for issue in report.issues} == {"unknown_capability"}
     result = CliRunner().invoke(app, ["validate", "--config", str(path), "--json"])
     assert result.exit_code == 2
     body = json.loads(result.stdout)
     assert body["error"]["category"] == "validation"
     assert {issue["field"] for issue in body["data"]["issues"]} == {
-        "execution.cache_policy",
         "generation.temperature",
         "generation.max_output_tokens",
     }

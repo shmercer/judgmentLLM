@@ -579,7 +579,7 @@ def test_batch_auto_keeps_text(tmp_path: Path) -> None:
         ),
         pytest.param(
             {"execution": ExecutionSpec(mode="batch_native", cache_policy="explicit")},
-            "cache off",
+            "Unsupported Gemini Developer Batch cache policy",
             id="cache",
         ),
         pytest.param(
@@ -594,7 +594,7 @@ def test_batch_auto_keeps_text(tmp_path: Path) -> None:
         pytest.param({"account_scope": "synthetic"}, "account overrides", id="account"),
         pytest.param(
             {"generation": GenerationSpec(reasoning=ReasoningSpec(effort="low"))},
-            "Gemini Batch reasoning requires exact native JSON Schema output",
+            "Gemini Batch reasoning requires native JSON Schema output",
             id="reasoning",
         ),
         pytest.param({"strict_capabilities": True}, "unverified", id="strict"),

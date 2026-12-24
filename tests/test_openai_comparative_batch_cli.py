@@ -578,6 +578,7 @@ def test_unsupported_comparative_batch_preparation_is_offline(tmp_path: Path) ->
     service = Service(tmp_path / "service.sqlite")
     config = tmp_path / "config.json"
     baseline = study_config(MODELS[0])
+    store = tmp_path / "store"
     for change in (
         {"allow_ties": True},
         {"execution": baseline["execution"] | {"explanations": True}},
@@ -612,11 +613,17 @@ def test_unsupported_comparative_batch_preparation_is_offline(tmp_path: Path) ->
             "--run",
             "001",
             "--store",
-            str(tmp_path / "store"),
+            str(store),
             study=True,
             keyring=True,
             exit_code=2,
+            error_category="unsupported_capability" if "model" in change else None,
+            error_message="The OpenAI native comparative Batch seal supports "
+            "gpt-6-luna and gpt-6.1-terra"
+            if "model" in change
+            else None,
         )
+        assert not store.exists()
     assert service.events() == []
 
 

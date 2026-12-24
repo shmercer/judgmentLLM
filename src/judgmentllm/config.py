@@ -26,10 +26,7 @@ from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
 from judgmentllm.cache_policy import (
     ANTHROPIC_CACHE_MECHANISM,
-    ANTHROPIC_EXPLICIT_BATCH_MODELS,
     OPENAI_CACHE_MECHANISM,
-    OPENAI_EXPLICIT_BATCH_ROUTES,
-    OPENAI_EXPLICIT_ROUTE,
     AnthropicCacheTTL,
     CacheBreakpoint,
     CachePolicyVersion,
@@ -237,6 +234,12 @@ class PromptSpecV3(PromptSpecV2):
     anthropic_cache_ttl: AnthropicCacheTTL | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    gemini_cache_ttl_seconds: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
+    gemini_cache_max_creates: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def explicit_route(self) -> PromptSpecV3:
@@ -330,10 +333,10 @@ class _RunSpecFields(StrictModel, Generic[_Version, _Prompt]):
             self.schema_version != 3
             or (self.provider, self.endpoint) not in ORIGINAL_LIVE_ROUTES
             or self.execution.mode == "batch_native"
-            or self.execution.cache_policy not in (None, "off")
+            or self.execution.cache_policy not in (None, "off", "explicit")
         ):
             raise ValueError(
-                "execution.original_only requires a supported V3 live route with cache off"
+                "execution.original_only requires a supported V3 live or bulk-live route"
             )
         context = cast(dict[str, object], info.context) if info.context else {}
         explicit = (
@@ -475,35 +478,68 @@ class RunSpecV3(_RunSpecFields[Literal[3], PromptSpecV3]):
         anthropic_batch = (
             batch
             and route[:2] == ("anthropic", "messages")
-            and self.model in ANTHROPIC_EXPLICIT_BATCH_MODELS
             and self.prompt.native_mechanism == ANTHROPIC_CACHE_MECHANISM
         )
-        if self.prompt.anthropic_cache_ttl is not None and not (
-            anthropic_batch
+        anthropic_live = (
+            self.execution.mode in {"live", "bulk_live"}
+            and route[:2] == ("anthropic", "messages")
+            and self.prompt.native_mechanism == ANTHROPIC_CACHE_MECHANISM
+        )
+        gemini_named = route[:2] == ("gemini", "models.generate_content") and (
+            self.execution.mode in {"live", "bulk_live"}
+            and self.prompt.native_mechanism
+            == "gemini.generate_content.response_schema"
+            or self.execution.mode in {"live", "bulk_live", "batch_native"}
+            and self.prompt.native_mechanism
+            == "gemini.generate_content.response_json_schema"
+        )
+        if (
+            self.prompt.gemini_cache_ttl_seconds is not None
+            or self.prompt.gemini_cache_max_creates is not None
+        ) and not (
+            gemini_named
             and self.execution.cache_policy == "explicit"
             and self.prompt.cache_breakpoints is not None
         ):
             raise ValueError(
-                "prompt.anthropic_cache_ttl requires explicit Messages Batch"
+                "Gemini cache lifetime and create limits require explicit Gemini caching"
+            )
+        if (
+            gemini_named
+            and self.prompt.cache_breakpoints
+            and len(self.prompt.cache_breakpoints) != 1
+        ):
+            raise ValueError(
+                "Each Gemini named cache request requires one prefix boundary"
+            )
+        if self.prompt.anthropic_cache_ttl is not None and not (
+            (anthropic_live or anthropic_batch)
+            and self.execution.cache_policy == "explicit"
+            and self.prompt.cache_breakpoints is not None
+        ):
+            raise ValueError(
+                "prompt.anthropic_cache_ttl requires explicit Messages caching"
             )
         if self.prompt.cache_breakpoints is not None:
             openai_scope = self.prompt.native_mechanism == OPENAI_CACHE_MECHANISM and (
                 batch
-                and route in OPENAI_EXPLICIT_BATCH_ROUTES
-                or self.execution.mode == "live"
-                and route == OPENAI_EXPLICIT_ROUTE
+                and route[:2] == ("openai", "responses")
+                or self.execution.mode in {"live", "bulk_live"}
+                and route[:2] == ("openai", "responses")
                 and self.execution.tier in (None, "default")
             )
             if (
                 self.execution.cache_policy != "explicit"
-                or not (openai_scope or anthropic_batch)
+                or not (
+                    openai_scope or anthropic_live or anthropic_batch or gemini_named
+                )
                 or self.prompt.structured_output != "native"
                 or self.prompt.advanced
             ):
                 raise ValueError(
                     "prompt.cache_breakpoints requires explicit caching with native "
-                    "output and a simple template on a supported Responses or "
-                    "Messages route"
+                    "output and a simple template on a supported Responses, "
+                    "Messages or GenerateContent route"
                 )
         if self.prompt.output_order != "together" and (
             self.task_kind == "pairwise" or not self.execution.explanations

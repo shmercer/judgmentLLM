@@ -128,6 +128,15 @@ def validate_generation(
             )
         )
     if facts is not None:
+        if reasoning is not None and facts.sdk_shape_only:
+            issues.append(
+                ValidationIssue(
+                    code="sdk_shape_validated",
+                    field="generation.reasoning",
+                    message="The SDK accepts this parameter shape. The provider determines model-specific reasoning support.",
+                    severity="warning",
+                )
+            )
         if (
             facts.native_mechanism != getattr(spec.prompt, "native_mechanism", None)
             or facts.account_scope != getattr(spec, "account_scope", None)
@@ -151,7 +160,11 @@ def validate_generation(
                 ValidationIssue(
                     code="incompatible_generation",
                     field=field,
-                    message=f"{field} is incompatible with the exact model's reasoning/sampling controls",
+                    message=(
+                        f"{field} cannot be represented by this provider SDK"
+                        if facts.sdk_shape_only
+                        else f"{field} is incompatible with the exact model's reasoning/sampling controls"
+                    ),
                     severity="error",
                 )
             )
@@ -162,7 +175,16 @@ def validate_generation(
             continue
         rule = getattr(capabilities, name) if capabilities is not None else None
         support = rule.supported if rule is not None else None
-        if support is not True:
+        if rule is not None and rule.sdk_shape_only:
+            issues.append(
+                ValidationIssue(
+                    code="sdk_shape_validated",
+                    field=f"generation.{name}",
+                    message=f"The SDK accepts generation.{name}. The provider determines model-specific support.",
+                    severity="warning",
+                )
+            )
+        elif support is not True:
             unknown = support is None
             issues.append(
                 ValidationIssue(
@@ -480,11 +502,10 @@ def validate_run(
             )
 
     if spec.cache_policy_version == 3:
-        pins = (
-            (("anthropic", "2.3.0"), ("httpx2", "2.16.0"))
-            if spec.provider == "anthropic"
-            else (("openai", "3.42.1"),)
-        )
+        pins = {
+            "anthropic": (("anthropic", "2.3.0"), ("httpx2", "2.16.0")),
+            "gemini": (("google-genai", "3.5.0"), ("httpx2", "2.16.0")),
+        }.get(spec.provider, (("openai", "3.42.1"),))
         for package, pinned in pins:
             try:
                 installed = version(package)
@@ -526,7 +547,7 @@ def validate_run(
                 issue(
                     "unsupported_cache_policy",
                     "execution.cache_policy",
-                    "off requires a supported exact OpenAI model/endpoint and openai==3.42.1; use a documented supported route",
+                    "off requires a supported OpenAI endpoint and openai==3.42.1",
                 )
         elif spec.provider == "gemini":
             issues.append(
@@ -774,15 +795,25 @@ def request_context_fingerprint(
         )
         if spec.cache_policy_version == 3:
             assert spec.prompt.cache_breakpoints is not None
+            ttl: str | int = OPENAI_CACHE_TTL
+            if spec.provider == "anthropic":
+                ttl = spec.prompt.anthropic_cache_ttl or "5m"
+            elif spec.provider == "gemini":
+                from judgmentllm.gemini_transport import (
+                    GEMINI_BATCH_CACHE_DEFAULT_SECONDS,
+                )
+
+                default = (
+                    GEMINI_BATCH_CACHE_DEFAULT_SECONDS
+                    if spec.execution.mode == "batch_native"
+                    else 3600
+                )
+                ttl = spec.prompt.gemini_cache_ttl_seconds or default
             context_parts.append(
                 {
                     "cache_policy_version": 3,
                     "cache_identity_version": 1,
-                    "effective_ttl": (
-                        spec.prompt.anthropic_cache_ttl or "5m"
-                        if spec.provider == "anthropic"
-                        else OPENAI_CACHE_TTL
-                    ),
+                    "effective_ttl": ttl,
                     "breakpoints": [
                         selector.model_dump(mode="json")
                         for selector in spec.prompt.cache_breakpoints

@@ -332,21 +332,28 @@ class AnthropicAdapter:
                 self._submission_guard, self.transport_context, spec
             )
 
-        from judgmentllm.native_capabilities import documented_native_grouping
+        from judgmentllm.native_capabilities import documented_native_rubric
         from judgmentllm.providers.reasoning import generation_capabilities
 
         profile = self.capabilities_for(spec.provider, spec.endpoint, spec.model)
         if (
-            profile.grouped is None
-            and isinstance(spec, RunSpecV3)
+            isinstance(spec, RunSpecV3)
             and self.transport_context.kind == "anthropic-production-v1"
-            and documented_native_grouping(spec, self.transport_context.scope)
+            and documented_native_rubric(spec, self.transport_context.scope)
         ):
-            profile = profile.model_copy(update={"grouped": True})
+            profile = profile.model_copy(
+                update={
+                    "grouped": profile.grouped is not False,
+                    "explanations": profile.explanations is not False,
+                }
+            )
         return bulk_capabilities(spec, profile).model_copy(
             update={
                 "generation": generation_capabilities(
-                    spec, self.transport_context.scope, profile.generation
+                    spec,
+                    self.transport_context.scope,
+                    profile.generation,
+                    ordinary=self.transport_context.kind == "anthropic-production-v1",
                 )
             }
         )
@@ -400,6 +407,8 @@ class AnthropicAdapter:
                 strict=spec.strict_capabilities,
                 qualification="qualification" in self.transport_context.kind
                 or self.transport_context.kind == "anthropic-study-candidate-v1",
+                provider_entitlement=self.transport_context.kind
+                == "anthropic-production-v1",
             )
         except ValueError:
             raise AnthropicConfigurationError(("execution.tier",)) from None

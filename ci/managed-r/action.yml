@@ -10,6 +10,10 @@ inputs:
   pin:
     description: R package compatibility record path
     required: true
+  pin-role:
+    description: Compatibility record for the coordinated managed backend
+    required: false
+    default: managed_study_backend
   driver:
     description: R phase script path
     required: true
@@ -37,10 +41,11 @@ runs:
       shell: bash
       env:
         PIN: ${{ inputs.pin }}
+        PIN_ROLE: ${{ inputs.pin-role }}
         R_CHECKOUT: ${{ inputs.checkout }}
       run: |
         set -euo pipefail
-        commit=$(jq -er '.managed_study_backend.commit | select(test("^[0-9a-f]{40}$"))' "$PIN")
+        commit=$(jq -er --arg role "$PIN_ROLE" '.[$role].commit | select(test("^[0-9a-f]{40}$"))' "$PIN")
         printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
         git -C "$R_CHECKOUT" show -s --format='R candidate %H, tree %T' HEAD
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -58,11 +63,12 @@ runs:
       shell: bash
       env:
         PIN: ${{ inputs.pin }}
+        PIN_ROLE: ${{ inputs.pin-role }}
         SDK_SET: ${{ inputs.sdk-set }}
       run: |
         stage=$(mktemp -d "$RUNNER_TEMP/jllm-managed-r.XXXXXXXX")
         printf 'directory=%s\n' "$stage" >> "$GITHUB_OUTPUT"
-        bash "$GITHUB_ACTION_PATH/install.sh" "$PIN" "$GITHUB_WORKSPACE/managed-r-backend-source" "$stage" "$SDK_SET"
+        bash "$GITHUB_ACTION_PATH/install.sh" "$PIN" "$GITHUB_WORKSPACE/managed-r-backend-source" "$stage" "$SDK_SET" "$PIN_ROLE"
     - name: Run the installed public R witnesses offline
       shell: bash
       env:

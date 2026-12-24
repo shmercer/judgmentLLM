@@ -229,7 +229,11 @@ def requires_study_approval(
 ) -> bool:
     return (
         manifest.batch_context.endpoint == "responses"
-        and manifest.batch_context.model in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
+        and (
+            manifest.batch_context.model in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
+            or manifest.ordinary_partition is not None
+            and manifest.ordinary_partition.original_admission == "provider_capacity"
+        )
         and (manifest.task_kind == "rubric" or manifest.native_comparative)
         and isinstance(spec, RunSpecV3)
         and spec.prompt.structured_output == "native"

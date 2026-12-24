@@ -20,11 +20,13 @@ from typer.testing import CliRunner
 from judgmentllm import storage
 from judgmentllm.cli import app
 from judgmentllm.cli_controls import ControlEnvelope
+from judgmentllm.decisions import handoff
 from judgmentllm.decisions.handoff import DecisionsHandoffReportV5
 from judgmentllm.decisions.interpretation import interpret_decisions, outcome_vector
 from judgmentllm.decisions.managed_cuts import (
     freeze_decisions_cut,
     materialize_decisions_cut,
+    open_portable_decisions_handoff,
 )
 from judgmentllm.execution.managed_decisions import (
     claim_managed_decisions_work,
@@ -395,6 +397,40 @@ freeze_decisions_cut(ManagedCatalog(sys.argv[1]), sys.argv[2],
     assert populated_envelope.data["coverage"] == before_revision.coverage.model_dump(
         mode="json"
     )
+    # Shrink the legacy/inline byte ceiling to expose accidental reuse by
+    # managed detached verification without building another large fixture.
+    streamed_path = root / "streamed"
+    with monkeypatch.context() as legacy_limit:
+        legacy_limit.setattr(handoff, "_ROWS_LIMIT", 256)
+        streamed = publish_decisions_results(
+            run_id,
+            store=catalog.root,
+            cut_id=before_revision.selection.cut_id,
+            destination=streamed_path,
+        )
+        assert isinstance(streamed, DecisionsHandoffReportV5)
+        reopened = open_portable_decisions_handoff(
+            run_id, streamed_path, streamed.handoff_sha256
+        )
+        assert reopened == streamed
+        assert reopened.coverage == before_revision.coverage
+        assert reopened.coverage.admitted_assessments == before_revision.result_rows
+        results_identity = before_revision.results
+        assert results_identity.byte_length > 256
+        relative = results_identity.relative_path
+        assert relative is not None
+        corrupt = streamed_path / relative
+        original_bytes = corrupt.read_bytes()
+        corrupt.write_bytes(original_bytes + b"\n")
+        with pytest.raises(IntegrityError, match="committed byte length"):
+            open_portable_decisions_handoff(
+                run_id, streamed_path, streamed.handoff_sha256
+            )
+        corrupt.write_bytes(original_bytes)
+        assert (
+            ArtifactStore(streamed_path, create=False).read(results_identity)
+            == original_bytes
+        )
     _, original_usage_bundle = materialize_decisions_cut(
         catalog,
         run_id,

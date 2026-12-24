@@ -7,19 +7,29 @@ verified exports.
 
 ## Store and runtime
 
-Managed format v1 expects a private, local researcher-owned directory and
-the approved standalone CPython 3.12.16 / SQLite 3.55.0 distribution. The
-runtime allowlist binds the executable, loaded SQLite component, SQLite
-source and complete compile-options list. The Windows profile also binds
-the loaded SQLite and CPython DLLs and the stock virtual-environment launcher.
-Windows checks the native machine and process via
+Managed format v1 expects a private, local researcher-owned directory. The
+versioned runtime contract admits native x86-64 glibc Linux on writable ext4
+with barriers and native Apple Silicon on local APFS. Both profiles admit
+CPython 3.12.15 and later 3.12 patches with SQLite 3.53.1 and later 3.53
+patches. The loaded SQLite must provide a serialized build,
+the Unix VFS, transaction authorization, WAL, enforced foreign keys and
+triggers, and the checked connection controls. Each actual store open still
+requires its native volume, trusted ancestry and file identities.
+
+The exact standalone CPython 3.12.16 / SQLite 3.55.0 distribution remains
+supported independently. That fallback binds the executable, loaded SQLite
+component, SQLite source and complete compile options to the original
+qualified distribution. Windows also binds the loaded DLLs and stock
+virtual-environment launcher. It checks the native machine and process via
 [`IsWow64Process2`](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64process2)
 so the offline install does not rely on environment machine hints.
-Use the exact architecture archive recorded in `authority_runtime.py`. Linux
-ext4, Intel macOS APFS and fixed local Windows NTFS are the initial native
-qualification targets. Do not advertise Apple Silicon or Windows ARM64 on
-the basis of an x86-64 result. A user's project, cloud or institution storage
-and verified exports can be separate from the active local run location.
+Use the architecture archive recorded in `authority_runtime.py` for that
+installation. Linux ext4, Intel macOS APFS and fixed local Windows NTFS
+retain their original native scopes. The Apple Silicon profile passed the
+managed authority, installed CLI and both installed public R witnesses on
+the standard GitHub-hosted `macos-15` ARM64 runner. A native desktop
+RStudio session has its own acceptance checks. Project input and verified
+exports can live on a different volume from the active local run.
 
 When selecting the active directory from R, choose a private folder on the
 qualified local volume. For example, use
@@ -31,13 +41,17 @@ as `--store`. In R workflows the corresponding location arguments are
 `run_dir` for rubric scoring and `store` for pairwise Decisions. RStudio projects,
 input and configuration files can stay in their ordinary locations.
 
-The shared offline installer accepts a version 2 manifest with
+The exact offline installer accepts a version 2 manifest with
 `managed_runtime_profile_id`. It verifies the exact wheel bytes before
 installation and calls `judgmentllm installed-identity --managed --json`
 in the new environment. The check verifies the installed Python payload
 against the wheel record and reports the native profile and archive
-identities. Both R clients compare the same backend payload identity and qualified runtime
-profile. Version 1 manifests remain available for historical workflows. See
+identities. A compatible install reports managed installation version 2,
+runtime contract version 1, the verified wheel payload and the admitted
+platform, architecture, filesystem and actual Python and SQLite versions.
+Its archive digest is null. Both R clients still compare the same
+reviewed backend payload. Historical version 1 installer manifests remain
+available. See
 [Install JudgmentLLM for R](install-judgmentllm-for-r.md) for the qualified
 platforms and researcher setup.
 
@@ -57,6 +71,48 @@ unsettled operations. The original managed schema remains readable through its
 exact checks. Opening an existing store performs no schema migration.
 Copies of managed authority are not executable catalogs. A verified research
 backup or export must have its own read contract independent of activation.
+
+Published exports and historical readers keep their existing verification
+paths. An active read across runtime profiles requires an unchanged original
+catalog and WAL. Continuing requires checked write and recovery equivalence
+on the original location, credential and run state. The Linux candidate
+witness exercises both directions between the compatible install and the
+fallback, preserving the catalog and retained WAL bytes on read and then
+continuing after a process exits during an uncommitted operation.
+
+Managed preparation records the runtime that created the run. Each subsequent
+acquisition of original execution ownership records the runtime for that owner
+epoch. The private catalog evidence names the admitted profile, verified wheel
+payload when available, loaded Python and SQLite versions, SQLite source ID and
+compile options digest, and original catalog generation. These records follow
+existing creation and ownership events and can be inspected offline. An owner
+epoch identifies the environment responsible for its existing execution events.
+Acquiring ownership by itself does not establish that a request was sent.
+Source installations can report runtime facts without a verified wheel hash.
+Unrecorded epochs are visible to the internal reader. The optional write may be
+deferred under storage pressure, and earlier runs can lack this evidence.
+
+### Routine runtime updates
+
+Use the existing policy for patches within the tested version family.
+Before changing a distributed runtime, first review upstream patch and WAL
+notes and record the runtime source and actual loaded versions. Verify the
+installed wheel identity on the current and candidate runtimes. Run the
+managed authority, storage and export-durability tests on the native volume
+and the installed public R witness for each client. For an active store
+interchange claim, run the cross-profile test with
+`JUDGMENTLLM_MANAGED_PEER_PYTHON` set to the second installation's Python and
+the same verified backend wheel installed in both. Review the outcome for
+checked interruption, recovery, read-only bytes, and continued transactions
+before widening the supported range. Keep the exact fallback available.
+A startup probe verifies the loaded features. Native fault tests supply the
+durability and recovery evidence for a profile.
+
+XFS and Btrfs need separate native filesystem tests before active use. The
+Linux qualification host had writable ext4 with barriers available. The
+filesystem checks still reject other active Linux volumes. Testing those
+volumes requires native bootstrap, checked WAL commits and crash recovery,
+lock and path identity tests, and verified detached publication.
 
 ## Connection and execution rules
 

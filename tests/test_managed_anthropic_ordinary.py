@@ -53,9 +53,21 @@ def _serial_wave_seal(
 
 
 @pytest.mark.parametrize("resume", [False, True], ids=["same-pass", "fresh-pass"])
+@pytest.mark.parametrize(
+    "lookup_bound",
+    [None, "_BATCH_RESPONSE_LOOKUP_ROWS", "_BATCH_RESPONSE_LOOKUP_BYTES"],
+    ids=["in-memory", "receipt-query-count", "receipt-query-bytes"],
+)
 def test_managed_messages_rejects_reused_response_id(
-    private_directory: Path, monkeypatch: pytest.MonkeyPatch, resume: bool
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    resume: bool,
+    lookup_bound: str | None,
 ) -> None:
+    if lookup_bound is not None:
+        from judgmentllm.execution import managed_batch_results
+
+        monkeypatch.setattr(managed_batch_results, lookup_bound, 0)
     catalog = ManagedCatalog(private_directory / "active")
     catalog.bootstrap()
     root = private_directory / "inputs"
@@ -303,9 +315,15 @@ def test_managed_messages_batch_fills_two_sealed_slots(
 
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
 @pytest.mark.parametrize(
-    "allowance,slots,pressure",
-    [(None, None, False), (2, None, False), (None, 2, False), (2, None, True)],
-    ids=["uncapped", "two-requests", "two-jobs", "pressure-after-two"],
+    "allowance,slots,pressure,cache_on",
+    [
+        (None, None, False, False),
+        (2, None, False, False),
+        (None, 2, False, False),
+        (2, None, True, False),
+        (None, None, False, True),
+    ],
+    ids=["uncapped", "two-requests", "two-jobs", "pressure-after-two", "cache-on"],
 )
 def test_managed_messages_submit_uses_provider_capacity_by_default(
     private_directory: Path,
@@ -314,6 +332,7 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
     allowance: int | None,
     slots: int | None,
     pressure: bool,
+    cache_on: bool,
 ) -> None:
     catalog = ManagedCatalog(private_directory / "active")
     catalog.bootstrap()
@@ -349,6 +368,11 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
         structured_output="native",
         native_mechanism="anthropic.messages.output_config.format",
     )
+    if cache_on:
+        data["execution"]["cache_policy"] = "explicit"
+        data["prompt"].update(
+            cache_breakpoints=[{"after": "assessment"}], anthropic_cache_ttl="1h"
+        )
     config.write_text(json.dumps(data), encoding="utf-8")
     spec = load_run_spec(config)
     assert ("concurrency" in spec.execution.model_fields_set) == (slots is not None)
@@ -372,6 +396,11 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
 
     async def forward(request: httpx2.Request) -> httpx2.Response:
         nonlocal pressure_calls
+        if cache_on and request.method == "POST":
+            for row in json.loads(request.content)["requests"]:
+                blocks = row["params"]["messages"][0]["content"]
+                assert blocks[0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+                assert "cache_control" not in blocks[-1]
         if (
             pressure
             and request.method == "POST"

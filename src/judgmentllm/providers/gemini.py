@@ -14,10 +14,12 @@ import ssl
 import sys
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from judgmentllm import gemini_types
 from judgmentllm._auth import ExecutionApiKey, _resolve_credentials
@@ -29,6 +31,7 @@ from judgmentllm.evidence.usage import (
 )
 from judgmentllm.google_sdk import GOOGLE_SDK_RUNTIME
 from judgmentllm.output_contracts import decode_assessment_output
+from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.planning import CapabilityProfile, bulk_capabilities, validate_run
 from judgmentllm.preparation.session import RequestDependency
 from judgmentllm.prompts import RenderedAssessmentPrompt
@@ -69,6 +72,49 @@ from judgmentllm.service_tiers import (
     validate_service_support,
 )
 
+if TYPE_CHECKING:
+    from judgmentllm.execution.gemini_cache import (
+        GeminiCacheDispatchBinding,
+        GeminiCacheIntent,
+        GeminiCachePlan,
+        GeminiCacheReceipt,
+    )
+
+
+@dataclass(frozen=True)
+class GeminiNamedDispatch:
+    binding: GeminiCacheDispatchBinding
+    receipt: GeminiCacheReceipt
+    suffix: str = field(repr=False)
+    payload: bytes = field(repr=False)
+
+
+@dataclass
+class _CacheCreateInvocation:
+    expected: bytes = field(repr=False)
+    authorize_forward: Callable[[], Awaitable[None]] = field(repr=False)
+    invoked: bool = False
+    raw: bytes | None = field(default=None, repr=False)
+    status: int | None = None
+
+
+_CACHE_CREATE: ContextVar[_CacheCreateInvocation | None] = ContextVar(
+    "judgmentllm_gemini_cache_create", default=None
+)
+_CACHE_BOUND: ContextVar[GeminiNamedDispatch | None] = ContextVar(
+    "judgmentllm_gemini_cached_score", default=None
+)
+
+
+@contextmanager
+def presenting_gemini_cache(binding: GeminiNamedDispatch | None) -> Generator[None]:
+    token = _CACHE_BOUND.set(binding)
+    try:
+        yield
+    finally:
+        _CACHE_BOUND.reset(token)
+
+
 _SDK_LOGGING: ContextVar[bool] = ContextVar(
     "judgmentllm_gemini_sensitive_call", default=False
 )
@@ -83,6 +129,7 @@ _INVOCATION_STATE: ContextVar[dict[str, Any] | None] = ContextVar(
 )
 _PROTOCOL = "judgmentllm-gemini-observation-v1"
 _MAX_RESPONSE_BYTES = 8_388_608
+_MAX_CACHE_RESPONSE_BYTES = 65_536
 
 
 class GeminiConfigurationError(ProviderError):
@@ -268,6 +315,22 @@ async def _close_client(client: Any) -> None:
             client.close()
 
 
+def _named_wire(prepared: PreparedRequest) -> bytes:
+    cached = _CACHE_BOUND.get()
+    if (
+        not isinstance(prepared, gemini_types.PreparedRequestV6)
+        or cached is None
+        or cached.binding.dispatch_sha256
+        != bytes_digest(prepared.transport_commitment.identity.submission_id.encode())
+        or cached.binding.original_payload_sha256 != prepared.payload_sha256
+        or cached.binding.final_payload_sha256 != bytes_digest(cached.payload)
+    ):
+        raise ProviderIntegrityError(
+            "Gemini cache dispatch binding differs from the original request."
+        )
+    return cached.payload
+
+
 def _sdk_arguments(sdk: Any, prepared: Any) -> dict[str, Any]:
     """Typed SDK inputs regenerated solely from endpoint-owned sealed fields."""
     values: dict[str, Any] = {
@@ -310,13 +373,14 @@ def _sdk_arguments(sdk: Any, prepared: Any) -> dict[str, Any]:
                 config["response_schema"]
             )
         values.update(config)
+    cached = _CACHE_BOUND.get()
+    text = prepared.rendered_text
+    if cached is not None:
+        text = cached.suffix
+        values["cached_content"] = cached.receipt.remote_id
     return {
         "model": prepared.model,
-        "contents": [
-            sdk.types.Content(
-                role="user", parts=[sdk.types.Part(text=prepared.rendered_text)]
-            )
-        ],
+        "contents": [sdk.types.Content(role="user", parts=[sdk.types.Part(text=text)])],
         "config": sdk.types.GenerateContentConfig(**values),
     }
 
@@ -455,7 +519,7 @@ class GeminiAdapter:
                 self._submission_guard, self.transport_context, spec
             )
 
-        from judgmentllm.native_capabilities import documented_native_grouping
+        from judgmentllm.native_capabilities import documented_native_rubric
         from judgmentllm.providers.reasoning import generation_capabilities
 
         profile = self.capabilities_for(
@@ -466,18 +530,23 @@ class GeminiAdapter:
             sdk_version=self.transport_context.required_sdk_version,
         )
         if (
-            profile.grouped is None
-            and isinstance(spec, RunSpecV3)
+            isinstance(spec, RunSpecV3)
             and self.transport_context.kind == "gemini-production-v1"
-            and documented_native_grouping(
-                spec, self.transport_context.capability_scope
-            )
+            and documented_native_rubric(spec, self.transport_context.capability_scope)
         ):
-            profile = profile.model_copy(update={"grouped": True})
+            profile = profile.model_copy(
+                update={
+                    "grouped": profile.grouped is not False,
+                    "explanations": profile.explanations is not False,
+                }
+            )
         return bulk_capabilities(spec, profile).model_copy(
             update={
                 "generation": generation_capabilities(
-                    spec, self.transport_context.scope, profile.generation
+                    spec,
+                    self.transport_context.scope,
+                    profile.generation,
+                    ordinary=self.transport_context.kind == "gemini-production-v1",
                 )
             }
         )
@@ -613,7 +682,7 @@ class GeminiAdapter:
                     or selection.authority_sha256 != authority
                     or selection.features != features
                     or selection.policy != "native"
-                    or output.request_policy.cache != "off"
+                    or output.request_policy.cache not in {"off", "named_explicit"}
                     or _reviewed_profile(self.transport_context, selection.mechanism)
                     is not None
                 ):
@@ -666,6 +735,46 @@ class GeminiAdapter:
 
         class CommittedHTTPTransport(http.AsyncBaseTransport):
             async def handle_async_request(self, request: Any) -> Any:
+                creating = _CACHE_CREATE.get()
+                if creating is not None:
+                    if (
+                        creating.invoked
+                        or request.method != "POST"
+                        or request.headers.get("x-goog-api-key") != key
+                        or request.url
+                        != http.URL(
+                            "https://generativelanguage.googleapis.com/v1beta/cachedContents"
+                        )
+                        or request.content != creating.expected
+                    ):
+                        raise ProviderIntegrityError(
+                            "Gemini cache create differs from its checked intent."
+                        )
+                    await creating.authorize_forward()
+                    creating.invoked = True
+                    response = await underlying.handle_async_request(request)
+                    creating.status = response.status_code
+                    body = bytearray()
+                    try:
+                        async for chunk in response.aiter_bytes():
+                            if len(body) + len(chunk) > _MAX_CACHE_RESPONSE_BYTES:
+                                raise SubmissionUncertain(
+                                    "Gemini cache acknowledgment exceeds its retention bound",
+                                    invoked=True,
+                                )
+                            body.extend(chunk)
+                    finally:
+                        await response.aclose()
+                    raw = bytes(body)
+                    if _contains_credential(raw, key):
+                        raise SubmissionUncertain(
+                            "Gemini cache acknowledgment cannot be retained safely",
+                            invoked=True,
+                        )
+                    creating.raw = raw
+                    return http.Response(
+                        response.status_code, content=raw, request=request
+                    )
                 prepared = _INVOKING.get()
                 started = _SERIALIZATION_STARTED.get()
                 state = _INVOCATION_STATE.get()
@@ -707,12 +816,28 @@ class GeminiAdapter:
                         or service.read_timeout_seconds
                     ),
                     "body": prepared is not None
-                    and request.content == prepared.payload,
+                    and request.content
+                    == (
+                        prepared.payload
+                        if _CACHE_BOUND.get() is None
+                        else _named_wire(prepared)
+                    ),
                 }
                 if not all(checks.values()):
                     raise ProviderIntegrityError(
                         "Gemini SDK request violates sealed transport: "
                         + ", ".join(name for name, valid in checks.items() if not valid)
+                    )
+                cached = _CACHE_BOUND.get()
+                if (
+                    cached is not None
+                    and isinstance(prepared, gemini_types.PreparedRequestV6)
+                    and cached.receipt.expires_at
+                    <= time.time()
+                    + prepared.output_commitment.request_policy.operation_deadline_seconds
+                ):
+                    raise TransportNotSubmitted(
+                        "The Gemini cache may expire during this request. No request was sent."
                     )
                 assert (
                     isinstance(prepared, gemini_types.PreparedRequestV6)
@@ -787,6 +912,76 @@ class GeminiAdapter:
         self.original_live_credential.bind_original(key)
         return self._client
 
+    async def create_named_cache(
+        self,
+        plan: GeminiCachePlan,
+        intent: GeminiCacheIntent,
+        *,
+        authorize_forward: Callable[[], Awaitable[None]],
+    ) -> bytes:
+        """Cross only the checked, one-use live named-resource boundary."""
+        raw = plan.create_body(intent.ttl_seconds)
+        if (
+            self.transport_context.kind != "gemini-production-v1"
+            or plan.cohort != intent.cohort
+            or intent.cohort.model != self.model
+            or bytes_digest(raw) != intent.payload_sha256
+        ):
+            raise ProviderIntegrityError(
+                "Gemini cache create requires its original checked intent."
+            )
+        if gemini_sdk_version() != self.transport_context.required_sdk_version:
+            raise GeminiReadinessError("sdk_scope_mismatch")
+        invocation = _CacheCreateInvocation(raw, authorize_forward)
+        token = _CACHE_CREATE.set(invocation)
+        log = _SDK_LOGGING.set(True)
+        try:
+            client = await self._execution_client()
+            sdk, _ = _sdk()
+            await asyncio.wait_for(
+                client.aio.caches.create(
+                    model=self.model,
+                    config=sdk.types.CreateCachedContentConfig(
+                        contents=[
+                            sdk.types.Content(
+                                role="user",
+                                parts=[
+                                    sdk.types.Part(text=plan.prefix),
+                                ],
+                            )
+                        ],
+                        ttl=f"{intent.ttl_seconds}s",
+                    ),
+                ),
+                timeout=60,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if (
+                invocation.status in {400, 401, 403, 404, 422}
+                and invocation.raw is not None
+            ):
+                raise GeminiRequestRejected("request_rejected") from None
+            if not invocation.invoked:
+                if isinstance(exc, ProviderIntegrityError):
+                    raise
+                raise TransportNotSubmitted(
+                    "Gemini cache creation did not reach transport."
+                ) from None
+            raise SubmissionUncertain(
+                "Gemini cache creation is unresolved; no request was repeated.",
+                invoked=True,
+            ) from None
+        finally:
+            _CACHE_CREATE.reset(token)
+            _SDK_LOGGING.reset(log)
+        if invocation.raw is None or not invocation.invoked:
+            raise ProviderIntegrityError(
+                "Gemini cache create returned no original acknowledgment."
+            )
+        return invocation.raw
+
     async def submit(
         self, prepared: PreparedRequest, *, submission_id: str, correlation_id: str
     ) -> ProviderAcknowledgment:
@@ -814,6 +1009,13 @@ class GeminiAdapter:
             raise ProviderIntegrityError(
                 "Gemini sealed transport scope or invocation identity differs"
             )
+        cached = _CACHE_BOUND.get()
+        if (cached is None) != (prepared.named_cache_prefix is None):
+            raise ProviderIntegrityError(
+                "Gemini named cache request lacks its final dispatch binding."
+            )
+        if cached is not None:
+            _named_wire(prepared)
         self._check_authority(prepared)
         if gemini_sdk_version() != self.transport_context.required_sdk_version:
             raise GeminiReadinessError("sdk_scope_mismatch")

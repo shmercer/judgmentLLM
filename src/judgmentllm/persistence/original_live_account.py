@@ -40,7 +40,7 @@ def verify_original_live_credential(
     provider: str,
     manifest_sha256: str,
     key: str,
-) -> None:
+) -> str:
     """Commit the first eligible credential before admission and verify it on continuation."""
     if provider not in ("openai", "anthropic", "gemini"):
         raise IntegrityError("original generative live credential scope differs")
@@ -75,7 +75,7 @@ def verify_original_live_credential(
                 _verifier(key, provider, manifest_sha256, binding.nonce),
             ):
                 raise OriginalLiveCredentialMismatch()
-            return
+            return artifact.sha256
 
         prior_admission = repository.connection.execute(
             "SELECT 1 FROM submissions WHERE run_id=? AND state <> 'prepared' LIMIT 1",
@@ -93,3 +93,4 @@ def verify_original_live_credential(
         )
         artifact = store.put(canonical_bytes(binding), _MEDIA)
         repository._register_artifact(run_id, artifact)  # pyright: ignore[reportPrivateUsage]
+        return artifact.sha256

@@ -9,7 +9,7 @@ import stat
 import sys
 import warnings
 from collections.abc import Callable, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from io import UnsupportedOperation
@@ -26,6 +26,7 @@ from judgmentllm._auth import (
     _BY_PROVIDER,  # pyright: ignore[reportPrivateUsage]
     ProviderId,
 )
+from judgmentllm._batch_progress import synchronous_heartbeat
 from judgmentllm._lifecycle_store import accepted_batch_remote_jobs
 from judgmentllm.auth import CredentialStatus, CredentialStatusV2
 from judgmentllm.lifecycle import LifecycleError, ProgressEvent, _get_run_status  # pyright: ignore[reportPrivateUsage]
@@ -50,6 +51,20 @@ from judgmentllm.storage import StorageEstimateV1, StorageWriteError
 
 CommandOutcome = Literal["ok", "partial", "error"]
 _Model = TypeVar("_Model", bound=BaseModel)
+_TERMINAL_PHASES = {
+    "validate": "Validating inputs",
+    "plan": "Planning execution",
+    "templates preview": "Preparing preview",
+    "runs prepare": "Preparing the saved run",
+    "runs preview": "Verifying the prepared request",
+    "batch submit": "Submitting prepared Batch jobs",
+    "batch resume": "Continuing the saved Batch run",
+    "batch cancel": "Requesting Batch cancellation",
+    "results export": "Verifying and exporting results",
+    "results provenance": "Verifying result provenance",
+    "results publish-decisions": "Verifying and publishing results",
+    "results open-decisions": "Opening the verified results",
+}
 
 
 class ControlError(StrictModel):
@@ -121,6 +136,7 @@ _LIFECYCLE = {
     "auth",
     "providers",
     "installed-identity",
+    "capabilities",
 }
 _USAGE = {
     "usage",
@@ -254,17 +270,60 @@ def progress(event: ProgressEvent) -> None:
 
 def batch_progress(event: BatchProgressEventV1) -> None:
     """Best-effort Batch progress on stderr, even under pipe backpressure."""
-    _write_machine_stderr(event)
+    invocation = _invocation.get()
+    if invocation is None or invocation.machine:
+        _write_machine_stderr(event)
+        return
+    phase = event.stage.replace("_", " ")
+    counts = event.collection
+    detail = (
+        ""
+        if counts is None
+        else f", {counts.saved + counts.new}/{counts.expected} results saved"
+    )
+    diagnostic(
+        event.stage,
+        f"Batch {phase}{detail} ({event.elapsed_seconds}s elapsed).",
+        progress=True,
+    )
 
 
 def live_progress(event: LiveProgressEventV1) -> None:
     """Best-effort live progress on the same bounded stderr channel as Batch."""
-    _write_machine_stderr(event)
+    invocation = _invocation.get()
+    if invocation is None or invocation.machine:
+        _write_machine_stderr(event)
+        return
+    counts = event.local
+    detail = (
+        f", {counts.completed_tasks}/{counts.planned_tasks} assessments completed"
+        if counts is not None
+        and counts.completed_tasks is not None
+        and counts.planned_tasks is not None
+        else ""
+    )
+    diagnostic(
+        event.stage,
+        f"Run {event.stage}{detail} ({event.elapsed_seconds}s elapsed).",
+        progress=True,
+    )
 
 
 def decisions_progress(event: DecisionsProgressEventV1) -> None:
     """Best-effort common Decisions progress on the existing stderr transport."""
-    _write_machine_stderr(event)
+    invocation = _invocation.get()
+    if invocation is None or invocation.machine:
+        _write_machine_stderr(event)
+        return
+    diagnostic(
+        event.stage,
+        f"Decisions {event.stage} ({event.elapsed_seconds}s elapsed).",
+        progress=True,
+    )
+
+
+def terminal_progress_enabled() -> bool:
+    return not _current().machine and typer.get_text_stream("stderr").isatty()
 
 
 _StderrRecord = (
@@ -292,11 +351,6 @@ def _write_machine_stderr(
     if stream is None or stream.closed:
         return
     progress = not isinstance(record, Diagnostic)
-    windows_progress = (
-        isinstance(record, (DecisionsProgressEventV1, LiveProgressEventV1))
-        or isinstance(record, BatchProgressEventV1)
-        and record.collection is not None
-    )
     frame = _stderr_frame(record)
     limit = 1024 if isinstance(record, DecisionsProgressEventV1) else 512
     if progress and len(frame) > limit:
@@ -309,11 +363,7 @@ def _write_machine_stderr(
             typer.echo(frame.decode("ascii"), nl=False, err=True)
             return
         pipe = stat.S_ISFIFO(os.fstat(fd).st_mode)
-        if progress and (
-            not pipe
-            or os.name != "posix"
-            and not (os.name == "nt" and windows_progress)
-        ):
+        if progress and (not pipe or os.name not in ("posix", "nt")):
             return
         if pipe and os.name == "posix":
             if (
@@ -682,8 +732,18 @@ def perform(
                 "A library warning occurred; review validation issues and documented configuration constraints.",
             )
 
+    phase = _TERMINAL_PHASES.get(invocation.command)
+    observer = nullcontext()
+    if phase and terminal_progress_enabled():
+        diagnostic("started", f"{phase}.", progress=True)
+        observer = synchronous_heartbeat(
+            lambda elapsed: diagnostic(
+                "heartbeat", f"{phase} ({int(elapsed)}s elapsed).", progress=True
+            )
+        )
+
     try:
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), observer:
             warnings.showwarning = safe_warning
             result = operation()
     except LifecycleError as error:

@@ -21,7 +21,7 @@ from judgmentllm.config import ExecutionSpec, GenerationSpec, RunSpecV3
 from judgmentllm.persistence.hashing import canonical_bytes
 from judgmentllm.persistence.native_batch import rows
 from judgmentllm.planning import PlannedRequest
-from judgmentllm.preparation import open_prepared_run
+from judgmentllm.preparation import open_prepared_run, prepare_run
 from judgmentllm.preparation.batch import members_for, reconstruct
 from judgmentllm.preparation.manifest import ExecutableRunManifestV14
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
@@ -272,28 +272,58 @@ def test_batch_output_commitment_requires_agreeing_identities(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ttl", ["5m", "1h"])
+@pytest.mark.parametrize(
+    "ttl, control",
+    [
+        ("5m", "default"),
+        ("1h", "default"),
+        ("5m", "reasoning"),
+        ("5m", "output"),
+        (None, "output"),
+    ],
+)
 async def test_semantic_markers_survive_pinned_batch_sdk(
-    tmp_path: Path, ttl: str
+    tmp_path: Path, ttl: str | None, control: str
 ) -> None:
     config = write_case(tmp_path, capture="full", count=2)
     data = load_run_spec(config).model_dump(mode="json")
-    data["model"] = "claude-sonnet-5-5"
-    data["execution"]["cache_policy"] = "explicit"
+    data["model"] = "claude-sonnet-5-5" if control == "default" else "claude-sonnet-5-6"
+    if control == "reasoning":
+        data["generation"] = {
+            "max_output_tokens": 256,
+            "reasoning": {"effort": "medium", "mode": "adaptive"},
+        }
+    elif control == "output":
+        data["generation"] = {"max_output_tokens": 256}
+    data["execution"]["cache_policy"] = "explicit" if ttl is not None else "off"
     data["prompt"].update(
         structured_output="native",
         native_mechanism="anthropic.messages.output_config.format",
-        cache_breakpoints=[{"after": "assessment"}],
+        cache_breakpoints=[{"after": "assessment"}] if ttl is not None else None,
         anthropic_cache_ttl=ttl,
     )
     config = tmp_path / "cache.json"
     config.write_text(json.dumps(data), encoding="utf-8")
     store = tmp_path / "store"
-    prepare_batch(config, store=store, run_id="001")
     spec = load_run_spec(config)
     adapter = AnthropicBatchAdapter(transport.batch_context(spec))
+    capabilities = adapter.capabilities(spec)
+    if control == "output":
+        # Exercise the same compiler on both policies without invoking the
+        # exact-model authority gate for earlier unmanaged original waves.
+        with prepare_run(
+            config,
+            store=store,
+            run_id="001",
+            capabilities=capabilities,
+            exhaustive_rendering=True,
+            _batch_adapter=adapter,
+        ):
+            pass
+    else:
+        prepare_batch(config, store=store, run_id="001")
     with open_prepared_run(
-        "001", store=store, spec=spec, capabilities=adapter.capabilities(spec)
+        "001", store=store, spec=spec, capabilities=capabilities
     ) as prepared:
         (shard,) = rows(
             prepared.repository, "batch_preparations", "001", AnthropicBatchShardV1
@@ -303,13 +333,53 @@ async def test_semantic_markers_survive_pinned_batch_sdk(
             _, wire = reconstruct(prepared, adapter, member)
             assert isinstance(wire, transport.PreparedAnthropicBatchRequest)
             assert wire.output_commitment.request_policy.cache_ttl == ttl
+            if control == "reasoning":
+                policy = wire.output_commitment.reasoning_policy
+                assert policy is not None and policy.capabilities.sdk_shape_only
+                assert policy.capabilities.documented_default_effort is None
             assert wire.payload == prepared.store.read(member.payload)
     parsed = json.loads(sealed)["requests"]
+    if control == "reasoning":
+        for row in parsed:
+            params = row["params"]
+            assert params["model"] == "claude-sonnet-5-6"
+            assert params["thinking"] == {"type": "adaptive"}
+            assert params["output_config"]["effort"] == "medium"
+        with pytest.raises(ValueError, match="limited to offline Batch preparation"):
+            transport.require_anthropic_batch(spec, for_dispatch=True)
+        data["model"] = "claude-sonnet-5-5"
+        data["generation"] = {
+            "max_output_tokens": 256,
+            "reasoning": {"effort": "medium", "mode": "between_tools"},
+        }
+        config.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(ValueError, match="reasoning"):
+            transport.require_anthropic_batch(load_run_spec(config))
+    if control == "output":
+        for row in parsed:
+            params = row["params"]
+            assert params["model"] == "claude-sonnet-5-6"
+            assert params["max_tokens"] == 256
+            assert "thinking" not in params and "effort" not in params["output_config"]
+            assert "format" in params["output_config"]
+        caps = transport.batch_capabilities(spec).generation
+        assert caps is not None and caps.max_output_tokens.supported is True
+        assert caps.max_output_tokens.maximum is None
+        for sampling in ("temperature", "top_p"):
+            data["generation"] = {"max_output_tokens": 256, sampling: 0.25}
+            config.write_text(json.dumps(data), encoding="utf-8")
+            with pytest.raises(
+                ValueError, match="requires temperature and top_p to be omitted"
+            ):
+                transport.require_anthropic_batch(load_run_spec(config))
     blocks = [row["params"]["messages"][0]["content"] for row in parsed]
-    assert blocks[0][0] == blocks[1][0]
-    assert blocks[0][-1]["text"] != blocks[1][-1]["text"]
-    assert blocks[0][0]["cache_control"] == {"type": "ephemeral", "ttl": ttl}
-    assert all("cache_control" not in row[-1] for row in blocks)
+    if ttl is not None:
+        assert blocks[0][0] == blocks[1][0]
+        assert blocks[0][-1]["text"] != blocks[1][-1]["text"]
+        assert blocks[0][0]["cache_control"] == {"type": "ephemeral", "ttl": ttl}
+        assert all("cache_control" not in row[-1] for row in blocks)
+    else:
+        assert all("cache_control" not in block for row in blocks for block in row)
     await assert_sdk_post(sealed)
 
 

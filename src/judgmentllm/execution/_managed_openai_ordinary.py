@@ -167,7 +167,12 @@ async def run_managed_openai_ordinary(
                 or manifest.batch_context.endpoint != "responses"
                 or manifest.staged_partition
                 or manifest.cache_policy_version == 3
-                or manifest.execution.cache_policy != "off"
+                and (
+                    manifest.ordinary_partition is None
+                    or manifest.ordinary_partition.original_admission
+                    != "provider_capacity"
+                )
+                or manifest.execution.cache_policy not in {"off", "explicit"}
                 or has_study_approval(repository, run_id, bounded_reads=True)
             ):
                 raise LifecycleError(

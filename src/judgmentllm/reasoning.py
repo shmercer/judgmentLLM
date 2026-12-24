@@ -47,7 +47,7 @@ class ReasoningCapabilities(StrictModel):
     requested_tier: str | None
     efforts: tuple[ReasoningEffort, ...]
     modes: tuple[ReasoningMode, ...]
-    documented_default_effort: ReasoningEffort
+    documented_default_effort: ReasoningEffort | None
     documented_default_mode: ReasoningMode | None
     api_effort_field: ID
     sdk_effort_field: ID
@@ -57,6 +57,7 @@ class ReasoningCapabilities(StrictModel):
     documentation_urls: tuple[str, ...]
     fixture_tested: Literal[True] = True
     live_qualified: Literal[False] = False
+    sdk_shape_only: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("control_version", mode="before")
     @classmethod
@@ -76,9 +77,17 @@ class ReasoningCapabilities(StrictModel):
             if len(values) != len(set(values)):
                 raise ValueError("duplicate reasoning capability")
         if (
-            self.documented_default_effort not in self.efforts
+            (self.documented_default_effort is None) != self.sdk_shape_only
+            or self.documented_default_effort is not None
+            and self.documented_default_effort not in self.efforts
             or not set(self.sampling_efforts) <= set(self.efforts)
             or not set(self.restricted_modes) <= set(self.modes)
+            or self.sdk_shape_only
+            and (
+                self.documented_default_mode is not None
+                or self.restricted_modes
+                or self.sampling_efforts
+            )
             or (
                 self.documented_default_mode is not None
                 and self.documented_default_mode not in self.modes
@@ -164,6 +173,10 @@ def control_errors(
     effective = effort or capabilities.documented_default_effort
     if mode in capabilities.restricted_modes and effective in ("xhigh", "max"):
         errors.append("generation.reasoning.mode")
-    if sampling and effective not in capabilities.sampling_efforts:
+    if (
+        sampling
+        and not capabilities.sdk_shape_only
+        and effective not in capabilities.sampling_efforts
+    ):
         errors.append("generation.temperature/top_p")
     return tuple(errors)

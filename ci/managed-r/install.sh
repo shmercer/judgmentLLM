@@ -6,6 +6,7 @@ pin=$(realpath "$1")
 source=$(realpath "$2")
 stage=$(realpath "$3")
 sdk_set=${4:-anthropic}
+pin_role=${5:-managed_study_backend}
 case "$sdk_set" in
   anthropic) provider_extras=(--extra anthropic) ;;
   study-batch) provider_extras=(--extra anthropic --extra openai --extra google) ;;
@@ -16,7 +17,7 @@ runtime_name=cpython-3.12.16+20261211-x86_64-unknown-linux-gnu-install_only.tar.
 runtime_url=https://github.com/astral-sh/python-build-standalone/releases/download/20261211/${runtime_name/+/%2B}
 
 managed() {
-  jq -er ".managed_study_backend.$1" "$pin"
+  jq -er --arg role "$pin_role" --arg field "$1" '.[$role] | getpath($field | split("."))' "$pin"
 }
 verify() {
   [[ "$1" =~ ^[a-f0-9]{64}$ ]]

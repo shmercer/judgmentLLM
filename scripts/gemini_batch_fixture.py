@@ -14,6 +14,7 @@ import sys
 from base64 import b64encode
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from contextlib import ExitStack, closing, contextmanager
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
@@ -189,6 +190,32 @@ class Service:
         url = str(request.url)
         model = self.get("model") or MODEL
         slots = range(self.get("shards") or 1)
+        if url == ORIGIN + "/v1beta/cachedContents":
+            assert request.method == "POST" and self.get("named_cache")
+            raw = json.loads(request.content)
+            assert list(raw) == ["model", "ttl", "contents"] and raw["model"] == model
+            with closing(sqlite3.connect(self.path)) as database, database:
+                database.execute("INSERT INTO calls(slot,stage) VALUES (0,'cache')")
+            if self.get("configured_cut") == "lost_cache":
+                os._exit(73)
+            created = datetime.now(UTC).replace(microsecond=0)
+            expires = created + timedelta(seconds=int(raw["ttl"].removesuffix("s")))
+            name = "cachedContents/Synthetic_Cache_" + str(self.calls().count("cache"))
+            self.set(name, raw)
+            return Response(
+                200,
+                stream=Parts(
+                    json.dumps(
+                        {
+                            "name": name,
+                            "model": model,
+                            "createTime": created.isoformat().replace("+00:00", "Z"),
+                            "expireTime": expires.isoformat().replace("+00:00", "Z"),
+                            "usageMetadata": {"totalTokenCount": 4096},
+                        }
+                    ).encode()
+                ),
+            )
         if url == ORIGIN + "/upload/v1beta/files":
             stage, slot = "start", self.calls().count("start")
             assert slot in slots
@@ -251,6 +278,8 @@ class Service:
             assert len(raw) == self.get("size", slot) and raw.endswith(b"\n")
             rows = [json.loads(line) for line in raw.splitlines()]
             assert all(set(row) == {"key", "request"} for row in rows)
+            if self.get("named_cache"):
+                self.set("named_rows", rows, slot)
             expected_prompt = self.get("native_prompt_prefix", slot)
             if expected_prompt is not None:
                 for row in rows:
@@ -392,6 +421,15 @@ async def developer_exchange(service: Service, key: str, request: Request) -> Re
     assert url.startswith(HOST + "/")
     assert request.headers.get_list("x-goog-api-key") == [key]
     assert "authorization" not in request.headers
+    if url == HOST + "/v1beta/cachedContents":
+        assert not request.url.params
+        return await service.request(
+            Request(
+                request.method,
+                ORIGIN + "/v1beta/cachedContents",
+                content=request.content,
+            )
+        )
     assert request.headers.get_list("accept-encoding") == ["identity"]
     assert not {"project", "workspace", "key"} & set(request.url.params)
     assert not {"x-goog-user-project", "x-goog-project", "x-goog-workspace"} & set(

@@ -19,9 +19,7 @@ from pydantic import Field
 from judgmentllm._lifecycle_store import discover_store
 from judgmentllm.cache_policy import (
     ANTHROPIC_CACHE_MECHANISM,
-    ANTHROPIC_EXPLICIT_BATCH_MODELS,
     OPENAI_CACHE_MECHANISM,
-    OPENAI_RESPONSES_BATCH_NATIVE_MODELS,
     CacheBreakpoint,
 )
 from judgmentllm.config import (
@@ -192,6 +190,15 @@ class PreparedBatchCacheV1(StrictModel):
     prefixes: tuple[PreparedCachePrefixV1, ...] = Field(min_length=1, max_length=4)
 
 
+class GeminiNamedCachePreview(StrictModel):
+    version: Literal[1] = 1
+    protected_prefix: ByteCommitment
+    ttl_seconds: int = Field(gt=0)
+    final_provider_wire: Literal["deferred_until_cache_binding"] = (
+        "deferred_until_cache_binding"
+    )
+
+
 class PreparedRequestEntry(StrictModel):
     request_uid: str
     attempt_id: str
@@ -212,6 +219,9 @@ class PreparedRequestEntry(StrictModel):
         default=None, exclude_if=lambda value: value is None
     )
     cache: PreparedBatchCacheV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    gemini_named_cache: GeminiNamedCachePreview | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     prompt_text: str | None = Field(
@@ -1090,9 +1100,10 @@ def _gemini_batch_preview(
         compile_member,
         execution_context,
     )
+    from judgmentllm.gemini_transport import GEMINI_BATCH_CACHE_DEFAULT_SECONDS
 
-    execution_context(spec)
-    context = batch_context(spec)
+    execution_context(spec, ordinary=True)
+    context = batch_context(spec, ordinary=True)
     template, source_bytes = _batch_sources(spec, source_bytes, sources)
     plan = plan_run(spec)
     _validate_batch_templates(spec, template, plan)
@@ -1199,7 +1210,12 @@ def _gemini_batch_preview(
             )
             try:
                 compiled = compile_member(
-                    bounded, request, lookup, member_key=key, template=template
+                    bounded,
+                    request,
+                    lookup,
+                    member_key=key,
+                    template=template,
+                    ordinary=True,
                 )
             except PromptError:
                 raise _PreviewLimitError(
@@ -1264,6 +1280,19 @@ def _gemini_batch_preview(
             ).model_copy(
                 update={"prompt_text": prompt_text, "payload_text": payload_text}
             )
+            if compiled.named_cache_prefix is not None:
+                entry = entry.model_copy(
+                    update={
+                        "gemini_named_cache": GeminiNamedCachePreview(
+                            protected_prefix=ByteCommitment(
+                                sha256=compiled.named_cache_prefix.prefix_sha256,
+                                byte_length=compiled.named_cache_prefix.prefix_bytes,
+                            ),
+                            ttl_seconds=spec.prompt.gemini_cache_ttl_seconds
+                            or GEMINI_BATCH_CACHE_DEFAULT_SECONDS,
+                        )
+                    }
+                )
             report_remaining = _charge_batch_report_entry(entry, report_remaining)
             entries.append(entry)
 
@@ -1334,13 +1363,11 @@ def _root_scope(
     openai = (
         route == ("openai", "responses")
         and isinstance(model, str)
-        and model in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
         and prompt.get("native_mechanism") == OPENAI_CACHE_MECHANISM
     )
     anthropic = (
         route == ("anthropic", "messages")
         and isinstance(model, str)
-        and model in ANTHROPIC_EXPLICIT_BATCH_MODELS
         and prompt.get("native_mechanism") == ANTHROPIC_CACHE_MECHANISM
     )
     markers = prompt.get("cache_breakpoints")
@@ -1571,6 +1598,24 @@ def _original_live_entries(
             if receipt.mechanism == "text"
             else "native_json_schema",
         )
+        from judgmentllm.gemini_types import TransportCommitmentV4 as GeminiReceipt
+
+        if (
+            isinstance(receipt, GeminiReceipt)
+            and receipt.named_cache_prefix is not None
+        ):
+            assert receipt.named_cache_ttl_seconds is not None
+            entry = entry.model_copy(
+                update={
+                    "gemini_named_cache": GeminiNamedCachePreview(
+                        protected_prefix=ByteCommitment(
+                            sha256=receipt.named_cache_prefix.prefix_sha256,
+                            byte_length=receipt.named_cache_prefix.prefix_bytes,
+                        ),
+                        ttl_seconds=receipt.named_cache_ttl_seconds,
+                    )
+                }
+            )
         yield _SelectedArtifacts(entry, prompt, payload)
 
 

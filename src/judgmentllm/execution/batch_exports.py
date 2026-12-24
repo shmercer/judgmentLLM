@@ -1514,13 +1514,20 @@ def _render_audit(
                     "SELECT submission_id,remote_id FROM submissions WHERE run_id=? AND batch_uid=? AND certainty='accepted'",
                     (run_id, shard.shard_id),
                 ).fetchone()
-                yield job_model.model_validate(
+                job = job_model.model_validate(
                     dict(
                         preparation=shard,
                         submission_id=row[0] if row else None,
                         remote_id=row[1] if row else None,
                     )
                 )
+                if (
+                    isinstance(manifest, ExecutableRunManifestV20)
+                    and manifest.gemini_cache_binding_version == 1
+                    and isinstance(job, StudyGeminiBatchJobProvenanceV1)
+                ):
+                    _verify_gemini_job_at_cut(repository, store, manifest, cut, job)
+                yield job
 
         def members() -> Iterator[EvidenceModel]:
             @lru_cache(maxsize=1)
@@ -2461,14 +2468,15 @@ def _sealed_gemini_shards(
 def _verify_gemini_job_at_cut(
     repository: Repository,
     store: ArtifactStore,
-    bundle: BatchAuditManifestV4,
-    job: GeminiBatchJobProvenanceV1,
+    manifest: ExecutableRunManifestV16,
+    cut: BatchAuditCutV1,
+    job: GeminiBatchJobProvenanceV1 | StudyGeminiBatchJobProvenanceV1,
 ) -> GeminiBatchCreateReceiptV1 | None:
     from judgmentllm.execution.gemini_batch import GeminiBatchSession
     from judgmentllm.gemini_transport import model_path
     from judgmentllm.providers.gemini_batch import create_body
 
-    run_id, cut, shard = bundle.run_id, bundle.cut, job.preparation
+    run_id, shard = manifest.run_id, job.preparation
     submissions = repository.connection.execute(
         "SELECT s.submission_id,s.remote_id,s.correlation_id,s.payload_sha256 "
         "FROM submissions s JOIN events e ON e.run_id=s.run_id "
@@ -2498,7 +2506,12 @@ def _verify_gemini_job_at_cut(
         )
     intent_json, intent_digest, receipt_digest = creates[0]
     intent = BatchOperationIntentV1.model_validate_json(intent_json)
-    receipt = GeminiBatchCreateReceiptV1.model_validate_json(
+    create_model = (
+        GeminiStudyBatchCreateReceiptV1
+        if isinstance(manifest, ExecutableRunManifestV20)
+        else GeminiBatchCreateReceiptV1
+    )
+    receipt = create_model.model_validate_json(
         _read_audit_metadata(repository, store, run_id, receipt_digest)
     )
     if (receipt.instance_id, receipt.remote_id, receipt.outcome) != (
@@ -2512,11 +2525,40 @@ def _verify_gemini_job_at_cut(
         raise IntegrityError(
             "Gemini Batch audit job differs from its original create receipt"
         )
+    expected_input = shard.input
+    if (
+        isinstance(manifest, ExecutableRunManifestV20)
+        and manifest.gemini_cache_binding_version == 1
+    ):
+        from judgmentllm.execution._managed_gemini_cache import read_gemini_cache_spool
+
+        if not repository.managed_authority or receipt.carrier_sha256 is None:
+            raise IntegrityError(
+                "Gemini named-cache audit requires its original managed carrier"
+            )
+        carrier = GeminiBatchCarrierV1.model_validate_json(
+            _read_audit_metadata(repository, store, run_id, receipt.carrier_sha256)
+        )
+        if (carrier.run_id, carrier.manifest_sha256, carrier.carrier) != (
+            run_id,
+            cut.source_manifest_sha256,
+            "configured_credential",
+        ) or carrier.credential_binding_sha256 is None:
+            raise IntegrityError(
+                "Gemini named-cache audit carrier differs from its seal"
+            )
+        expected_input = read_gemini_cache_spool(
+            repository,
+            manifest,
+            shard,
+            receipt.input.sha256,
+            carrier.credential_binding_sha256,
+        )
     upload = repository.connection.execute(
         "SELECT 1 FROM batch_operations WHERE run_id=? AND instance_id=? "
         "AND shard_id=? AND kind='upload' AND sequence=1 "
         "AND json_extract(record_json,'$.payload_sha256')=?",
-        (run_id, receipt.input.upload_intent, shard.shard_id, shard.input.sha256),
+        (run_id, receipt.input.upload_intent, shard.shard_id, expected_input.sha256),
     ).fetchone()
     if (
         (intent.shard_id, intent.service_id, intent.sequence, intent.remote_id)
@@ -2531,8 +2573,8 @@ def _verify_gemini_job_at_cut(
             receipt.model,
         )
         != (
-            shard.input.sha256,
-            shard.input.byte_length,
+            expected_input.sha256,
+            expected_input.byte_length,
             shard.member_count,
             model_path(shard.context.model),
         )
@@ -2546,7 +2588,7 @@ def _verify_gemini_job_at_cut(
             repository,
             run_id,
             GeminiBatchSession.receipt_reference(receipt.instance_id),
-            GeminiBatchCreateReceiptV1,
+            create_model,
             registered=store.bounded_reads,
         )
         != receipt
@@ -2782,7 +2824,9 @@ def _verify_named_gemini_jobs_and_members(
                 raise IntegrityError(
                     "Gemini Batch named audit job differs from the seal"
                 )
-            receipt = _verify_gemini_job_at_cut(repository, store, bundle, job)
+            receipt = _verify_gemini_job_at_cut(
+                repository, store, manifest, bundle.cut, job
+            )
             create_sha256 = (
                 bytes_digest(canonical_bytes(receipt)) if receipt is not None else None
             )

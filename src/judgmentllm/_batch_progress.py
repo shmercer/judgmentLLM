@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
+from threading import Event, Thread
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
@@ -31,6 +32,27 @@ _OUTCOME_STAGE: dict[str, BatchProgressStage] = {
     "partial": "partial",
     "error": "failed",
 }
+
+
+@contextmanager
+def synchronous_heartbeat(callback: Callable[[float], None]) -> Generator[None]:
+    """Report elapsed time during synchronous work without observing its state."""
+    stopped = Event()
+    entered = monotonic()
+
+    def report() -> None:
+        while not stopped.wait(_INTERVAL):
+            with suppress(Exception):
+                callback(monotonic() - entered)
+
+    context = copy_context()
+    worker = Thread(target=context.run, args=(report,), daemon=True)
+    with suppress(RuntimeError):
+        worker.start()
+    try:
+        yield
+    finally:
+        stopped.set()
 
 
 def _local_counts(status: BatchRunStatusV1) -> BatchProgressCountsV1:
@@ -91,7 +113,12 @@ def preparation_progress(
 
     report("started", None)
     try:
-        yield report
+        with synchronous_heartbeat(
+            lambda elapsed: _emit(
+                callback, mode="prepare", stage="heartbeat", elapsed=elapsed
+            )
+        ):
+            yield report
     except KeyboardInterrupt:
         report("interrupted", None)
         raise

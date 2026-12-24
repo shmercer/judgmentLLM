@@ -444,6 +444,21 @@ class BatchResultExpiryV1(EvidenceModel):
     basis: Literal["provider_file_metadata", "documented_anthropic_retention"]
 
 
+class GeminiCacheUsageV1(EvidenceModel):
+    """Named-resource evidence separate from assessed members' token usage."""
+
+    usage_version: Literal[1] = 1
+    create_intents: int = Field(ge=0)
+    confirmed_resources: int = Field(ge=0)
+    unresolved_creates: int = Field(ge=0)
+    rejected_creates: int = Field(ge=0)
+    unsent_creates: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
+    resources_with_usage: int = Field(ge=0)
+    confirmed_prefix_tokens: int | None = Field(ge=0)
+    estimated_storage_token_seconds: int | None = Field(ge=0)
+    actual_charge_usd: float | None = None
+
+
 class BatchRunStatusV1(EvidenceModel):
     result_expirations: tuple[BatchResultExpiryV1, ...] = Field(
         default=(), exclude_if=lambda value: not value
@@ -487,6 +502,9 @@ class BatchRunStatusV1(EvidenceModel):
         default=None, exclude_if=lambda value: value is None
     )
     gemini_capacity: GeminiStudyCapacityStatusV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    gemini_cache_usage: GeminiCacheUsageV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     processing_capacity: BatchProcessingCapacityStatusV1 | None = Field(

@@ -64,6 +64,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV21,
     SourceCommitment,
     configuration_digest,
+    ordinary_gemini_batch,
 )
 from judgmentllm.preparation.records import (  # pyright: ignore[reportPrivateUsage]
     RecordReader,
@@ -626,7 +627,13 @@ class PreparedRun:
         if isinstance(self.manifest, ExecutableRunManifestV15):
             from judgmentllm.gemini_batch_transport import render_request
 
-            return render_request(spec, template, request, self._get)
+            return render_request(
+                spec,
+                template,
+                request,
+                self._get,
+                ordinary=ordinary_gemini_batch(self.manifest),
+            )
         if self.manifest.schema_version == 13:
             from judgmentllm.openai_batch_transport import render_request
 

@@ -58,6 +58,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV20,
     ExecutableRunManifestV21,
     NativeBatchManifest,
+    ordinary_gemini_batch,
 )
 from judgmentllm.preparation.native import _input_ids  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.session import _render_request, _request_dependency  # pyright: ignore[reportPrivateUsage]
@@ -569,7 +570,12 @@ def _preseal_batches(
                 from judgmentllm.gemini_batch_transport import compile_member
 
                 compiled = compile_member(
-                    spec, planned, builder.lookup, member_key=key, template=template
+                    spec,
+                    planned,
+                    builder.lookup,
+                    member_key=key,
+                    template=template,
+                    ordinary=ordinary_gemini_batch(manifest),
                 )
                 prompt_bytes, payload_bytes, row = (
                     compiled.prompt,
@@ -869,6 +875,7 @@ def reconstruct_gemini_member(
             prepared._get,  # pyright: ignore[reportPrivateUsage]
             member_key=member.member_key,
             template=prepared.template,
+            ordinary=ordinary_gemini_batch(prepared.manifest),
         )
     if (len(compiled.row), bytes_digest(compiled.row)) != (
         member.row_bytes,
@@ -1204,7 +1211,9 @@ def verify_batches(
 
         context = (
             study_execution_context(
-                prepared.spec, manifest.batch_context.study_capacity
+                prepared.spec,
+                manifest.batch_context.study_capacity,
+                ordinary=ordinary_gemini_batch(manifest),
             )
             if isinstance(manifest, ExecutableRunManifestV20)
             else manifest.batch_context

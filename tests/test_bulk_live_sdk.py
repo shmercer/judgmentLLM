@@ -305,6 +305,8 @@ def _console(
     ok: bool = True,
     stderr_events: list[dict[str, Any]] | None = None,
     crash_after_forward: bool = False,
+    interruption_code: int | None = None,
+    with_store: bool = True,
 ) -> dict[str, Any]:
     executable = Path(sys.executable).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
@@ -335,8 +337,9 @@ def _console(
         env[key_name] = key_value
     if crash_after_forward:
         env["JUDGMENTLLM_SDK_FIXTURE_CRASH_AFTER_FORWARD"] = "1"
+    storage_args = ["--store", str(root / "store")] if with_store else []
     result = subprocess.run(
-        [str(executable), *args, "--store", str(root / "store"), "--json"],
+        [str(executable), *args, *storage_args, "--json"],
         cwd=root,
         env=env,
         capture_output=True,
@@ -344,8 +347,8 @@ def _console(
         timeout=30,
     )
     assert "Error in sitecustomize" not in result.stderr
-    if crash_after_forward:
-        assert result.returncode == 97
+    if crash_after_forward or interruption_code is not None:
+        assert result.returncode == (97 if crash_after_forward else interruption_code)
         return {}
     assert (result.returncode == 0) is ok, (result.stdout, result.stderr)
     assert "synthetic-key-never-real" not in result.stdout + result.stderr
@@ -378,7 +381,7 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
     }
     native["execution"] = {**config["execution"], "grouping": "independent"}
     (tmp_path / "native.json").write_text(json.dumps(native), encoding="utf-8")
-    refusal = _console(
+    native_prepared = _console(
         tmp_path,
         "runs",
         "prepare",
@@ -386,13 +389,8 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
         "native",
         "--config",
         "native.json",
-        ok=False,
     )
-    assert refusal["error"]["category"] == "unsupported_capability"
-    assert (
-        refusal["error"]["message"]
-        == "Native output is unavailable for this provider, model, schema and settings."
-    )
+    assert native_prepared["data"]["untouched_original_requests"] == 4
     assert not (tmp_path / "wire.jsonl").exists()
 
     ref = ("--run", "001")
@@ -536,8 +534,10 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
     assert len(wire.read_bytes().splitlines()) == 2
 
 
+@pytest.mark.parametrize("cache_on", (False, True), ids=("off", "cache-on"))
 def test_original_live_process_loss_does_not_resubmit_uncertain_attempt(
     tmp_path: Path,
+    cache_on: bool,
 ) -> None:
     source = specification(tmp_path / "inputs", capture="full", explanations=False)
     config = json.loads(source.read_text(encoding="utf-8"))
@@ -546,19 +546,37 @@ def test_original_live_process_loss_does_not_resubmit_uncertain_attempt(
     )
     config["prompt"]["structured_output"] = "text"
     config["execution"].update(mode="bulk_live", concurrency=1, original_only=True)
+    if cache_on:
+        config["prompt"].update(
+            structured_output="native",
+            native_mechanism="openai.responses.text.format",
+            cache_breakpoints=[{"after": "assessment"}],
+        )
+        config["execution"]["cache_policy"] = "explicit"
     with Path(config["input"]).open("a", encoding="utf-8") as responses:
         responses.write('{"item_id":"009","text":"A second invented response."}\n')
     (tmp_path / "run.json").write_text(json.dumps(config), encoding="utf-8")
     run = ("--run", "001")
     prepared = _console(tmp_path, "runs", "prepare", *run, "--config", "run.json")
     seal = prepared["data"]["generative_run"]["source_manifest_sha256"]
+    listed = _console(tmp_path, "runs", "list")
+    assert listed["status"] == "ok" and '"001"' in json.dumps(listed["data"])
+    if cache_on:
+        preview = _console(
+            tmp_path,
+            "runs",
+            "preview",
+            *run,
+            "--item-id",
+            "001",
+        )
+        assert preview["status"] == "ok"
+        assert not (tmp_path / "wire.jsonl").exists()
     _console(
         tmp_path,
         "runs",
         "start",
         *run,
-        "--preparation-seal",
-        seal,
         key_name="OPENAI_API_KEY",
         crash_after_forward=True,
     )
@@ -569,7 +587,8 @@ def test_original_live_process_loss_does_not_resubmit_uncertain_attempt(
     assert not status["executor_active"] and status["unresolved_submissions"] == 1
     assert status["untouched_original_requests"] == 1
     assert wire.read_bytes() == original
-    for _ in range(2):
+    for iteration in range(2):
+        events: list[dict[str, Any]] = []
         recovered = _console(
             tmp_path,
             "runs",
@@ -577,8 +596,10 @@ def test_original_live_process_loss_does_not_resubmit_uncertain_attempt(
             *run,
             "--expected-seal",
             seal,
+            "--progress-jsonl",
             key_name="OPENAI_API_KEY",
             ok=False,
+            stderr_events=events,
         )
         assert recovered["run_status"] == "partial"
         assert recovered["data"]["unresolved_submissions"] == 1
@@ -590,9 +611,54 @@ def test_original_live_process_loss_does_not_resubmit_uncertain_attempt(
         first, second = wire.read_bytes().splitlines()
         assert first + b"\n" == original
         assert "A second invented response." in json.loads(second)["body"]
+        if cache_on and iteration == 0:
+            assert any(event.get("event") == "live_progress" for event in events)
+            for line in (first, second):
+                body = json.loads(json.loads(line)["body"])
+                assert body["prompt_cache_options"]["mode"] == "explicit"
+    if cache_on:
+        exported = _console(tmp_path, "results", "export", *run)
+        rows = list(read_jsonl(exported["artifacts"]["export"], RubricResult))
+        assert [row.item_id for row in rows] == ["009", "009"]
 
 
-@pytest.mark.parametrize("native", (False, True), ids=("text", "native"))
+@pytest.mark.parametrize("mode", ("live", "bulk_live"))
+def test_installed_anthropic_semantic_cache(tmp_path: Path, mode: str) -> None:
+    source = specification(tmp_path / "inputs", explanations=False)
+    config = json.loads(source.read_text(encoding="utf-8"))
+    model = "g2-compatible-messages-model"
+    config.update(
+        schema_version=3, provider="anthropic", endpoint="messages", model=model
+    )
+    config["execution"].update(mode=mode, cache_policy="explicit")
+    config["prompt"].update(
+        structured_output="native",
+        native_mechanism="anthropic.messages.output_config.format",
+        cache_breakpoints=[{"after": "assessment"}],
+        anthropic_cache_ttl="1h",
+    )
+    (tmp_path / "run.json").write_text(json.dumps(config), encoding="utf-8")
+    checked = _console(tmp_path, "validate", "--config", "run.json", with_store=False)
+    assert checked["data"]["valid"]
+    assert _console(tmp_path, "plan", "--config", "run.json")["status"] == "ok"
+    assert not (tmp_path / "wire.jsonl").exists()
+    run = _console(
+        tmp_path, "run", "--config", "run.json", key_name="ANTHROPIC_API_KEY"
+    )
+    assert run["run_status"] == "completed" and run["data"]["completed_tasks"] == 2
+    (forward,) = (tmp_path / "wire.jsonl").read_text(encoding="utf-8").splitlines()
+    call = json.loads(forward)
+    assert call["path"] == "/v1/messages"
+    body = json.loads(call["body"])
+    assert body["model"] == model
+    blocks = body["messages"][0]["content"]
+    assert [block.get("cache_control") for block in blocks] == [
+        {"type": "ephemeral", "ttl": "1h"},
+        None,
+    ]
+
+
+@pytest.mark.parametrize("output", ("text", "native", "native-new-model"))
 @pytest.mark.parametrize(
     "provider,endpoint,model,key_name,wire_path",
     [
@@ -621,13 +687,14 @@ def test_installed_v3_grouped_bulk_live_parity(
     model: str,
     key_name: str,
     wire_path: str,
-    native: bool,
+    output: str,
 ) -> None:
     source = specification(tmp_path / "inputs", explanations=False)
     config = json.loads(source.read_text(encoding="utf-8"))
     config.update(schema_version=3, provider=provider, endpoint=endpoint, model=model)
+    native = output != "text"
     if native:
-        model, mechanism = {
+        default_model, mechanism = {
             "openai": ("gpt-6-luna", "openai.responses.text.format"),
             "anthropic": (
                 "claude-haiku-5-5",
@@ -638,11 +705,18 @@ def test_installed_v3_grouped_bulk_live_parity(
                 "gemini.generate_content.response_json_schema",
             ),
         }[provider]
+        model = (
+            "g2-compatible-fixture-model"
+            if output == "native-new-model"
+            else default_model
+        )
         if provider == "gemini":
             wire_path = f"/v1beta/models/{model}:generateContent"
         config["model"] = model
         config["execution"]["cache_policy"] = "off"
         config["prompt"].update(structured_output="native", native_mechanism=mechanism)
+        if provider == "openai" and output == "native-new-model":
+            config["generation"] = {"temperature": 0.25}
     else:
         config["prompt"]["structured_output"] = "text"
     config["rubric"]["traits"][1]["levels"][0]["numeric_value"] = 3
@@ -742,6 +816,10 @@ def test_installed_v3_grouped_bulk_live_parity(
         assert wire["body"].count("## Rubric") == 1
         if native:
             body = json.loads(wire["body"])
+            if provider != "gemini":
+                assert body["model"] == model
+            if provider == "openai" and output == "native-new-model":
+                assert body["temperature"] == 0.25
             schema = (
                 body["text"]["format"]["schema"]
                 if provider == "openai"
@@ -761,7 +839,7 @@ def test_installed_v3_grouped_bulk_live_parity(
         root.mkdir()
         config["execution"].update(mode="live", grouping="independent")
         config["prompt"].update(
-            structured_output="native", native_mechanism="openai.responses.text.format"
+            structured_output="native", native_mechanism="openai.chat.response_format"
         )
         (root / "run.json").write_text(json.dumps(config), encoding="utf-8")
         refused = _console(

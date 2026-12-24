@@ -111,16 +111,6 @@ def ordinary_partition(
     comparative = is_native_comparative(spec)
     if not comparative and spec.task_kind != "rubric":
         return None
-    if spec.model not in ANTHROPIC_BATCH_NATIVE_MODELS or (
-        spec.model == "claude-haiku-5-5"
-        and not comparative
-        and spec.execution.cache_policy == "off"
-        and (
-            spec.generation.reasoning is not None
-            or spec.prompt.output_order != "together"
-        )
-    ):
-        return None
     if spec.generation.max_output_tokens > (2048 if comparative else 8192):
         return None
     max_requests = targets.max_requests if targets else STUDY_DEFAULT_REQUESTS
@@ -204,13 +194,15 @@ def require_anthropic_batch(
         or spec.execution.cache_policy != "explicit"
     ):
         raise ValueError(
-            "Anthropic explicit caching is limited to offline Batch preparation"
+            "On this Anthropic Batch route, explicit caching is limited to offline Batch preparation"
         )
     native = spec.prompt.structured_output == "native"
-    if native and spec.model not in ANTHROPIC_BATCH_NATIVE_MODELS:
+    if (
+        native
+        and spec.prompt.native_mechanism != "anthropic.messages.output_config.format"
+    ):
         raise ValueError(
-            "Anthropic Batch native output preparation requires "
-            "claude-haiku-5-5 or claude-sonnet-5-5"
+            "Anthropic Batch native output requires Messages output_config.format"
         )
     if is_native_comparative(spec) and (
         spec.prompt.native_mechanism != "anthropic.messages.output_config.format"
@@ -288,7 +280,17 @@ def batch_capabilities(spec: RunSpecification) -> CapabilityProfile:
     return CapabilityProfile(
         modes=profile.modes,
         generation=generation_capabilities(
-            spec, scope, profile.generation, anthropic_batch=True
+            spec,
+            scope,
+            profile.generation,
+            anthropic_batch=True,
+            ordinary=isinstance(spec, RunSpecV3)
+            and spec.prompt.structured_output == "native"
+            and (
+                spec.execution.cache_policy == "off"
+                or spec.generation is not None
+                and spec.generation.reasoning is not None
+            ),
         ),
     )
 
@@ -305,7 +307,12 @@ def _output(spec: RunSpecV3, request: PlannedRequest) -> OutputCommitmentV5:
     )
     limit = spec.generation.max_output_tokens if spec.generation else None
     return OutputCommitmentV5(
-        reasoning_policy=build_reasoning_policy(spec, scope, anthropic_batch=True),
+        reasoning_policy=build_reasoning_policy(
+            spec,
+            scope,
+            anthropic_batch=True,
+            ordinary=projection is not None,
+        ),
         scope=scope,
         contract=contract,
         service_policy=service_policy(spec),

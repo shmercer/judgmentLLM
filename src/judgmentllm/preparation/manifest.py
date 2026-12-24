@@ -15,7 +15,6 @@ from pydantic import (
 )
 
 from judgmentllm.cache_policy import (
-    OPENAI_EXPLICIT_BATCH_ROUTES,
     OPENAI_RESPONSES_BATCH_NATIVE_MODELS,
     CachePolicyVersion,
 )
@@ -214,11 +213,18 @@ class ExecutableRunManifest(ExecutionModel):
         if self.cache_policy_version == 3 and (
             self.execution.cache_policy != "explicit"
             or not (
-                isinstance(self, ExecutableRunManifestV4)
-                and self.execution.mode == "live"
+                isinstance(self, (ExecutableRunManifestV4, ExecutableRunManifestV5))
+                and self.execution.mode in {"live", "bulk_live"}
+                or isinstance(self, ExecutableRunManifestV6)
+                and self.generation.provider == "gemini"
+                and self.execution.mode in {"live", "bulk_live"}
+                and self.original_live_store_sha256 is not None
                 or isinstance(
                     self, (ExecutableRunManifestV13, ExecutableRunManifestV14)
                 )
+                and self.execution.mode == "batch_native"
+                or isinstance(self, ExecutableRunManifestV20)
+                and self.gemini_cache_binding_version == 1
                 and self.execution.mode == "batch_native"
             )
         ):
@@ -1135,15 +1141,10 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
                         and self.batch_shard_count > OPENAI_ORDINARY_MAX_JOBS
                     )
                     or self.batch_context.endpoint != "responses"
-                    or self.batch_context.model
-                    not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
                     or self.capture != "full"
                     or (
                         self.cache_policy_version == 3
-                        and (
-                            self.ordinary_partition.envelope_version != 3
-                            or self.ordinary_partition.original_admission is not None
-                        )
+                        and self.ordinary_partition.envelope_version != 3
                     )
                     or (self.task_kind == "pairwise" and not self.native_comparative)
                 )
@@ -1153,8 +1154,6 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
                 and (
                     self.task_kind != "rubric"
                     or self.batch_context.endpoint != "responses"
-                    or self.batch_context.model
-                    not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
                     or self.capture != "full"
                     or self.execution.cache_policy != "off"
                 )
@@ -1175,13 +1174,7 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
             or (
                 self.cache_policy_version == 3
                 and (
-                    self.template.advanced
-                    or (
-                        self.generation.provider,
-                        self.batch_context.endpoint,
-                        self.batch_context.model,
-                    )
-                    not in OPENAI_EXPLICIT_BATCH_ROUTES
+                    self.template.advanced or self.batch_context.endpoint != "responses"
                 )
             )
         ):
@@ -1243,7 +1236,6 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
     @model_validator(mode="after")
     def batch_scope(self) -> Self:
         from judgmentllm.anthropic_batch_transport import (
-            ANTHROPIC_BATCH_NATIVE_MODELS,
             ORDINARY_MAX_INPUT_BYTES,
             ORDINARY_MAX_JOBS,
             ORDINARY_RESULT_RECORD_BYTES,
@@ -1278,7 +1270,6 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
                     and (
                         partition.envelope_version != 2
                         or partition.max_in_flight_jobs != 1
-                        or self.cache_policy_version == 3
                     )
                 )
                 or (
@@ -1328,8 +1319,7 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
             != ("explicit" if self.cache_policy_version == 3 else "off")
             or self.cache_policy_version == 3
             and (
-                self.batch_context.model not in ANTHROPIC_BATCH_NATIVE_MODELS
-                or self.template.advanced
+                self.template.advanced
                 or (
                     self.ordinary_partition is not None
                     and self.ordinary_partition.envelope_version != 2
@@ -1340,7 +1330,6 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
             or self.native_comparative
             and (
                 self.task_kind != "pairwise"
-                or self.batch_context.model not in ANTHROPIC_BATCH_NATIVE_MODELS
                 or self.allow_ties
                 or self.execution.explanations
                 or self.execution.grouping != "independent"
@@ -1394,7 +1383,8 @@ class ExecutableRunManifestV15(ExecutableRunManifest):
             or self.generation.endpoint != self.batch_context.endpoint
             or self.generation.model != self.batch_context.model
             or self.execution.mode != "batch_native"
-            or self.execution.cache_policy != "off"
+            or self.execution.cache_policy
+            != ("explicit" if self.cache_policy_version == 3 else "off")
             or self.execution.tier is not None
             or self.capabilities is not None
             or self.strict_capabilities
@@ -1402,6 +1392,7 @@ class ExecutableRunManifestV15(ExecutableRunManifest):
             and (
                 self.task_kind != "pairwise"
                 or self.batch_context.model not in GEMINI_BATCH_NATIVE_MODELS
+                and not isinstance(self, ExecutableRunManifestV20)
                 or self.allow_ties
                 or self.execution.explanations
                 or self.execution.grouping != "independent"
@@ -1548,6 +1539,15 @@ class ExecutableRunManifestV20(ExecutableRunManifestV16):
     original_admission: Literal["provider_capacity"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    gemini_cache_binding_version: Literal[1] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def exact_named_cache_scope(self) -> Self:
+        if (self.gemini_cache_binding_version == 1) != (self.cache_policy_version == 3):
+            raise ValueError("Gemini Batch named-cache seal differs from its scope")
+        return self
 
     def with_provider_capacity(self) -> Self:
         return self.model_copy(update={"original_admission": "provider_capacity"})
@@ -1568,6 +1568,14 @@ class ExecutableRunManifestV20(ExecutableRunManifestV16):
         if type(value) is not int or value != 20:
             raise ValueError("schema_version must be the supported integer 20")
         return value
+
+
+def ordinary_gemini_batch(manifest: ExecutableRunManifest) -> bool:
+    """Recognize the original configured capacity scheduler from its saved seal."""
+    return (
+        isinstance(manifest, ExecutableRunManifestV20)
+        and manifest.original_admission == "provider_capacity"
+    )
 
 
 class ExecutableRunManifestV21(ExecutableRunManifestV15):

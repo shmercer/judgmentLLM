@@ -2431,6 +2431,17 @@ are outside this admission scope.
 
 ## Gemini Developer Batch execution intent
 
+Offline `validate --config FILE` uses the ordinary Batch compiler for named
+caching, compatible newer model IDs, and explicit Batch capacity. It creates
+and removes a private scratch catalog on a qualified local filesystem. When
+the system temporary directory is unsuitable, validation tries the
+configuration directory, the parent of the configured run location, the
+input directory, the current directory, and the home directory. If these
+locations are unsuitable, the validation report includes a storage issue.
+Run validation from a trusted writable local directory or use one for the
+system temporary location. Active run storage follows the original managed
+filesystem and identity checks.
+
 `batch prepare --enable-remote --config FILE --store STORE --run ID` seals a
 V16 execution-intent preparation in a dedicated store. The option is offline.
 Without it, Gemini Batch preparation still writes V15. Local status,

@@ -28,7 +28,6 @@ from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.preparation import prepare_run
 from judgmentllm.production_transport import PreparedRequestV4, production_context
-from judgmentllm.providers import openai
 from judgmentllm.providers.openai import _INVOKING, OpenAIAdapter
 from judgmentllm.r_exports import export_pairwise_r_csv, export_rubric_r_csv
 from judgmentllm.results import PairwiseResult, RubricResult
@@ -275,12 +274,7 @@ async def persist_openai(output: Path) -> None:
         ("responses", True),
     )
     for endpoint, explicit in cases:
-        with offline(), ExitStack() as stack:
-            if explicit:
-                # Only this fixture has the injected fake HTTP transport and socket deny.
-                stack.enter_context(
-                    patch.object(openai, "_require_explicit_cache_authority")
-                )
+        with offline():
             for kind in ("rubric", "pairwise"):
                 run_id = ("explicit" if explicit else endpoint) + "-" + kind
                 capture = (

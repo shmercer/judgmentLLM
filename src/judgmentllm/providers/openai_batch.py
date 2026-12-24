@@ -185,13 +185,17 @@ class OpenAIBatchAdapter:
         )
 
     def capabilities(self, spec: RunSpecification) -> CapabilityProfile:
+        from judgmentllm.openai_batch_transport import ordinary_partition
         from judgmentllm.providers.reasoning import generation_capabilities
 
         profile = self.capabilities_for(spec.provider, spec.endpoint, spec.model)
         return profile.model_copy(
             update={
                 "generation": generation_capabilities(
-                    spec, scope_for(spec.endpoint, spec.model), profile.generation
+                    spec,
+                    scope_for(spec.endpoint, spec.model),
+                    profile.generation,
+                    ordinary=ordinary_partition(spec) is not None,
                 )
             }
         )

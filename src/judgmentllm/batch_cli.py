@@ -24,6 +24,7 @@ from judgmentllm.cli_controls import (
     diagnostic,
     fail,
     perform,
+    terminal_progress_enabled,
 )
 from judgmentllm.config import load_run_spec
 from judgmentllm.gemini_batch_models import GEMINI_BATCH_CREDENTIAL_SELECTOR
@@ -574,7 +575,7 @@ def register_commands(app: typer.Typer) -> None:
             bool,
             typer.Option(
                 "--progress-jsonl",
-                help="Stream bounded Batch preparation progress on POSIX stderr (requires --json).",
+                help="Stream bounded Batch preparation progress on stderr (requires --json).",
             ),
         ] = False,
         json_output: Annotated[bool, typer.Option("--json")] = False,
@@ -613,7 +614,9 @@ def register_commands(app: typer.Typer) -> None:
                 openai_job_options=OpenAIJobOptionsV1.model_validate(job_values)
                 if job_values and job_size is None
                 else None,
-                progress=batch_progress if progress_jsonl else None,
+                progress=batch_progress
+                if progress_jsonl or terminal_progress_enabled()
+                else None,
                 mock=BatchMockOptions(
                     ledger_path=mock_ledger,
                     fixture_path=mock_fixture,
@@ -1081,7 +1084,9 @@ def register_commands(app: typer.Typer) -> None:
                     wait=wait,
                     wait_seconds=wait_seconds,
                     advance_waves=advance_waves,
-                    progress=batch_progress if progress_jsonl else None,
+                    progress=batch_progress
+                    if progress_jsonl or terminal_progress_enabled()
+                    else None,
                     **arguments,
                 )
             function = {

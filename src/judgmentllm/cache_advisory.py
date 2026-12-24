@@ -310,14 +310,15 @@ def publish_retry_cache_advisory(
 
 
 def cache_advisory_report(prepared: PreparedRun) -> CacheAdvisoryReport | None:
+    from judgmentllm.preparation.manifest import ExecutableRunManifestV4
+
     if (
         prepared.manifest.cache_policy_version != 3
         or prepared.manifest.execution.mode == "batch_native"
+        or not isinstance(prepared.manifest, ExecutableRunManifestV4)
     ):
         return None
-    from judgmentllm.preparation.manifest import ExecutableRunManifestV4
 
-    assert isinstance(prepared.manifest, ExecutableRunManifestV4)
     reports: list[CacheAdvisory] = []
     try:
         for ordinal, cohort, _, receipt in _initial_receipts(prepared):
