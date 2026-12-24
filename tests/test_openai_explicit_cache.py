@@ -1296,29 +1296,55 @@ def test_failed_changed_subset_leaves_no_new_intent(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["live", "bulk_live"])
-async def test_sdk_shape_reasoning_with_explicit_responses_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+@pytest.mark.parametrize(
+    "cache,controls",
+    [
+        ("explicit", {"reasoning": {"effort": "low"}}),
+        ("explicit", {"temperature": 0.25, "top_p": 0.8}),
+        ("off", {"temperature": 0.25, "top_p": 0.8}),
+    ],
+)
+async def test_sdk_shape_controls_with_optional_responses_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    cache: str,
+    controls: dict[str, object],
 ) -> None:
     config = _config(tmp_path)
     data = json.loads(config.read_text())
     data.update(model="gpt-6.3-astra", account_scope=None)
     data["execution"]["mode"] = mode
-    data["generation"] = {"max_output_tokens": 256, "reasoning": {"effort": "low"}}
+    data["execution"]["cache_policy"] = cache
+    if cache == "off":
+        del data["prompt"]["cache_breakpoints"]
+    data["generation"] = {"max_output_tokens": 256, **controls}
     config.write_text(json.dumps(data), encoding="utf-8")
     store = tmp_path / "run"
     with _prepare(config, store) as prepared:
         wire = _frozen_wires(prepared)[0]
         spec = prepared.spec
     policy = wire.output_commitment.reasoning_policy
-    assert policy is not None and policy.capabilities.sdk_shape_only
-    assert policy.capabilities.documented_default_effort is None
+    if "reasoning" in controls:
+        assert policy is not None and policy.capabilities.sdk_shape_only
+        assert policy.capabilities.documented_default_effort is None
+    else:
+        assert policy is None
     body = json.loads(wire.payload)
     assert body["model"] == "gpt-6.3-astra"
-    assert body["reasoning"] == {"effort": "low"}
+    assert body["max_output_tokens"] == 256
+    for field in ("reasoning", "temperature", "top_p"):
+        if field in controls:
+            assert body[field] == controls[field]
+        else:
+            assert field not in body
     assert body["prompt_cache_options"] == {"mode": "explicit"}
-    assert body["input"][0]["content"][0]["prompt_cache_breakpoint"] == {
-        "mode": "explicit"
-    }
+    if cache == "explicit":
+        assert body["input"][0]["content"][0]["prompt_cache_breakpoint"] == {
+            "mode": "explicit"
+        }
+    else:
+        assert "prompt_cache_breakpoint" not in body["input"][0]["content"][0]
 
     calls: list[httpx2.Request] = []
 
@@ -1328,8 +1354,11 @@ async def test_sdk_shape_reasoning_with_explicit_responses_cache(
         calls.append(request)
         assert request.content == sending.payload
         request_body = json.loads(request.content)
-        assert request_body["reasoning"] == body["reasoning"]
-        assert request_body["prompt_cache_options"] == body["prompt_cache_options"]
+        for field in ("reasoning", "temperature", "top_p", "prompt_cache_options"):
+            if field in body:
+                assert request_body[field] == body[field]
+            else:
+                assert field not in request_body
         contract = sending.output_commitment.contract
         assert isinstance(contract, RubricOutputContract)
         response = envelope(
@@ -1362,10 +1391,17 @@ async def test_sdk_shape_reasoning_with_explicit_responses_cache(
         await adapter.aclose()
 
     data["model"] = "gpt-6-luna"
-    data["generation"]["reasoning"]["effort"] = "minimal"
+    if "reasoning" in controls:
+        data["generation"]["reasoning"]["effort"] = "minimal"
     config.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises((PreparationError, ValueError)):
         _prepare(config, tmp_path / "known-incompatibility")
+    if "temperature" in controls:
+        data["model"] = "gpt-6.3-astra"
+        data["generation"]["temperature"] = 2.25
+        config.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises((PreparationError, ValueError)):
+            _prepare(config, tmp_path / "invalid-temperature")
     assert len(calls) == 2
 
 

@@ -1163,9 +1163,7 @@ def cache_candidate_capabilities(
             spec,
             scope,
             generation,
-            ordinary=ordinary
-            and spec.generation is not None
-            and spec.generation.reasoning is not None,
+            ordinary=ordinary,
         ),
     )
 

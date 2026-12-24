@@ -160,6 +160,15 @@ scope. [Ordinary Haiku Batch](native-batch.md#ordinary-haiku-submission-and-coll
 
 ## Shared qualification and retention rules
 
+For ordinary OpenAI Responses live and bulk-live, the pinned SDK's supported
+sampling fields can be validated and sealed with an otherwise eligible explicit
+cache layout when reasoning is omitted. Known model-specific combinations
+still apply. Request-shape validation leaves serving acceptance to the provider.
+The pinned Anthropic Messages API version removes sampling controls for all
+models, including native Batch with or without a cache marker. An explicit
+output cap can still be sealed independently of reasoning.
+[Anthropic API version history](https://platform.claude.com/docs/en/api/versioning#version-history)
+
 Documented reasoning syntax may fill unknown generation facts, but cannot widen
 reviewed numeric constraints. Capability augmentation intersects output/sampling
 bounds, preserves explicit unsupported settings and incompatible combinations,
