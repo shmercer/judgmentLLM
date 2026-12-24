@@ -23,6 +23,7 @@ LiveRetryReason = Literal[
     "partially_admitted",
     "attempt_reserved",
     "failure_ineligible",
+    "production_retry_unqualified",
 ]
 
 

@@ -28,6 +28,7 @@ from judgmentllm.decisions.replay import GeminiDecisionsReplayV1
 from judgmentllm.decisions.responses import ParsedDecisionsResponseV2
 from judgmentllm.decisions.transport import PreparedDecisionsRequestV4
 from judgmentllm.output_contracts import decode_assessment_output
+from judgmentllm.persistence.decisions_account import capture_native_decisions_account
 from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
 from judgmentllm.persistence.receipts import CompleteResponseEvidenceV4
 from judgmentllm.planning import CapabilityProfile, bulk_capabilities
@@ -271,6 +272,12 @@ class GeminiDecisionsAdapter:
                     "read": 60.0,
                     "pool": 10.0,
                 }
+                capture_native_decisions_account(
+                    "gemini",
+                    key,
+                    active.wire.transport_commitment.identity,
+                    active.wire.payload_sha256,
+                )
                 with scoring_forward(
                     active.wire, active.wire.transport_commitment.identity.submission_id
                 ):

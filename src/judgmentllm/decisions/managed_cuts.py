@@ -42,6 +42,7 @@ from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_content import ManagedContent, copy_verified
 from judgmentllm.persistence.authority_cuts import (
     LogicalCutV1,
+    pin_result_cut,
     read_result_cut,
     snapshot_result_cut,
 )
@@ -206,6 +207,59 @@ def freeze_decisions_cut(
     if fault is not None:
         fault("after_cut_seal", cut.cut_id)
     return frozen
+
+
+_ORIGINAL_REFERENCE = "decisions-cuts/original.json"
+
+
+def decisions_original_cut(
+    repository: AuthorityRepository, run_id: str
+) -> LogicalCutV1 | None:
+    try:
+        raw = repository.receipt_store(run_id).read_reference(
+            _ORIGINAL_REFERENCE, max_bytes=8192
+        )
+    except FileNotFoundError:
+        return None
+    cut = LogicalCutV1.model_validate_json(raw)
+    if (
+        cut.role != "decisions"
+        or canonical_bytes(cut) != raw
+        or read_result_cut(repository, run_id, cut.cut_id) != cut
+    ):
+        raise IntegrityError("Saved original Decisions cut is inconsistent.")
+    return cut
+
+
+def bind_decisions_original_cut(
+    repository: AuthorityRepository, run_id: str, cut_id: str | None
+) -> None:
+    if decisions_original_cut(repository, run_id) is not None:
+        return
+    if cut_id is None:
+        raise IntegrityError("Prepare a checked original Decisions cut.")
+    original = read_result_cut(repository, run_id, cut_id)
+    current = pin_result_cut(repository, run_id, role="decisions")
+    changed = repository.connection.execute(
+        "SELECT 1 FROM events WHERE run_id=? AND event_seq>? "
+        "AND kind NOT IN ('artifact_registered','owner_acquired','owner_recovered','owner_released') LIMIT 1",
+        (run_id, original.event_high_water),
+    ).fetchone()
+    if (
+        original.role != "decisions"
+        or original.result_high_water != current.result_high_water
+        or original.usage_high_water != current.usage_high_water
+        or changed is not None
+    ):
+        raise LifecycleError(
+            "validation",
+            "The original Decisions cut changed. Retry the same selection.",
+        )
+    _read_cut_seal(repository, original)
+    store = repository.receipt_store(run_id)
+    store.publish_reference(
+        store.put(canonical_bytes(original), "application/json"), _ORIGINAL_REFERENCE
+    )
 
 
 def _regenerate_csv(
@@ -488,14 +542,27 @@ def publish_managed_decisions_handoff(
     destination: Path,
     *,
     cut_id: SHA256 | None = None,
+    original: bool = False,
 ) -> DecisionsHandoffReportV5:
     """Publish a verified research-only receipt after an immutable authority cut."""
     require_separate_output(catalog.root, destination)
-    cut_id = (
-        freeze_decisions_cut(catalog, run_id).selection.cut_id
-        if cut_id is None
-        else _CUT_ID.validate_python(cut_id)
-    )
+    if cut_id is None:
+        if original:
+            with authority_repository(catalog, read_only=True) as repository:
+                frozen_original = decisions_original_cut(repository, run_id)
+        else:
+            frozen_original = None
+        if frozen_original is None:
+            cut_id = freeze_decisions_cut(catalog, run_id).selection.cut_id
+            if original:
+                # A concurrent first registration may have pinned the original
+                # between the first lookup and freezing the current projection.
+                with authority_repository(catalog, read_only=True) as repository:
+                    frozen_original = decisions_original_cut(repository, run_id)
+        if frozen_original is not None:
+            cut_id = frozen_original.cut_id
+    assert cut_id is not None
+    cut_id = _CUT_ID.validate_python(cut_id)
     try:
         with storage_write(_PUBLICATION_PHASE, destination):
             output = ArtifactStore(destination, bounded_reads=True)

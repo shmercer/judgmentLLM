@@ -31,6 +31,7 @@ from judgmentllm.decisions.replay import TypeSafeDecisionsReplayV1
 from judgmentllm.decisions.responses import ParsedDecisionsResponseV2
 from judgmentllm.decisions.transport import PreparedDecisionsRequestV3
 from judgmentllm.output_contracts import decode_assessment_output
+from judgmentllm.persistence.decisions_account import capture_native_decisions_account
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -265,6 +266,12 @@ class TypeSafeDecisionsAdapter:
                     raise ProviderIntegrityError(
                         "TypeSafe SDK forwarding differs from sealed request"
                     )
+                capture_native_decisions_account(
+                    "typesafe",
+                    key,
+                    active.wire.transport_commitment.identity,
+                    active.wire.payload_sha256,
+                )
                 with scoring_forward(
                     active.wire, active.wire.transport_commitment.identity.submission_id
                 ):

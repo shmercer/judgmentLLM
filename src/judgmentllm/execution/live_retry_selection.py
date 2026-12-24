@@ -12,6 +12,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from judgmentllm.execution.decisions_retry_basis import decisions_retry_basis
 from judgmentllm.execution.live_retry_basis import LiveRetryBasis, live_retry_basis
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
@@ -28,6 +29,7 @@ from judgmentllm.persistence.models import (
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.freezing import chunks
+from judgmentllm.preparation.manifest import ExecutableRunManifestV8
 
 _PREFIX = "live-retry-v1-"
 
@@ -138,6 +140,8 @@ def _stage_scientific_selection(
     repository: AuthorityRepository,
     run_id: str,
     selection: Iterable[LiveResearchID],
+    *,
+    allow_empty: bool = False,
 ) -> str:
     staging.execute(
         "CREATE TABLE chosen(task_id TEXT PRIMARY KEY, request_uid TEXT NOT NULL)"
@@ -182,7 +186,7 @@ def _stage_scientific_selection(
     for (task_id,) in staging.execute("SELECT task_id FROM chosen ORDER BY task_id"):
         digest.update(canonical_bytes(task_id) + b"\n")
         count += 1
-    if not count:
+    if not count and not allow_empty:
         raise LifecycleError(
             "validation",
             "Select at least one scientific unit or omit the selection for all eligible.",
@@ -197,6 +201,8 @@ def register_live_retry(
     action: Literal["retry", "new"] = "retry",
     automatic: bool = False,
     verify_credential: Callable[[AuthorityRepository], None],
+    decisions: bool = False,
+    decisions_original_cut: str | None = None,
 ) -> LiveRetryOperation | None:
     """Commit a complete checked selection before any member can be forwarded."""
     executor.require_dispatch_scope()
@@ -211,14 +217,31 @@ def register_live_retry(
     ):
         manifest = _load_manifest(repository, run_id, unsealed=False)
         policy = manifest.managed_live_retry
-        if policy is None:
+        if decisions:
+            if automatic or not (
+                isinstance(manifest, ExecutableRunManifestV8)
+                and manifest.managed_decisions_retry_version == 1
+            ):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "This Decisions run supports original continuation only.",
+                )
+            if (manifest.generation.provider, manifest.generation.endpoint) != (
+                "mock",
+                "synthetic",
+            ):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Production Decisions retry is closed pending verified endpoint-specific failure evidence.",
+                )
+        elif policy is None:
             raise LifecycleError(
                 "unsupported_capability",
                 "This saved run supports original continuation only.",
             )
         if repository.get_run(run_id).state == "cancelled":
             raise LifecycleError("validation", "This saved run has been cancelled.")
-        if automatic and not policy.automatic_retry:
+        if automatic and (policy is None or not policy.automatic_retry):
             return None
         seal = repository.get_manifest(run_id).artifact.sha256
         event_cut = int(
@@ -230,7 +253,9 @@ def register_live_retry(
         selector_digest = (
             semantic_digest("live-retry-selector-v1", "all")
             if selection is None
-            else _stage_scientific_selection(staging, repository, run_id, selection)
+            else _stage_scientific_selection(
+                staging, repository, run_id, selection, allow_empty=decisions
+            )
         )
         operation_id = _PREFIX + stable_id("selector", run_id, selector_digest)
         latest = latest_live_operation(repository, run_id)
@@ -274,9 +299,12 @@ def register_live_retry(
                         "validation",
                         "Select every scientific unit of the physical request group.",
                     )
-            basis = live_retry_basis(
-                repository, run_id, request.request_uid, automatic=automatic
-            )
+            if decisions:
+                basis = decisions_retry_basis(repository, run_id, request.request_uid)
+            else:
+                basis = live_retry_basis(
+                    repository, run_id, request.request_uid, automatic=automatic
+                )
             if not basis.eligible:
                 if selection is not None:
                     raise LifecycleError(
@@ -321,7 +349,7 @@ def register_live_retry(
             members=artifact,
         )
         original_cut = None
-        if physical_count:
+        if physical_count and not decisions:
             from judgmentllm.execution.bulk_provenance import (
                 stage_managed_live_original,
             )
@@ -329,6 +357,12 @@ def register_live_retry(
             original_cut = stage_managed_live_original(repository, run_id)
         with repository.execution_transaction(run_id, executor.owner.token):
             store = repository.receipt_store(run_id)
+            if physical_count and decisions:
+                from judgmentllm.decisions.managed_cuts import (
+                    bind_decisions_original_cut,
+                )
+
+                bind_decisions_original_cut(repository, run_id, decisions_original_cut)
             if original_cut is not None:
                 store.publish_reference(
                     store.put(original_cut, "application/json"),
@@ -362,10 +396,14 @@ def inspect_live_retry(
     *,
     page_size: int = 256,
     cursor: str | None = None,
+    decisions: bool = False,
 ) -> dict[str, object]:
     """Read one bounded page and aggregate counts from a checked snapshot."""
     manifest = _load_manifest(repository, run_id, unsealed=False)
-    if manifest.managed_live_retry is None:
+    if decisions:
+        if not isinstance(manifest, ExecutableRunManifestV8):
+            raise LifecycleError("validation", "Use a saved native Decisions run.")
+    elif manifest.managed_live_retry is None:
         raise LifecycleError(
             "unsupported_capability",
             "This saved run supports original continuation only.",
@@ -384,7 +422,9 @@ def inspect_live_retry(
         closing(sqlite3.connect(Path(directory) / "selector.sqlite3")) as staging,
     ):
         scope = (
-            _stage_scientific_selection(staging, repository, run_id, selection)
+            _stage_scientific_selection(
+                staging, repository, run_id, selection, allow_empty=decisions
+            )
             if selection is not None
             else "all"
         )
@@ -432,7 +472,15 @@ def inspect_live_retry(
                     (run_id, request.request_uid),
                 )
             )
-            basis = live_retry_basis(repository, run_id, request.request_uid)
+            if decisions:
+                basis = decisions_retry_basis(repository, run_id, request.request_uid)
+                if (
+                    isinstance(manifest, ExecutableRunManifestV8)
+                    and manifest.managed_decisions_retry_version is None
+                ):
+                    basis = LiveRetryBasis(reason="scope_unverified")
+            else:
+                basis = live_retry_basis(repository, run_id, request.request_uid)
             count = counts.setdefault(basis.reason, {"scientific": 0, "physical": 0})
             count["scientific"] += len(members)
             count["physical"] += 1
@@ -449,7 +497,10 @@ def inspect_live_retry(
                 more = True
         return {
             "run_id": run_id,
-            "automatic_retry": manifest.managed_live_retry.automatic_retry,
+            "automatic_retry": bool(
+                manifest.managed_live_retry
+                and manifest.managed_live_retry.automatic_retry
+            ),
             "counts": counts,
             "requests": [row.model_dump(mode="json") for row in page],
             "cursor": f"{key}:{last}" if more else None,
@@ -462,10 +513,13 @@ def saved_live_retry_outcome(
     operation: LiveRetryOperation | None = None,
     *,
     operation_id: str | None = None,
+    decisions: bool = False,
 ) -> dict[str, object]:
     if operation is None:
         manifest = _load_manifest(repository, run_id, unsealed=False)
-        if manifest.managed_live_retry is None:
+        if decisions and not isinstance(manifest, ExecutableRunManifestV8):
+            raise LifecycleError("validation", "Use a saved native Decisions run.")
+        if not decisions and manifest.managed_live_retry is None:
             raise LifecycleError(
                 "unsupported_capability",
                 "This saved run supports original continuation only.",
@@ -485,6 +539,12 @@ def saved_live_retry_outcome(
             operation = read_live_operation(repository, run_id, str(row[0]))
     if operation is None:
         return {"run_id": run_id, "operation": None}
+    original_cut_id = None
+    if decisions:
+        from judgmentllm.decisions.managed_cuts import decisions_original_cut
+
+        cut = decisions_original_cut(repository, run_id)
+        original_cut_id = cut.cut_id if cut is not None else None
     states = {
         str(row[0]): int(row[1])
         for row in repository.connection.execute(
@@ -494,6 +554,7 @@ def saved_live_retry_outcome(
     }
     return {
         "run_id": run_id,
+        **({"original_cut_id": original_cut_id} if decisions else {}),
         "operation": {
             "operation_id": operation.operation_id,
             "origin": operation.origin,

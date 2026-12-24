@@ -11,9 +11,10 @@ import os
 import sqlite3
 import tempfile
 import uuid
-from collections.abc import Callable, Coroutine, Generator
+from collections.abc import Callable, Coroutine, Generator, Iterable
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Literal, cast
 
 from pydantic import Field, TypeAdapter
@@ -83,6 +84,7 @@ from judgmentllm.execution.gemini_cache import (
     GeminiCacheUnresolved,
     gemini_cache_usage,
 )
+from judgmentllm.execution.live_retry_selection import LiveResearchID
 from judgmentllm.execution.retry import (
     authorize_subset_retry,
     require_additional_attempts,
@@ -2647,6 +2649,7 @@ def publish_decisions_results(
     source_quiescent: bool = False,
     snapshot: bool = False,
     cut_id: str | None = None,
+    scope: Literal["original", "cumulative"] | None = None,
 ) -> DecisionsHandoffReport:
     """Publish a comparative V5 cut or a settled Decisions rubric cut."""
     with _errors(run_id, store):
@@ -2654,18 +2657,24 @@ def publish_decisions_results(
             if (
                 destination is None
                 or source_quiescent
-                or snapshot == (cut_id is not None)
+                or sum((snapshot, cut_id is not None, scope is not None)) != 1
             ):
                 raise LifecycleError(
                     "validation",
                     "Managed Decisions publication requires --destination and "
-                    "either --snapshot or a saved --cut-id.",
+                    "--snapshot, --scope, or a saved --cut-id.",
                 )
             return publish_managed_decisions_handoff(
-                ManagedCatalog(store), run_id, destination, cut_id=cut_id
+                ManagedCatalog(store),
+                run_id,
+                destination,
+                cut_id=cut_id,
+                original=scope == "original",
             )
-        if cut_id is not None:
-            raise LifecycleError("validation", "--cut-id requires a managed run store.")
+        if cut_id is not None or scope is not None:
+            raise LifecycleError(
+                "validation", "--cut-id or --scope requires a managed run store."
+            )
         return publish_decisions_handoff(
             run_id,
             store=store,
@@ -2814,6 +2823,136 @@ def decisions_retry_eligibility(
             after=after,
             limit=limit,
         )
+
+
+def managed_decisions_retry(
+    run_id: str,
+    *,
+    store: Path,
+    action: Literal["retry", "new", "resume", "outcome"] = "retry",
+    inspect: bool = False,
+    selection: Iterable[LiveResearchID] | None = None,
+    page_size: int = 256,
+    cursor: str | None = None,
+    operation_id: str | None = None,
+    deadline_seconds: float | None = None,
+    mock: MockExecutionOptions | None = None,
+    decisions_progress: DecisionsProgress | None = None,
+) -> dict[str, object]:
+    """Inspect or advance the native selection without involving original recovery."""
+    from judgmentllm.decisions.managed_cuts import (
+        decisions_original_cut,
+        freeze_decisions_cut,
+    )
+    from judgmentllm.execution.live_retry_selection import (
+        LiveRetryOperation,
+        inspect_live_retry,
+        latest_live_operation,
+        saved_live_retry_outcome,
+    )
+    from judgmentllm.execution.managed_decisions import execute_managed_decisions
+    from judgmentllm.persistence.authority_repository import AuthorityRepository
+
+    deadline = monotonic() + deadline_seconds if deadline_seconds is not None else None
+    root = store.resolve()
+    with _errors(run_id, root), status_repository(root) as repository:
+        if not isinstance(repository, AuthorityRepository):
+            raise LifecycleError(
+                "unsupported_capability", "Use an original managed Decisions store."
+            )
+        if inspect:
+            return inspect_live_retry(
+                repository,
+                run_id,
+                selection,
+                page_size=page_size,
+                cursor=cursor,
+                decisions=True,
+            )
+        if action == "outcome":
+            return saved_live_retry_outcome(
+                repository, run_id, operation_id=operation_id, decisions=True
+            )
+        run = repository.get_run(run_id)
+        if (run.provider, run.endpoint) != ("mock", "synthetic"):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Production Decisions retry is closed pending verified endpoint-specific failure evidence.",
+            )
+        if action == "resume" and latest_live_operation(repository, run_id) is None:
+            return saved_live_retry_outcome(repository, run_id, decisions=True)
+        existing_cut = decisions_original_cut(repository, run_id)
+        seal = repository.get_manifest(run_id).artifact.sha256
+
+    operation: LiveRetryOperation | None = None
+
+    def counts() -> DecisionsProgressCountsV1 | None:
+        return get_run(run_id, store=root).decisions_progress
+
+    async def advance(
+        _: LiveProgressReporter | None, reporter: DecisionsProgressReporter | None
+    ) -> RunSummary:
+        nonlocal operation
+        async with asyncio.timeout(
+            None if deadline is None else max(0, deadline - monotonic())
+        ):
+            if deadline is not None and monotonic() >= deadline:
+                raise TimeoutError
+            if reporter is not None:
+                status = await asyncio.to_thread(get_run, run_id, store=root)
+                if status.saved_run is not None:
+                    reporter.begin(
+                        status.saved_run.mode,
+                        counts,
+                        stage="retrying",
+                        local=status.decisions_progress,
+                    )
+            cut_id = (
+                (
+                    await asyncio.to_thread(
+                        freeze_decisions_cut, ManagedCatalog(root), run_id
+                    )
+                ).selection.cut_id
+                if action != "resume" and existing_cut is None
+                else None
+            )
+            adapter = _execution_adapter(
+                run.provider,
+                run.endpoint,
+                run.model,
+                root,
+                mock,
+                resume=True,
+                decisions=True,
+            )
+            try:
+                operation = await execute_managed_decisions(
+                    root,
+                    run_id,
+                    adapter,
+                    expected_seal=seal,
+                    spec=None,
+                    retry_action=action,
+                    retry_selection=selection,
+                    original_cut_id=cut_id,
+                )
+            finally:
+                await _close_adapter(adapter)
+        return _summary(run_id, root)
+
+    with _errors(run_id, root):
+        try:
+            _run_with_live_progress(advance, None, decisions_progress)
+        except TimeoutError:
+            raise LifecycleError(
+                "execution",
+                "Decisions retry deadline elapsed. Inspect the saved operation.",
+            ) from None
+        with status_repository(root) as repository:
+            assert isinstance(repository, AuthorityRepository)
+            return saved_live_retry_outcome(
+                repository, run_id, operation, decisions=True
+            )
 
 
 def retry_decisions(

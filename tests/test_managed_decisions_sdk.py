@@ -716,6 +716,33 @@ def test_managed_provider_admits_its_exact_typed_response(
             asyncio.run(execute())
     else:
         asyncio.run(execute())
+    from judgmentllm.lifecycle import LifecycleError, managed_decisions_retry
+    from judgmentllm.persistence.decisions_account import read_native_account_proof
+
+    with authority_repository(catalog, read_only=True) as repository:
+        proof = read_native_account_proof(repository, run_id, identity.submission_id)
+        assert proof is not None and proof.provider == provider
+        assert proof.matches_credential(
+            "synthetic-jev-key"
+            if provider == "typesafe"
+            else "SYNTHETIC_SELECTED_GEMINI_KEY"
+        )
+        assert not proof.matches_credential("different-synthetic-key")
+    if rejected:
+        inspected = managed_decisions_retry(run_id, store=catalog.root, inspect=True)
+        assert inspected["counts"] == {
+            "production_retry_unqualified": {"scientific": 3, "physical": 1}
+        }
+        with pytest.raises(
+            LifecycleError, match="Production Decisions retry is closed"
+        ):
+            managed_decisions_retry(run_id, store=catalog.root)
+        assert (
+            managed_decisions_retry(run_id, store=catalog.root, action="outcome")[
+                "operation"
+            ]
+            is None
+        )
     assert wire_calls == [request.payload]
     with authority_repository(catalog, read_only=True) as repository:
         evidence = repository.get_evidence_for_submission(

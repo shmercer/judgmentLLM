@@ -1067,6 +1067,9 @@ def prepare_decisions_run(
                     else "unchanged_originals",
                     package_version=__version__,
                     cache_policy_version=2,
+                    managed_decisions_retry_version=1
+                    if _managed_scope is not None
+                    else None,
                     question_renderer_version=2,
                     service_identity=context.service_identity,
                     limits=context.limits,
