@@ -18,6 +18,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.cache_policy import (
     OPENAI_CACHE_MECHANISM,
+    OPENAI_RESPONSES_BATCH_NATIVE_MODELS,
     validate_openai_explicit_scope,
     validate_openai_off,
 )
@@ -93,6 +94,14 @@ def require_openai_batch(spec: RunSpecification) -> RunSpecV3:
             "OpenAI Batch native output requires Responses with openai.responses.text.format"
         )
     if is_native_comparative(spec):
+        if spec.model not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS:
+            from judgmentllm.lifecycle_models import LifecycleError
+
+            raise LifecycleError(
+                "unsupported_capability",
+                "The OpenAI native comparative Batch seal supports "
+                "gpt-6-luna and gpt-6.1-terra",
+            )
         if (
             spec.allow_ties
             or spec.execution.explanations

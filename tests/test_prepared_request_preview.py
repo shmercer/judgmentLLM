@@ -283,7 +283,7 @@ def _terra_spec(directory: Path) -> RunSpecV3:
     return RunSpecV3.model_validate(data)
 
 
-@pytest.mark.parametrize("model", ["gpt-6.1-terra", "gpt-6-luna"])
+@pytest.mark.parametrize("model", ["gpt-6.1-terra", "gpt-6-luna", "gpt-6-luna-latest"])
 def test_installed_openai_preview_matches_sealed_batch(
     tmp_path: Path, model: str
 ) -> None:
@@ -389,18 +389,10 @@ def test_installed_openai_preview_matches_sealed_batch(
     assert absent["error"]["category"] == "not_found" and absent["data"] == {}
 
 
-@pytest.mark.parametrize(
-    "change,value",
-    [
-        ("model", "gpt-6-luna-latest"),
-        ("endpoint", "chat.completions"),
-    ],
-)
-def test_terra_preview_rejects_other_batch_routes_before_references(
-    tmp_path: Path, change: str, value: str
-) -> None:
+def test_terra_preview_rejects_chat_batch_before_references(tmp_path: Path) -> None:
     spec = _terra_spec(tmp_path).model_dump(mode="json")
-    spec[change] = value
+    spec["endpoint"] = "chat.completions"
+    spec["prompt"]["native_mechanism"] = "openai.chat.response_format"
     spec["rubric"] = "missing-rubric.yaml"
     config = tmp_path / "run.json"
     config.write_text(json.dumps(spec), encoding="utf-8")
@@ -434,12 +426,8 @@ def test_prepared_preview_admits_root_before_opening_references(
 ) -> None:
     spec = _terra_spec(tmp_path).model_dump(mode="json")
     spec["model"] = model
-    if section == "root":
-        spec[field] = value
-        spec.update(endpoint="messages", model="claude-sonnet-4-6")
-        spec["prompt"]["native_mechanism"] = "anthropic.messages.output_config.format"
-    else:
-        spec[section][field] = value
+    target = spec if section == "root" else spec[section]
+    target[field] = value
     spec["rubric"] = "missing-rubric.yaml"
     spec["exemplars"] = "outside-scope.yaml"
     (tmp_path / spec["exemplars"]).write_text(

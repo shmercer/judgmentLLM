@@ -250,7 +250,7 @@ def test_anthropic_new_explicit_does_not_reuse_the_legacy_breakpoint(
     "model", ["gpt-4.1-mini-2025-04-14", "gpt-6-luna-other", "unknown-model"]
 )
 @pytest.mark.parametrize("endpoint", ["responses", "chat.completions"])
-def test_unsupported_openai_off_fails_before_credentials(
+def test_openai_off_accepts_compatible_model_identifiers_without_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, endpoint: str
 ) -> None:
     import judgmentllm.providers.openai as provider
@@ -259,29 +259,27 @@ def test_unsupported_openai_off_fails_before_credentials(
         raise AssertionError("credentials must not be accessed")
 
     monkeypatch.setattr(provider, "_resolve_credentials", denied)
+    monkeypatch.setattr(provider, "_sdk", denied)
     spec, _ = new_case(tmp_path, endpoint=endpoint)
     spec.model = model
-    with pytest.raises(ValueError, match="exact OpenAI"):
-        validate_openai_off(production_context(spec).scope)
-    with pytest.raises(
-        provider.OpenAIConfigurationError, match="execution.cache_policy"
-    ):
-        OpenAIAdapter(endpoint, model).validate_new_run(spec)
+    context = production_context(spec)
+    assert context.scope.model == model and spec.execution.cache_policy == "off"
+    validate_openai_off(context.scope)
+    adapter = OpenAIAdapter(endpoint, model)
+    adapter.validate_new_run(spec)
     legacy = validate_run_spec(spec, _cache_policy_version=1)
-    OpenAIAdapter(endpoint, model).validate_new_run(legacy)
-    supported, _ = new_case(tmp_path, endpoint=endpoint)
+    adapter.validate_new_run(legacy)
     with pytest.raises(
         provider.OpenAIConfigurationError, match="execution.cache_policy"
     ):
-        context = production_context(supported)
         OpenAIAdapter(
             endpoint,
-            supported.model,
+            model,
             context=replace(
                 context,
                 scope=context.scope.model_copy(update={"sdk_version": "3.42.2"}),
             ),
-        ).validate_new_run(supported)
+        ).validate_new_run(spec)
 
 
 @pytest.mark.parametrize(
@@ -300,7 +298,14 @@ def test_off_scope_is_exact(change: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize(
     "unsupported",
-    ["model", "endpoint", "sdk", "missing_sdk", "context_sdk", "synthetic_scope"],
+    [
+        "context_model",
+        "endpoint",
+        "sdk",
+        "missing_sdk",
+        "context_sdk",
+        "synthetic_scope",
+    ],
 )
 def test_common_off_preflight_leaves_no_durable_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unsupported: str
@@ -312,8 +317,8 @@ def test_common_off_preflight_leaves_no_durable_identity(
     spec, _ = new_case(tmp_path)
     context = production_context(spec)
     spec.prompt.native_mechanism = None
-    if unsupported == "model":
-        spec.model = "unsupported-model"
+    if unsupported == "context_model":
+        spec.model = "different-model"
     elif unsupported == "endpoint":
         spec.endpoint = "decisions"
     elif unsupported == "context_sdk":
@@ -341,7 +346,7 @@ def test_common_off_preflight_leaves_no_durable_identity(
     report = validate_run(spec, capabilities=profile)
     assert [issue.field for issue in report.issues if issue.severity == "error"] == (
         []
-        if unsupported in {"context_sdk", "synthetic_scope"}
+        if unsupported in {"context_model", "context_sdk", "synthetic_scope"}
         else ["execution.cache_policy"]
     )
     legacy = validate_run_spec(spec, _cache_policy_version=1)

@@ -27,6 +27,10 @@ has SDK shape evidence, validation reports that the provider determines
 model-specific support. Omitted settings stay absent from the request.
 The backend preserves separately scoped Batch feature restrictions,
 scientific validation, and study evidence requirements.
+The existing OpenAI Responses native comparative Batch seal supports
+`gpt-6-luna` and `gpt-6.1-terra`. Preparation reports this seal restriction
+before creating a run. Compatible alternate identifiers can still use
+supported contracts such as the OpenAI Responses native rubric Batch route.
 
 OpenAI Responses and Anthropic Messages accept semantic, opt-in cache
 breakpoints with supported native output in ordinary live, managed bulk-live,

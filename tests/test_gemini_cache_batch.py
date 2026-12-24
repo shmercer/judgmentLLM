@@ -13,6 +13,10 @@ from judgmentllm import lifecycle
 from judgmentllm.native_batch import export_batch_provenance
 from judgmentllm.persistence._authority_io import AuthorityVolumeError
 from judgmentllm.persistence.authority import ManagedCatalog
+from judgmentllm.persistence.authority_runtime import (
+    AuthorityRuntimeError,
+    require_authority_runtime,
+)
 from judgmentllm.persistence.hashing import bytes_digest
 from scripts.gemini_batch_fixture import CONFIGURED_KEY, Service, write_case
 
@@ -95,6 +99,10 @@ def test_named_batch_validation_reports_unavailable_scratch(
 def test_named_cache_keeps_the_original_batch_identity(
     tmp_path: Path, lost_create: bool
 ) -> None:
+    try:
+        require_authority_runtime()
+    except AuthorityRuntimeError:
+        pytest.skip("Managed Gemini Batch requires a qualified native runtime")
     model = (
         "gemini-3.5-flash-lite" if lost_create else "gemini-compatible-synthetic-vnext"
     )

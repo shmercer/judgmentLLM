@@ -8,6 +8,7 @@ import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 
 import pytest
 from test_native_batch import batch_spec, mock_fixture, service_counts
@@ -93,9 +94,24 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             assert child.stdin is not None
             assert child.stdout is not None and child.stderr is not None
             early: list[bytes] = []
-            for _ in range(3):
-                assert select.select([child.stderr], [], [], 15)[0]
-                early.append(child.stderr.readline(513))
+            phases = ["started", "indexing_inputs", "building_shards"]
+            early_phases: list[str] = []
+            heartbeat = False
+            deadline = monotonic() + 45
+            while early_phases != phases or not heartbeat:
+                remaining = min(15, deadline - monotonic())
+                assert (
+                    remaining > 0
+                    and select.select([child.stderr], [], [], remaining)[0]
+                )
+                frame = child.stderr.readline(513)
+                early.append(frame)
+                stage = BatchProgressEventV1.model_validate_json(frame).stage
+                if stage == "heartbeat":
+                    heartbeat = heartbeat or (tmp_path / "in-shards").is_file()
+                else:
+                    early_phases.append(stage)
+                    assert early_phases == phases[: len(early_phases)]
             assert child.poll() is None
             assert not select.select([child.stdout], [], [], 0)[0]
             assert not list(store.rglob("manifest.json"))
@@ -113,7 +129,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     )
     assert b"private-" not in b"".join(frames)
     events = [BatchProgressEventV1.model_validate_json(line) for line in frames]
-    assert [event.stage for event in events] == [
+    transitions = [event for event in events if event.stage != "heartbeat"]
+    assert [event.stage for event in transitions] == [
         "started",
         "indexing_inputs",
         "building_shards",
@@ -122,7 +139,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     assert all(
         event.mode == "prepare" and event.wait_seconds is None for event in events
     )
-    assert all(event.local is None for event in events[:-1])
+    assert all(event.local is None for event in events if event.stage != "prepared")
     elapsed = [event.elapsed_seconds for event in events]
     assert elapsed == sorted(elapsed)
 
@@ -144,8 +161,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         status.source_manifest_sha256 == sha256(Path(manifest).read_bytes()).hexdigest()
     )
     assert status.batch.jobs == 3 and status.batch.missing_members == 257
-    assert events[-1].local is not None
-    assert events[-1].local.model_dump() == {
+    assert transitions[-1].local is not None
+    assert transitions[-1].local.model_dump() == {
         "prepared_jobs": 3,
         "accepted_jobs": 0,
         "missing_members": 257,

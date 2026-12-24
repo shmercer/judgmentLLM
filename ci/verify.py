@@ -172,6 +172,7 @@ def verify(
                     "-n",
                     "0",
                     *COVERAGE,
+                    "tests/test_gemini_cache_batch.py",
                     *(
                         str(path)
                         for path in sorted(ROOT.glob("tests/test_managed*.py"))

@@ -330,7 +330,6 @@ def test_generic_resume_provenance_and_local_cancel_dispatch_from_manifest13(
     "endpoint,model,policy,strict",
     [
         ("chat.completions", "gpt-6-luna", "native", False),
-        ("responses", "gpt-6-luna-unreviewed", "native", False),
         ("responses", "gpt-6-luna", "auto", True),
     ],
 )
@@ -1025,9 +1024,12 @@ def test_lost_upload_ack_requires_unique_exact_authorized_input(
     )
 
 
-@pytest.mark.parametrize("endpoint", ["responses", "chat.completions"])
+@pytest.mark.parametrize(
+    ("endpoint", "native"),
+    [("responses", False), ("chat.completions", False), ("responses", True)],
+)
 def test_batch_preview_uses_native_output_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, endpoint: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, endpoint: str, native: bool
 ) -> None:
     from judgmentllm import preview_prompt
     from judgmentllm.openai_batch_transport import (
@@ -1043,6 +1045,10 @@ def test_batch_preview_uses_native_output_contract(
     service = Service(tmp_path / "service.sqlite")
     install(monkeypatch, service)
     spec = specification(tmp_path, endpoint=endpoint, responses=1)
+    if native:
+        spec.model = "gpt-6-luna-unreviewed"
+        spec.prompt.structured_output = "native"
+        spec.prompt.native_mechanism = "openai.responses.text.format"
 
     def forbidden(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("offline preview reached credentials or a client")
@@ -1064,9 +1070,16 @@ def test_batch_preview_uses_native_output_contract(
         _, wire = reconstruct(prepared, adapter, member)
         assert isinstance(wire, PreparedOpenAIBatchRequest)
         assert wire.endpoint == endpoint and wire.preparation_version == 10
+        assert json.loads(wire.payload)["model"] == spec.model
         assert preview.output_commitment == wire.output_commitment
         assert bytes_digest(preview.text.encode("utf-8")) == wire.prompt_sha256
-        assert preview.output_commitment.selection.authority_kind == "unqualified"
+        selection = wire.output_commitment.selection
+        assert selection.native_support == "unknown"
+        assert selection.authority_kind == (
+            "qualification_probe" if native else "unqualified"
+        )
+        if native:
+            assert json.loads(wire.payload)["text"]["format"]["type"] == "json_schema"
     assert not service.events()
 
 
