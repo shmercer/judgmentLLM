@@ -20,6 +20,14 @@ can reject an unavailable model or entitlement. Installed wrappers defer
 route validation to the backend and keep historical preparation and payload
 identity checks for exact saved runs.
 
+Ordinary Responses, Messages and GenerateContent can validate the installed
+SDK's reasoning and sampling fields for a compatible model identifier.
+Documented model constraints still apply where known. When the request only
+has SDK shape evidence, validation reports that the provider determines
+model-specific support. Omitted settings stay absent from the request.
+The backend preserves separately scoped Batch feature restrictions,
+scientific validation, and study evidence requirements.
+
 OpenAI Responses and Anthropic Messages accept semantic, opt-in cache
 breakpoints with supported native output in ordinary live, managed bulk-live,
 and managed native Batch. Preparation and preview remain offline. Existing

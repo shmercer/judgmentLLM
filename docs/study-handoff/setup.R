@@ -3,14 +3,32 @@ study_location <- function(folder = ".") {
   normalizePath(folder, winslash = "/", mustWork = TRUE)
 }
 
-study_backend_path <- function(folder) {
-  file.path(folder, "local-backend",
+backend_console_path <- function(destination) {
+  file.path(destination,
     if (.Platform$OS.type == "windows") file.path("Scripts", "judgmentllm.exe") else
       file.path("bin", "judgmentllm"))
 }
 
+study_backend_path <- function(folder) {
+  backend_console_path(file.path(folder, "local-backend"))
+}
+
 install_study_backend <- function(folder = ".") {
   folder <- study_location(folder)
+  console <- install_reviewed_backend(folder, file.path(folder, "local-backend"))
+  message("Restart RStudio, source setup.R, and run open_study().")
+  invisible(console)
+}
+
+install_judgmentllm <- function(folder = ".") {
+  folder <- study_location(folder)
+  destination <- file.path(tools::R_user_dir("judgmentllm", "data"), "local-backend")
+  console <- install_reviewed_backend(folder, destination)
+  message("Run check_setup() in your R package to verify the local install.")
+  invisible(console)
+}
+
+install_reviewed_backend <- function(folder, destination) {
   platform <- Sys.info()[["sysname"]]
   installer <- switch(platform, Linux = "install_linux.py", Darwin = "install_macos.py",
     Windows = "install_windows.py", stop("Use the study bundle for a supported computer."))
@@ -19,22 +37,22 @@ install_study_backend <- function(folder = ".") {
     if (platform == "Windows") "python.exe" else file.path("bin", "python3.12"))
   script <- file.path(bundle, installer)
   manifest <- file.path(bundle, "manifest.json")
-  console <- study_backend_path(folder)
+  console <- backend_console_path(destination)
   if (file.exists(console)) return(invisible(console))
   if (!all(file.exists(c(interpreter, script, manifest)))) {
     stop("Extract the complete study bundle for this computer and open its project folder.", call. = FALSE)
   }
-  destination <- file.path(folder, "local-backend")
   if (file.exists(destination)) {
-    stop("The prior setup is incomplete. Extract a fresh copy into a writable study folder.", call. = FALSE)
+    stop("The backend folder exists without a console. Share backend-setup.log with the maintainer.",
+         call. = FALSE)
   }
+  dir.create(dirname(destination), recursive = TRUE, mode = "0700", showWarnings = FALSE)
   log <- file.path(folder, "backend-setup.log")
   status <- system2(interpreter, shQuote(c(script, manifest, destination)),
                     stdout = log, stderr = log)
   if (!identical(status, 0L) || !file.exists(console)) {
     stop("Setup could not complete. Send backend-setup.log to the study maintainer.", call. = FALSE)
   }
-  message("Backend installed. Restart RStudio, source setup.R, and run open_study().")
   invisible(console)
 }
 

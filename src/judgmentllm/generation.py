@@ -24,9 +24,12 @@ class GenerationParameterCapability(StrictModel):
     supported: bool | None = None
     minimum: int | float | None = None
     maximum: int | float | None = None
+    sdk_shape_only: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def ordered_bounds(self) -> GenerationParameterCapability:
+        if self.sdk_shape_only and self.supported is not None:
+            raise ValueError("an SDK parameter shape does not establish model support")
         if (
             self.minimum is not None
             and self.maximum is not None

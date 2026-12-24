@@ -112,8 +112,10 @@ Describe capability by provider API, endpoint, mode, supported schema
 constructs and applicable controls. Preserve the exact requested model on the
 wire. A new identifier on a compatible provider contract needs no
 model-specific qualification entry. Distinguish known incompatibility,
-unsupported projection, provider entitlement and missing study evidence. Reuse
-support across valid scientific inputs. Keep
+unsupported projection, provider entitlement and missing study evidence. Use
+SDK shape validation for compatible requests and label model-specific support
+as unverified unless documented or observed. Keep omitted settings omitted.
+Reuse support across valid scientific inputs. Keep
 scientific admission, study qualification, development-agent permissions and
 experimental qualification distinct. Never require a developer grant or billing
 attestation for ordinary supported execution. Preserve optional enforceable
@@ -138,4 +140,6 @@ transport and verify messages arrive before the operation returns. Keep
 internal liveness and safe recovery independent of console verbosity. Preserve
 provider request deadlines, polling windows and caller-selected overall limits
 as separate controls. Avoid arbitrary wall limits on long local operations.
+Omitting an overall deadline leaves ordinary execution uncapped. Apply an
+explicit elapsed budget from entry through verification and dispatch.
 Distinguish a local interruption from remote expiry or retry eligibility.

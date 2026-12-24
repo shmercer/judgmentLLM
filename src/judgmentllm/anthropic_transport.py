@@ -578,6 +578,12 @@ class OutputCommitmentV5(_TransportModel):
             self.service_policy,
             self.selection.requested_mechanism,
             anthropic_batch=is_batch,
+            ordinary=(
+                self.selection.authority_kind in {"documented", "unqualified"}
+                or is_batch
+                and self.request_policy.cache == "off"
+                and self.projection is not None
+            ),
         )
         raw = serialize_output_schema(self.contract)
         if (
@@ -675,7 +681,11 @@ def _build_output_commitment_v5(
     )
     raw = serialize_output_schema(contract)
     return OutputCommitmentV5(
-        reasoning_policy=build_reasoning_policy(spec, context.scope),
+        reasoning_policy=build_reasoning_policy(
+            spec,
+            context.scope,
+            ordinary=selection.authority_kind in {"documented", "unqualified"},
+        ),
         service_policy=service,
         scope=context.scope,
         contract=contract,
@@ -1080,7 +1090,10 @@ def _validate_scope(spec: RunSpecV3, context: AnthropicProductionContext) -> Non
         generation_profile = study_generation(checked, context.scope)
     else:
         generation_profile = generation_capabilities(
-            checked, context.scope, production_generation_capabilities(context.scope)
+            checked,
+            context.scope,
+            production_generation_capabilities(context.scope),
+            ordinary=context.kind == "anthropic-production-v1",
         )
     report = validate_generation(checked, capabilities=generation_profile)
     if not report.valid:

@@ -579,11 +579,35 @@ class OutputCommitmentV4(_TransportModel):
                 or (batch and self.service_policy.requested_tier is not None)
             ):
                 raise ValueError("explicit cache candidate scope differs")
+        ordinary_reasoning = self.selection.authority_kind in {
+            "documented",
+            "unqualified",
+        }
+        if (
+            self.reasoning_policy is not None
+            and self.reasoning_policy.capabilities.sdk_shape_only
+            and self.selection.authority_kind == "qualification_probe"
+            and self.cache_policy_version == 2
+            and self.scope.endpoint == "responses"
+            and self.scope.model is not None
+            and self.selection.mechanism == "openai.responses.text.format"
+        ):
+            from judgmentllm.batch_models import OpenAIBatchContextV1
+            from judgmentllm.openai_batch_transport import native_responses_authority
+
+            ordinary_reasoning = (
+                self.context_sha256
+                == self.selection.authority_sha256
+                == native_responses_authority(
+                    OpenAIBatchContextV1(endpoint="responses", model=self.scope.model)
+                )
+            )
         verify_policy_scope(
             self.reasoning_policy,
             self.scope,
             self.service_policy,
             self.selection.requested_mechanism,
+            ordinary=ordinary_reasoning,
         )
         raw = serialize_output_schema(self.contract)
         if (
@@ -692,7 +716,11 @@ def _build_output_commitment_v4(
             if spec.prompt.cache_breakpoints is not None
             else None
         ),
-        reasoning_policy=build_reasoning_policy(spec, context.scope),
+        reasoning_policy=build_reasoning_policy(
+            spec,
+            context.scope,
+            ordinary=selection.authority_kind in {"documented", "unqualified"},
+        ),
         service_policy=service,
         scope=context.scope,
         contract=contract,
@@ -1158,6 +1186,7 @@ def _validate_scope(spec: RunSpecV3, context: ProductionContext) -> None:
                 if context.kind == "openai-production-v1"
                 else None
             ),
+            ordinary=context.kind == "openai-production-v1",
         )
     report = validate_generation(checked, capabilities=generation_profile)
     if not report.valid:

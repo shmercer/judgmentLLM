@@ -280,7 +280,13 @@ def batch_capabilities(spec: RunSpecification) -> CapabilityProfile:
     return CapabilityProfile(
         modes=profile.modes,
         generation=generation_capabilities(
-            spec, scope, profile.generation, anthropic_batch=True
+            spec,
+            scope,
+            profile.generation,
+            anthropic_batch=True,
+            ordinary=isinstance(spec, RunSpecV3)
+            and spec.prompt.structured_output == "native"
+            and spec.execution.cache_policy == "off",
         ),
     )
 
@@ -297,7 +303,13 @@ def _output(spec: RunSpecV3, request: PlannedRequest) -> OutputCommitmentV5:
     )
     limit = spec.generation.max_output_tokens if spec.generation else None
     return OutputCommitmentV5(
-        reasoning_policy=build_reasoning_policy(spec, scope, anthropic_batch=True),
+        reasoning_policy=build_reasoning_policy(
+            spec,
+            scope,
+            anthropic_batch=True,
+            ordinary=spec.prompt.structured_output == "native"
+            and spec.execution.cache_policy == "off",
+        ),
         scope=scope,
         contract=contract,
         service_policy=service_policy(spec),

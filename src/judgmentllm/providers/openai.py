@@ -326,7 +326,10 @@ class OpenAIAdapter:
         return bulk_capabilities(spec, profile).model_copy(
             update={
                 "generation": generation_capabilities(
-                    spec, self.transport_context.scope, existing
+                    spec,
+                    self.transport_context.scope,
+                    existing,
+                    ordinary=self.transport_context.kind == "openai-production-v1",
                 )
             }
         )

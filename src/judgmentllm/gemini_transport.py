@@ -634,6 +634,7 @@ class OutputCommitmentV6(_TransportModel):
                 self.scope,
                 self.service_policy,
                 self.selection.requested_mechanism,
+                ordinary=self.selection.authority_kind in {"documented", "unqualified"},
             )
         raw = serialize_output_schema(self.contract)
         if (
@@ -742,7 +743,11 @@ def _build_output_commitment_v6(
     )
     raw = serialize_output_schema(contract)
     return OutputCommitmentV6(
-        reasoning_policy=build_reasoning_policy(spec, context.scope),
+        reasoning_policy=build_reasoning_policy(
+            spec,
+            context.scope,
+            ordinary=selection.authority_kind in {"documented", "unqualified"},
+        ),
         service_policy=service,
         scope=context.scope,
         contract=contract,
@@ -1214,7 +1219,10 @@ def _validate_scope(spec: RunSpecV3, context: GeminiProductionContext) -> None:
         generation_profile = study_generation(checked, context.scope)
     else:
         generation_profile = generation_capabilities(
-            checked, context.scope, production_generation_capabilities(context.scope)
+            checked,
+            context.scope,
+            production_generation_capabilities(context.scope),
+            ordinary=context.kind == "gemini-production-v1",
         )
     report = validate_generation(checked, capabilities=generation_profile)
     if not report.valid:

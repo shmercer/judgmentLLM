@@ -247,6 +247,69 @@ def test_incompatible_efforts_and_modes_fail_offline(
 @pytest.mark.parametrize(
     "provider,model,effort,mode",
     [
+        ("openai", "gpt-6.3-astra", "low", "standard"),
+        ("anthropic", "claude-sonnet-5-6", "medium", "adaptive"),
+        ("gemini", "gemini-helium", "high", None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_ordinary_sdk_controls_need_no_model_qualification(
+    tmp_path: Path, provider: str, model: str, effort: str, mode: str | None
+) -> None:
+    spec, dependency, module, _, _ = case(tmp_path, provider, model)
+    spec.account_scope = None
+    spec.generation = GenerationSpec.model_validate(
+        {"max_output_tokens": 256, "reasoning": {"effort": effort, "mode": mode}}
+    )
+    spec.strict_capabilities = True
+    context = module.production_context(spec)
+    capabilities = generation_capabilities(spec, context.scope, None, ordinary=True)
+    report = validate_generation(spec, capabilities=capabilities)
+    assert report.valid
+    assert {issue.code for issue in report.issues} == {"sdk_shape_validated"}
+    prepared = wire(spec, dependency, module, context)
+    policy = prepared.output_commitment.reasoning_policy
+    assert policy is not None and policy.capabilities.sdk_shape_only
+    assert policy.capabilities.documented_default_effort is None
+    assert prepared.output_commitment.selection.authority_kind == "documented"
+    body = json.loads(prepared.payload)
+    if provider == "openai":
+        assert body["model"] == model
+        assert body["reasoning"] == {"effort": effort, "mode": mode}
+    elif provider == "anthropic":
+        assert body["model"] == model
+        assert body["output_config"]["effort"] == effort
+        assert body["thinking"] == {"type": mode}
+    else:
+        assert body["generationConfig"]["thinkingConfig"] == {
+            "thinking_level": effort.upper()
+        }
+    calls = 0
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        assert request.content == prepared.payload
+        if provider == "gemini":
+            assert request.url.path.endswith(f"/models/{model}:generateContent")
+        payload, headers = response_body(spec, '{"scores":[]}')
+        return httpx2.Response(200, json=payload, headers=headers)
+
+    adapter = adapter_for(spec, context, respond)
+    try:
+        await adapter.submit(
+            prepared,
+            submission_id=prepared.transport_plan.identity.submission_id,
+            correlation_id=prepared.transport_plan.identity.correlation_id,
+        )
+        assert calls == 1
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.parametrize(
+    "provider,model,effort,mode",
+    [
         ("openai", "gpt-6-luna", None, None),
         ("openai", "gpt-6-luna", "medium", None),
         ("openai", "gpt-6.1-terra", "high", None),

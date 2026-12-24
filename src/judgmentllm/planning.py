@@ -128,6 +128,15 @@ def validate_generation(
             )
         )
     if facts is not None:
+        if reasoning is not None and facts.sdk_shape_only:
+            issues.append(
+                ValidationIssue(
+                    code="sdk_shape_validated",
+                    field="generation.reasoning",
+                    message="The SDK accepts this parameter shape. The provider determines model-specific reasoning support.",
+                    severity="warning",
+                )
+            )
         if (
             facts.native_mechanism != getattr(spec.prompt, "native_mechanism", None)
             or facts.account_scope != getattr(spec, "account_scope", None)
@@ -151,7 +160,11 @@ def validate_generation(
                 ValidationIssue(
                     code="incompatible_generation",
                     field=field,
-                    message=f"{field} is incompatible with the exact model's reasoning/sampling controls",
+                    message=(
+                        f"{field} cannot be represented by this provider SDK"
+                        if facts.sdk_shape_only
+                        else f"{field} is incompatible with the exact model's reasoning/sampling controls"
+                    ),
                     severity="error",
                 )
             )
@@ -162,7 +175,16 @@ def validate_generation(
             continue
         rule = getattr(capabilities, name) if capabilities is not None else None
         support = rule.supported if rule is not None else None
-        if support is not True:
+        if rule is not None and rule.sdk_shape_only:
+            issues.append(
+                ValidationIssue(
+                    code="sdk_shape_validated",
+                    field=f"generation.{name}",
+                    message=f"The SDK accepts generation.{name}. The provider determines model-specific support.",
+                    severity="warning",
+                )
+            )
+        elif support is not True:
             unknown = support is None
             issues.append(
                 ValidationIssue(

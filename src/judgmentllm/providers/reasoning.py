@@ -1,8 +1,4 @@
-"""Adapter-owned, version-1 reasoning mappings and documented control facts.
-
-These six exact scopes are fixture-tested parameter facts, not a model allowlist
-or production native qualification. Unknown models remain unknown.
-"""
+"""Adapter-owned reasoning mappings for documented models and ordinary SDK routes."""
 
 from __future__ import annotations
 
@@ -91,7 +87,11 @@ def _documented_controls(
             "https://platform.claude.com/docs/en/api/messages/create",
         )
     elif identity[:2] == ("gemini", "models.generate_content") and model in _GEMINI:
-        expected = ("google-genai", "2.34.0", "v1beta")
+        expected = (
+            "google-genai",
+            "3.5.0" if scope.sdk_version == "3.5.0" else "2.34.0",
+            "v1beta",
+        )
         api = "v1beta"
         efforts = (
             ("minimal", "low", "medium", "high")
@@ -143,12 +143,108 @@ def _documented_controls(
     )
 
 
+def _sdk_controls(
+    scope: NativeProjectionScopeV1,
+    mechanism: str | None,
+    requested_tier: str | None,
+    *,
+    anthropic_batch: bool = False,
+) -> ReasoningCapabilities | None:
+    """Describe fields the installed route can encode without asserting a model default."""
+    route = (
+        scope.provider,
+        scope.endpoint,
+        scope.sdk_package,
+        scope.sdk_version,
+        scope.api_version,
+    )
+    efforts: tuple[ReasoningEffort, ...]
+    modes: tuple[ReasoningMode, ...]
+    if route == ("openai", "responses", "openai", "3.42.1", None):
+        native = "openai.responses.text.format"
+        api = "openai-v1"
+        efforts = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+        modes = ("standard", "pro")
+        api_field = sdk_field = "reasoning.effort"
+        url = "https://developers.openai.com/api/docs/guides/reasoning"
+    elif route == ("anthropic", "messages", "anthropic", "2.3.0", "2026-10-21"):
+        native = "anthropic.messages.output_config.format"
+        api = "2026-10-21"
+        efforts = ("low", "medium", "high", "xhigh", "max")
+        modes = (
+            ("adaptive",)
+            if anthropic_batch
+            else ("adaptive", "disabled", "between_tools")
+        )
+        api_field = sdk_field = "output_config.effort"
+        url = "https://platform.claude.com/docs/en/api/messages/create"
+    elif (
+        route[:3] == ("gemini", "models.generate_content", "google-genai")
+        and route[3] in {"2.34.0", "3.5.0"}
+        and route[4] == "v1beta"
+    ):
+        # The retained projection scope is 2.34.0. The current SDK projects
+        # the same thinkingConfig field on the ordinary GenerateContent path.
+        native = "gemini.generate_content.response_json_schema"
+        api = "v1beta"
+        efforts = ("minimal", "low", "medium", "high", "xhigh")
+        modes = ()
+        api_field = "generationConfig.thinkingConfig.thinkingLevel"
+        sdk_field = "generationConfig.thinkingConfig.thinking_level"
+        url = "https://aistudio.google.com/docs/thinking?generate-content=true"
+    else:
+        return None
+    if mechanism not in (None, native) or scope.model_scope != "exact":
+        return None
+    assert scope.sdk_package is not None and scope.sdk_version is not None
+    return ReasoningCapabilities(
+        sdk_package=scope.sdk_package,
+        sdk_version=scope.sdk_version,
+        api_version=api,
+        native_mechanism=mechanism,
+        account_scope=None,
+        requested_tier=requested_tier,
+        efforts=efforts,
+        modes=modes,
+        documented_default_effort=None,
+        documented_default_mode=None,
+        api_effort_field=api_field,
+        sdk_effort_field=sdk_field,
+        sampling_efforts=(),
+        documentation_urls=(url,),
+        sdk_shape_only=True,
+    )
+
+
+def _ordinary_sdk_controls(
+    spec: RunSpecification,
+    scope: NativeProjectionScopeV1,
+    *,
+    anthropic_batch: bool = False,
+) -> ReasoningCapabilities | None:
+    if (
+        not isinstance(spec, RunSpecV3)
+        or spec.execution.mode not in {"live", "bulk_live", "batch_native"}
+        or spec.account_scope is not None
+        or (spec.provider, spec.endpoint, spec.model)
+        != (scope.provider, scope.endpoint, scope.model)
+    ):
+        return None
+    return _sdk_controls(
+        scope,
+        spec.prompt.native_mechanism,
+        spec.execution.tier,
+        anthropic_batch=anthropic_batch,
+    )
+
+
 def generation_capabilities(
     spec: RunSpecification,
     scope: NativeProjectionScopeV1,
     existing: GenerationCapabilities | None,
     *,
     anthropic_batch: bool = False,
+    ordinary: bool = False,
 ) -> GenerationCapabilities | None:
     """Augment only requests involving the new control or conditional sampling.
 
@@ -156,22 +252,44 @@ def generation_capabilities(
     Native feature/account/tier authority is checked independently.
     """
     settings = spec.generation
-    if settings is None or (
-        settings.reasoning is None
-        and settings.temperature is None
-        and settings.top_p is None
-    ):
+    if settings is None:
         return existing
-    facts = documented_controls(spec, scope, anthropic_batch=anthropic_batch)
+    sdk = (
+        _ordinary_sdk_controls(spec, scope, anthropic_batch=anthropic_batch)
+        if ordinary
+        else None
+    )
+    reasoning_or_sampling = any(
+        value is not None
+        for value in (settings.reasoning, settings.temperature, settings.top_p)
+    )
+    facts = (
+        documented_controls(spec, scope, anthropic_batch=anthropic_batch)
+        if reasoning_or_sampling
+        else None
+    )
     if facts is None:
+        facts = sdk if settings.reasoning is not None else None
+    if facts is None and (
+        sdk is None
+        or not any(
+            getattr(settings, name) is not None
+            for name in ("temperature", "top_p", "max_output_tokens")
+        )
+    ):
         return existing
     data: dict[str, Any] = (
         dict(existing)
         if existing is not None
         else dict(provider=spec.provider, endpoint=spec.endpoint, model=spec.model)
     )
-    data["reasoning"] = facts
-    if settings.reasoning is not None:
+    if facts is not None:
+        data["reasoning"] = facts
+    if (
+        settings.reasoning is not None
+        and facts is not None
+        and not facts.sdk_shape_only
+    ):
         documented = {
             "max_output_tokens": GenerationParameterCapability(
                 supported=True,
@@ -210,16 +328,42 @@ def generation_capabilities(
                     default=None,
                 ),
             )
+    if sdk is not None:
+        bounds = {
+            "max_output_tokens": (1, None),
+            "temperature": (0, 1 if spec.provider == "anthropic" else 2),
+            "top_p": (0, 1),
+        }
+        for name, (minimum, maximum) in bounds.items():
+            previous = data.get(name)
+            if getattr(settings, name) is not None and (
+                previous is None or previous.supported is None
+            ):
+                data[name] = GenerationParameterCapability(
+                    minimum=previous.minimum
+                    if previous and previous.minimum is not None
+                    else minimum,
+                    maximum=previous.maximum
+                    if previous and previous.maximum is not None
+                    else maximum,
+                    sdk_shape_only=True,
+                )
     return GenerationCapabilities.model_validate(data)
 
 
 def build_reasoning_policy(
-    spec: RunSpecV3, scope: NativeProjectionScopeV1, *, anthropic_batch: bool = False
+    spec: RunSpecV3,
+    scope: NativeProjectionScopeV1,
+    *,
+    anthropic_batch: bool = False,
+    ordinary: bool = False,
 ) -> ReasoningPolicyV1 | None:
     requested = spec.generation.reasoning if spec.generation else None
     if requested is None:
         return None
     facts = documented_controls(spec, scope, anthropic_batch=anthropic_batch)
+    if facts is None and ordinary:
+        facts = _ordinary_sdk_controls(spec, scope, anthropic_batch=anthropic_batch)
     if facts is None:
         raise ValueError("generation.reasoning support is unknown for the exact scope")
     return ReasoningPolicyV1(
@@ -275,6 +419,7 @@ def verify_policy_scope(
     mechanism: str | None,
     *,
     anthropic_batch: bool = False,
+    ordinary: bool = False,
 ) -> None:
     """Reconstruct frozen V1 facts; rehashed caller data cannot widen support."""
     if policy is None:
@@ -290,6 +435,13 @@ def verify_policy_scope(
         service.requested_tier,
         anthropic_batch=anthropic_batch,
     )
+    if facts is None and ordinary and service.account_scope is None:
+        facts = _sdk_controls(
+            scope,
+            mechanism,
+            service.requested_tier,
+            anthropic_batch=anthropic_batch,
+        )
     if facts is None or policy.capabilities != facts:
         raise ValueError("reasoning policy scope or interpretation differs")
 

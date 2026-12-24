@@ -350,7 +350,10 @@ class AnthropicAdapter:
         return bulk_capabilities(spec, profile).model_copy(
             update={
                 "generation": generation_capabilities(
-                    spec, self.transport_context.scope, profile.generation
+                    spec,
+                    self.transport_context.scope,
+                    profile.generation,
+                    ordinary=self.transport_context.kind == "anthropic-production-v1",
                 )
             }
         )

@@ -61,7 +61,6 @@ def batch_generation_capabilities(
         not isinstance(spec, RunSpecV3)
         or (spec.provider, spec.endpoint, spec.execution.mode)
         != ("gemini", "models.generate_content", "batch_native")
-        or spec.model not in GEMINI_BATCH_NATIVE_MODELS
         or (spec.prompt.structured_output, spec.prompt.native_mechanism)
         != ("native", _JSON_SCHEMA)
         or spec.generation is None
@@ -86,6 +85,7 @@ def batch_generation_capabilities(
 
 def _batch_reasoning_facts(model: str) -> ReasoningCapabilities:
     lite = model == "gemini-3.5-flash-lite"
+    documented = model in GEMINI_BATCH_NATIVE_MODELS
     return ReasoningCapabilities(
         sdk_package="google-genai",
         sdk_version=GOOGLE_SDK_RUNTIME,
@@ -93,11 +93,17 @@ def _batch_reasoning_facts(model: str) -> ReasoningCapabilities:
         native_mechanism=_JSON_SCHEMA,
         account_scope=None,
         requested_tier=None,
-        efforts=("minimal", "low", "medium", "high")
-        if lite
-        else ("low", "medium", "high"),
+        efforts=(
+            ("minimal", "low", "medium", "high", "xhigh")
+            if not documented
+            else ("minimal", "low", "medium", "high")
+            if lite
+            else ("low", "medium", "high")
+        ),
         modes=(),
-        documented_default_effort="minimal" if lite else "medium",
+        documented_default_effort=("minimal" if lite else "medium")
+        if documented
+        else None,
         documented_default_mode=None,
         api_effort_field=_THINKING_LEVEL_FIELD,
         # The SDK uploads these file bytes verbatim, without serializing the row.
@@ -105,9 +111,14 @@ def _batch_reasoning_facts(model: str) -> ReasoningCapabilities:
         sampling_efforts=(),
         documentation_urls=(
             "https://aistudio.google.com/docs/thinking?generate-content=true",
-            f"https://aistudio.google.com/docs/models/{model}",
+            *(
+                (f"https://aistudio.google.com/docs/models/{model}",)
+                if documented
+                else ()
+            ),
             "https://aistudio.google.com/docs/batch-api#input-file",
         ),
+        sdk_shape_only=not documented,
     )
 
 
@@ -139,7 +150,7 @@ def verify_batch_reasoning_policy(
     if (
         (policy.provider, policy.endpoint, policy.model)
         != (scope.provider, scope.endpoint, scope.model)
-        or scope.model not in GEMINI_BATCH_NATIVE_MODELS
+        or scope.model is None
         or scope != _batch_projection_scope(scope.model)
         or output.service_policy is not None
         or output.request_policy.cache not in {"off", "named_explicit"}
@@ -249,7 +260,7 @@ def require_gemini_batch(
         capabilities = batch_generation_capabilities(checked)
         if capabilities is None:
             raise ValueError(
-                "Gemini Batch reasoning requires exact native JSON Schema output"
+                "Gemini Batch reasoning requires native JSON Schema output"
             )
         report = validate_generation(checked, capabilities=capabilities)
         if not report.valid:

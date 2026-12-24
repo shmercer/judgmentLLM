@@ -231,7 +231,11 @@ def build_output(spec: RunSpecification, request: PlannedRequest) -> OutputCommi
             if checked.prompt.cache_breakpoints is not None
             else None
         ),
-        reasoning_policy=build_reasoning_policy(checked, scope),
+        reasoning_policy=build_reasoning_policy(
+            checked,
+            scope,
+            ordinary=ordinary_partition(checked) is not None,
+        ),
         service_policy=service_policy(checked),
         scope=scope,
         contract=contract,
