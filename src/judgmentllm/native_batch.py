@@ -3187,6 +3187,7 @@ async def _control_vertex_batch(
     study_retry: tuple[str, GeminiBatchRetryInspectionV1] | None = None,
 ) -> BatchRunStatusV1:
     import httpx2
+
     from judgmentllm.execution._gemini_study_retry import register_retry
     from judgmentllm.execution.vertex_batch import VertexBatchSession
     from judgmentllm.providers.vertex_batch import VertexBatchHTTPError

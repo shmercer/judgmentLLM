@@ -6,12 +6,13 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self
 
+from pydantic import Field, model_validator
+
 from judgmentllm.batch_models import BatchLimitsV1
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
 from judgmentllm.persistence.models import SHA256
-from pydantic import Field, model_validator
 
 GeminiBackend = Literal["developer", "vertex"]
 GeminiRetryCandidateCode = Literal[13, 14]

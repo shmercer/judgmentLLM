@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from pydantic import Field
+
 from judgmentllm.batch_models import (
     BatchCursorV1,
     BatchDiagnosticV1,
@@ -34,7 +36,6 @@ from judgmentllm.persistence.native_batch import (
     stopped,
 )
 from judgmentllm.persistence.repository import Repository
-from pydantic import Field
 
 
 @dataclass(frozen=True)

@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 import httpx2
 import pytest
+from test_managed_decisions_cut import private_directory as private_directory
+
 from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import (
     AnthropicBatchContextV1,
@@ -43,7 +45,6 @@ from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import fact
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from scripts.anthropic_batch_fixture import Service, installed, write_case
-from test_managed_decisions_cut import private_directory as private_directory
 
 
 def _serial_wave_seal(

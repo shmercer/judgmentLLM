@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from pydantic import Field
+
 from judgmentllm._lifecycle_store import status_repository
 from judgmentllm.batch_models import (
     BatchMemberReceiptV1,
@@ -63,7 +65,6 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV14,
     ExecutableRunManifestV20,
 )
-from pydantic import Field
 
 SavedRetryAction = Literal["retry", "new", "resume", "outcome"]
 SupportedSeal = ExecutableRunManifestV13 | ExecutableRunManifestV14

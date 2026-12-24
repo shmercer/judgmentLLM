@@ -7,6 +7,8 @@ from typing import TypedDict
 
 import httpx2
 import pytest
+from test_managed_decisions_cut import private_directory as private_directory
+
 from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
@@ -44,7 +46,6 @@ from scripts.gemini_batch_fixture import (
     shard_resource,
     write_case,
 )
-from test_managed_decisions_cut import private_directory as private_directory
 
 
 class StoreSeal(TypedDict):
@@ -1073,8 +1074,9 @@ def test_installed_gemini_automatic_operation_resumes_with_original_origin(
 def test_gemini_terminal_retry_without_output_closes_the_operation(
     private_directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from judgmentllm.batch_models import BatchRunStatusV1
     from test_gemini_cache_batch import installed_cli
+
+    from judgmentllm.batch_models import BatchRunStatusV1
 
     service, catalog, kwargs = _case(
         private_directory,
