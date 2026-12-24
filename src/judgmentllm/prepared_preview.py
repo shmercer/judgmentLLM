@@ -8,6 +8,7 @@ import re
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from io import BytesIO
 from itertools import chain
@@ -16,7 +17,7 @@ from typing import Literal, cast
 
 from pydantic import Field
 
-from judgmentllm._lifecycle_store import discover_store
+from judgmentllm._lifecycle_store import discover_store, status_repository
 from judgmentllm.cache_policy import (
     ANTHROPIC_CACHE_MECHANISM,
     OPENAI_CACHE_MECHANISM,
@@ -321,8 +322,8 @@ def _entry(
 def _read_entry(
     prepared: PreparedRun, artifacts: _SelectedArtifacts
 ) -> PreparedRequestEntry:
-    prompt_text = prepared.store.read(artifacts.prompt).decode("utf-8")
-    payload_text = prepared.store.read(artifacts.payload).decode("utf-8")
+    prompt_text = prepared.retained_content.read(artifacts.prompt).decode("utf-8")
+    payload_text = prepared.retained_content.read(artifacts.payload).decode("utf-8")
     body = parse_json(payload_text)
     if private_preview_content(prompt_text) or private_preview_content(body):
         raise _Withheld
@@ -1497,36 +1498,52 @@ def preview_original_live_request(
     """Read selected original live payloads from a verified preparation."""
     from judgmentllm.config import load_run_spec
     from judgmentllm.lifecycle import _errors, _production_context  # pyright: ignore[reportPrivateUsage]
-    from judgmentllm.persistence.repository import ReadOnlyRepository
-    from judgmentllm.preparation import _load_manifest, open_prepared_run  # pyright: ignore[reportPrivateUsage]
+    from judgmentllm.preparation import (
+        _load_manifest,  # pyright: ignore[reportPrivateUsage]
+        _reopen_prepared_run,  # pyright: ignore[reportPrivateUsage]
+        open_prepared_run,
+    )
 
-    with _errors(run_id, store):
-        with ReadOnlyRepository(store) as repository:
-            run = repository.get_run(run_id)
-            manifest = _load_manifest(repository, run_id, unsealed=False)
-            if (
-                run.manifest_sha256 != seal
-                or manifest.original_live_store_sha256 is None
-                or manifest.configuration_location is None
-            ):
-                raise ValueError(
-                    "preview requires the exact original live preparation seal"
-                )
-            if (
-                run.task_kind == "rubric"
-                and (item_id is None or pair_uid is not None)
-                or run.task_kind == "pairwise"
-                and (pair_uid is None or item_id is not None)
-            ):
-                raise ValueError(
-                    "select item_id for rubric or an exact pair_uid for pairwise"
-                )
-            if manifest.capture == "minimal":
-                return PreparedRequestPreviewV1(availability="minimal_capture")
+    with _errors(run_id, store), ExitStack() as inspection:
+        repository = inspection.enter_context(status_repository(store))
+        run = repository.get_run(run_id)
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        live = (
+            manifest.managed_live_retry is not None
+            if repository.managed_authority
+            else manifest.original_live_store_sha256 is not None
+        )
+        if (
+            run.manifest_sha256 != seal
+            or not live
+            or manifest.configuration_location is None
+        ):
+            raise ValueError(
+                "preview requires the exact original live preparation seal"
+            )
+        if (
+            run.task_kind == "rubric"
+            and (item_id is None or pair_uid is not None)
+            or run.task_kind == "pairwise"
+            and (pair_uid is None or item_id is not None)
+        ):
+            raise ValueError(
+                "select item_id for rubric or an exact pair_uid for pairwise"
+            )
+        if manifest.capture == "minimal":
+            return PreparedRequestPreviewV1(availability="minimal_capture")
         spec = load_run_spec(manifest.configuration_location)
-        with open_prepared_run(
-            run_id, store=store, spec=spec, transport_context=_production_context(spec)
-        ) as prepared:
+        context = _production_context(spec)
+        if repository.managed_authority:
+            prepared = _reopen_prepared_run(
+                repository, run_id, scope=None, spec=spec, transport_context=context
+            )
+        else:
+            inspection.close()
+            prepared = open_prepared_run(
+                run_id, store=store, spec=spec, transport_context=context
+            )
+        with prepared:
             if prepared.manifest_sha256 != seal:
                 raise IntegrityError("original live preparation changed before preview")
             protocol = {
