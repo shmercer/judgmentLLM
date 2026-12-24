@@ -194,8 +194,18 @@ if (retry_case) {
         after <- scoring_batch_provenance(saved$reference, bundle_id = cumulative,
                                           include_retries = TRUE)
         usage <- scoring_batch_usage(saved$reference, include_retries = TRUE)
+        original_coverage <- scoring_batch_coverage(saved$reference, bundle_id = original)
+        cumulative_coverage <- scoring_batch_coverage(saved$reference, include_retries = TRUE)
         stopifnot(sum(before$results$status == "complete") == 2L,
-                  sum(after$results$status == "complete") == 6L)
+                  sum(after$results$status == "complete") == 6L,
+                  identical(cumulative_coverage$cut$bundle_id, cumulative),
+                  original_coverage$overall$planned_scores == 6L,
+                  original_coverage$overall$admitted_scores == 2L,
+                  cumulative_coverage$overall$planned_scores == 6L,
+                  cumulative_coverage$overall$admitted_scores == 6L,
+                  identical(original_coverage$assessments$task_id, cumulative_coverage$assessments$task_id),
+                  identical(original_coverage$assessments$primary_score[original_coverage$assessments$score_admitted],
+                            cumulative_coverage$assessments$primary_score[original_coverage$assessments$score_admitted]))
       } else {
         before <- import_pairwise_batch_results(
           saved$pairs, reference = saved$reference, result_cut = original)
