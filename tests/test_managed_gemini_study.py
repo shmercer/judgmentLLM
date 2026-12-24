@@ -7,8 +7,6 @@ from typing import TypedDict
 
 import httpx2
 import pytest
-from test_managed_decisions_cut import private_directory as private_directory
-
 from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
@@ -46,6 +44,7 @@ from scripts.gemini_batch_fixture import (
     shard_resource,
     write_case,
 )
+from test_managed_decisions_cut import private_directory as private_directory
 
 
 class StoreSeal(TypedDict):
@@ -678,8 +677,9 @@ def test_installed_gemini_saved_run_retry_looks_up_selector_after_reopen(
     service, catalog, kwargs = _case(
         private_directory, monkeypatch, False, provider_capacity=True, max_requests=2
     )
-    service.set("shards", 3)
+    service.set("shards", 4)
     service.set("study_failure_count", 1, 0)
+    service.set("study_failure_count", 1, 1)
     service.set("hold_job", False, 1)
     run = "001"
     with installed(service, developer_wire=True, configured=True):
@@ -690,7 +690,7 @@ def test_installed_gemini_saved_run_retry_looks_up_selector_after_reopen(
     assert inspected["data"]["dispatch_qualified"]
     assert inspected["data"]["total"]["physical_requests"] == 3
     assert inspected["data"]["total"]["scientific_units"] == 3
-    assert inspected["data"]["eligible_explicit"]["physical_requests"] == 1
+    assert inspected["data"]["eligible_explicit"]["physical_requests"] == 2
     assert inspected["data"]["eligible_automatic"]["physical_requests"] == 0
     original_cut_args = (
         "batch",
@@ -701,16 +701,19 @@ def test_installed_gemini_saved_run_retry_looks_up_selector_after_reopen(
         run,
     )
     original = installed_cli(private_directory, *original_cut_args, "--scope=original")
-    (candidate,) = inspected["data"]["candidates"]
     with catalog.snapshot_session() as session:
         repository = AuthorityRepository(session)
-        item_ids = {
-            repository.get_task(run, task).item_id
-            for task in repository.request_task_ids(run, candidate["request_uid"])
-        }
-    (item_id,) = item_ids
-    assert item_id is not None
-    selected = (*args, "--item-id", item_id)
+        item_ids = []
+        for candidate in inspected["data"]["candidates"]:
+            (item_id,) = {
+                repository.get_task(run, task).item_id
+                for task in repository.request_task_ids(run, candidate["request_uid"])
+            }
+            assert item_id is not None
+            item_ids.append(item_id)
+    first, later = item_ids
+    assert first != later
+    selected = (*args, "--item-id", first)
     installed_cli(
         private_directory,
         *selected,
@@ -721,8 +724,8 @@ def test_installed_gemini_saved_run_retry_looks_up_selector_after_reopen(
     with installed(service, developer_wire=True, configured=True):
         resume_batch(run, **kwargs)
     before = service.calls(2)
-    installed_cli(private_directory, *selected)
-    outcome = installed_cli(private_directory, *args, "--action", "outcome")
+    installed_cli(private_directory, *selected, expected=3)
+    outcome = installed_cli(private_directory, *args, "--action", "outcome", expected=3)
     assert outcome["data"]["retry_operation"]["disposition"] == "settled"
     assert outcome["data"]["retry_operation"]["authorized_requests"] == 1
     assert outcome["data"]["retry_operation"]["settled_requests"] == 1
@@ -733,6 +736,20 @@ def test_installed_gemini_saved_run_retry_looks_up_selector_after_reopen(
     restored = installed_cli(private_directory, *original_cut_args, "--scope=original")
     assert restored["data"]["manifest"] == original["data"]["manifest"]
     assert service.calls(2) == before
+    with installed(service, developer_wire=True, configured=True):
+        second = managed_batch_retry(
+            run, store=catalog.root, action="new", item_ids=(later,)
+        )
+        resume_batch(run, **kwargs)
+    assert isinstance(second, BatchRunStatusV1) and second.retry_operation is not None
+    calls = service.calls()
+    assert calls.count("create") == 4
+    repeated = installed_cli(private_directory, *selected)["data"]["retry_operation"]
+    assert (
+        repeated["operation_id"] == outcome["data"]["retry_operation"]["operation_id"]
+    )
+    assert repeated["operation_id"] != second.retry_operation.operation_id
+    assert service.calls() == calls
 
 
 def test_installed_gemini_recovers_a_frozen_all_selection_after_lost_return(
@@ -799,8 +816,9 @@ def test_installed_gemini_recovers_a_frozen_all_selection_after_lost_return(
     assert service.calls() == before
 
 
+@pytest.mark.parametrize("scenario", ["mixed", "ineligible", "unresolved", "disputed"])
 def test_installed_essay_retry_preserves_an_independent_success(
-    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
     import sys
 
@@ -812,6 +830,8 @@ def test_installed_essay_retry_preserves_an_independent_success(
         path = grouped_case(root, **kwargs)
         configured = json.loads(path.read_bytes())
         configured["execution"].update(grouping="independent", explanations=False)
+        traits = configured["rubric"]["traits"]
+        traits.append(traits[-1] | {"trait_id": "03", "name": "Third"})
         path.write_text(json.dumps(configured), encoding="utf-8")
         return path
 
@@ -822,10 +842,10 @@ def test_installed_essay_retry_preserves_an_independent_success(
         False,
         provider_capacity=True,
         count=1,
-        max_requests=2,
+        max_requests=3,
     )
     service.set("shards", 2)
-    service.set("study_failure_count", 1, 0)
+    service.set("study_failure_count", 2, 0)
     original_results = Service.results
     run = "001"
 
@@ -840,6 +860,10 @@ def test_installed_essay_retry_preserves_an_independent_success(
                 )
             )
         rows = [json.loads(raw) for raw in original_results(self, slot).splitlines()]
+        if slot == 0:
+            rows[0]["status"] = {"code": 3} if scenario != "unresolved" else {}
+            if scenario == "ineligible":
+                rows[1]["status"] = {"code": 3}
         for row in rows:
             if "response" in row:
                 part = row["response"]["candidates"][0]["content"]["parts"][0]
@@ -858,17 +882,81 @@ def test_installed_essay_retry_preserves_an_independent_success(
         resume_batch(run, **kwargs)
     with authority_repository(catalog, read_only=True) as repository:
         before = tuple(repository.iter_results(run))
-    assert sorted(row.status for row in before) == ["complete", "errored"]
+    assert sorted(row.status for row in before) == (
+        ["complete", "errored"]
+        if scenario == "unresolved"
+        else ["complete", "errored", "errored"]
+    )
+    inspection = managed_batch_retry(run, store=catalog.root, inspect=True)
+    from judgmentllm.execution._gemini_batch_retry_evidence import (
+        GeminiBatchRetryInspectionV1,
+    )
+
+    assert isinstance(inspection, GeminiBatchRetryInspectionV1)
+    assert len(inspection.candidates) == (
+        0 if scenario in ("ineligible", "unresolved") else 1
+    )
     successful = next(row for row in before if row.status == "complete")
-    failed = next(row for row in before if row.status == "errored")
 
     args = ("batch", "retry", "--run", run, "--store", str(catalog.root))
     credential = ("GEMINI_API_KEY", CONFIGURED_KEY)
+    selected = (*args, "--item-id", "001")
+    if scenario == "disputed":
+        from judgmentllm.batch_models import BatchDiagnosticV1
+        from judgmentllm.persistence.authority_execution import managed_executor
+        from judgmentllm.persistence.native_batch import fact
+
+        with managed_executor(catalog, run) as owner, owner.repository() as repository:
+            (member_key,) = repository.connection.execute(
+                "SELECT member_key FROM batch_member_receipts WHERE run_id=? AND attempt_id=?",
+                (run, successful.attempt_id),
+            ).fetchone()
+            fact(
+                repository,
+                run,
+                owner.owner.token,
+                "conflict",
+                member_key,
+                BatchDiagnosticV1(code="conflicting_member"),
+            )
+    if scenario in ("disputed", "unresolved"):
+        rejected = installed_cli(
+            private_directory, *selected, credential=credential, expected=2
+        )
+        assert any(
+            phrase in rejected["error"]["message"]
+            for phrase in (
+                "unresolved, disputed",
+                "settled original",
+                "verify the original",
+            )
+        )
+        assert service.calls().count("create") == 1
+        with authority_repository(catalog, read_only=True) as repository:
+            assert not repository.connection.execute(
+                "SELECT 1 FROM retry_operations WHERE run_id=?", (run,)
+            ).fetchone()
+        return
+    if scenario == "ineligible":
+        empty = installed_cli(
+            private_directory, *selected, credential=credential, expected=3
+        )
+        calls = service.calls()
+        assert calls.count("create") == 1
+        repeat = installed_cli(private_directory, *selected, expected=3)
+        assert empty["data"]["retry_operation"] == repeat["data"]["retry_operation"]
+        assert repeat["data"]["retry_operation"]["disposition"] == "no_eligible_members"
+        assert service.calls() == calls
+        return
+    failed_uid = inspection.candidates[0].request_uid
+    for essay_ids in (("missing",), ("001", "001")):
+        with pytest.raises(LifecycleError, match="absent|distinct"):
+            managed_batch_retry(run, store=catalog.root, item_ids=essay_ids)
     rejected = installed_cli(
         private_directory,
         *args,
         "--request-uid",
-        failed.request_uid,
+        failed_uid,
         "--request-uid",
         successful.request_uid,
         credential=credential,
@@ -876,7 +964,6 @@ def test_installed_essay_retry_preserves_an_independent_success(
     )
     assert "no verified terminal retry candidate" in rejected["error"]["message"]
     assert service.calls().count("create") == 1
-    selected = (*args, "--item-id", "001")
     started = installed_cli(
         private_directory, *selected, credential=credential, expected=3
     )
@@ -888,17 +975,17 @@ def test_installed_essay_retry_preserves_an_independent_success(
     with installed(service, developer_wire=True, configured=True):
         resume_batch(run, **kwargs)
     calls = service.calls()
-    reopened = installed_cli(private_directory, *selected)["data"]["retry_operation"]
+    reopened = installed_cli(private_directory, *selected, expected=3)["data"][
+        "retry_operation"
+    ]
     assert reopened["operation_id"] == operation["operation_id"]
     assert reopened["disposition"] == "settled"
     assert reopened["known_input_tokens"] == 7
     assert service.calls() == calls
     with authority_repository(catalog, read_only=True) as repository:
         after = tuple(repository.iter_results(run))
-    assert len(after) == 3 and successful in after and failed in after
-    assert {row.request_uid for row in after if row not in before} == {
-        failed.request_uid
-    }
+    assert len(after) == 4 and all(row in after for row in before)
+    assert {row.request_uid for row in after if row not in before} == {failed_uid}
 
 
 def test_installed_gemini_retry_holds_missing_create_acknowledgment(
@@ -986,9 +1073,8 @@ def test_installed_gemini_automatic_operation_resumes_with_original_origin(
 def test_gemini_terminal_retry_without_output_closes_the_operation(
     private_directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from test_gemini_cache_batch import installed_cli
-
     from judgmentllm.batch_models import BatchRunStatusV1
+    from test_gemini_cache_batch import installed_cli
 
     service, catalog, kwargs = _case(
         private_directory,

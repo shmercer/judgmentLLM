@@ -94,6 +94,7 @@ async def run_managed_gemini(
     fault: Fault | None,
     retry: tuple[str, str, Sequence[str] | None] | None = None,
     require_first: bool = False,
+    essay_scope: bool = False,
 ) -> tuple[bool, bool]:
     with (
         managed_executor(
@@ -184,6 +185,7 @@ async def run_managed_gemini(
                     scheduled,
                     retry,
                     require_first=require_first,
+                    essay_scope=essay_scope,
                 )
             if manifest.original_admission == "provider_capacity":
                 pending, failed = await _drive_provider_capacity(
@@ -356,6 +358,7 @@ async def _drive_retry(
     *,
     require_first: bool,
     automatic: bool = False,
+    essay_scope: bool = False,
 ) -> tuple[bool, bool]:
     owner, budget = ops.owner, ops.budget
     run_id = owner.run_id
@@ -380,6 +383,9 @@ async def _drive_retry(
             repository, existing, shards
         )
         if existing is not None:
+            if essay_scope:
+                selected = managed_retry_selector(repository, existing)
+                essay_scope = False
             if (
                 bundle_id,
                 tuple(sorted(selected)) if selected is not None else None,
@@ -421,8 +427,18 @@ async def _drive_retry(
 
     if not ready:
         inspection = inspect_terminal_candidates(
-            run_id, owner.root, bundle_id, selected, existing_retry=retry_id
+            run_id,
+            owner.root,
+            bundle_id,
+            selected,
+            existing_retry=retry_id,
+            essay_scope=essay_scope,
         )
+        if essay_scope:
+            selected = (
+                tuple(candidate.request_uid for candidate in inspection.candidates)
+                or None
+            )
         with (
             owner.repository() as repository,
             prepared.use_managed_repository(repository),

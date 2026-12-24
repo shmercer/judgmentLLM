@@ -5,8 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import Field
-
 from judgmentllm.batch_models import (
     BatchCursorV1,
     BatchDiagnosticV1,
@@ -36,6 +34,7 @@ from judgmentllm.persistence.native_batch import (
     stopped,
 )
 from judgmentllm.persistence.repository import Repository
+from pydantic import Field
 
 
 @dataclass(frozen=True)
@@ -303,7 +302,7 @@ def partition_disposition(
     return RetryPartitionDisposition("accepted", members)
 
 
-def gemini_source_disputed(
+def original_source_disputed(
     repository: Repository, run: str, shard_id: str, submission_id: str
 ) -> bool:
     """Use the same checked job and sibling-member scope at every admission boundary."""
@@ -333,7 +332,7 @@ def original_conflict(repository: Repository, shard: BatchShardV1) -> bool:
     run = shard.run_id
     if isinstance(shard.context, GeminiStudyExecutionContextV1):
         return any(
-            gemini_source_disputed(repository, run, original_shard, submission)
+            original_source_disputed(repository, run, original_shard, submission)
             for original_shard, submission in repository.connection.execute(
                 "SELECT DISTINCT original.shard_id,original.submission_id "
                 "FROM batch_prepared_members child JOIN attempts ca ON ca.run_id=child.run_id "

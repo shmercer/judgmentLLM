@@ -6,13 +6,12 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self
 
-from pydantic import Field, model_validator
-
 from judgmentllm.batch_models import BatchLimitsV1
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
 from judgmentllm.persistence.models import SHA256
+from pydantic import Field, model_validator
 
 GeminiBackend = Literal["developer", "vertex"]
 GeminiRetryCandidateCode = Literal[13, 14]
@@ -154,6 +153,7 @@ def inspect_terminal_candidates(
     *,
     existing_retry: str | None = None,
     visit: Callable[[Repository, GeminiBatchRetryCandidateV1], None] | None = None,
+    essay_scope: bool = False,
 ) -> GeminiBatchRetryInspectionV1:
     from judgmentllm._lifecycle_store import status_repository
     from judgmentllm.batch_models import (
@@ -173,13 +173,14 @@ def inspect_terminal_candidates(
         _study_member_source,  # pyright: ignore[reportPrivateUsage]
         export_batch_audit,
     )
+    from judgmentllm.execution.batch_retry_selection import verified_essay_subset
     from judgmentllm.execution.gemini_batch import SOURCE
     from judgmentllm.execution.managed_batch_exports import (
         _current_cut,  # pyright: ignore[reportPrivateUsage]
         inspect_managed_batch_audit,
     )
     from judgmentllm.execution.native_batch import members_for_manifest
-    from judgmentllm.execution.native_retry_disposition import gemini_source_disputed
+    from judgmentllm.execution.native_retry_disposition import original_source_disputed
     from judgmentllm.persistence.artifacts import ArtifactStore
     from judgmentllm.persistence.authority import directory_uses_authority
     from judgmentllm.persistence.authority_repository import AuthorityRepository
@@ -215,6 +216,7 @@ def inspect_terminal_candidates(
             "Gemini retry selection must contain unique original request UIDs",
         )
     candidates: list[GeminiBatchRetryCandidateV1] = []
+    dispositions: dict[str, bool] = {}
     selected_candidates: set[str] = set()
     reader = (
         status_repository(root)
@@ -317,7 +319,9 @@ def inspect_terminal_candidates(
                 raise IntegrityError(
                     "Gemini retry cursor differs from its original result source"
                 )
-            if not any(item[2] in (13, 14) for item in positions.values()):
+            if not essay_scope and not any(
+                item[2] in (13, 14) for item in positions.values()
+            ):
                 continue
             members = tuple(members_for_manifest(repository, run_id, shard.shard_id))
             if (
@@ -345,7 +349,7 @@ def inspect_terminal_candidates(
                 (run_id, shard.shard_id),
             ).fetchone()
             if (
-                gemini_source_disputed(repository, run_id, shard.shard_id, identifier)
+                original_source_disputed(repository, run_id, shard.shard_id, identifier)
                 if managed
                 else disputed is not None
             ):
@@ -410,7 +414,8 @@ def inspect_terminal_candidates(
                     continue
                 code = positions[member.member_key][2]
                 receipt, receipt_sha = receipts[member.member_key]
-                if code not in (13, 14) or receipt.kind != "provider_error":
+                retry_code = code in (13, 14) and receipt.kind == "provider_error"
+                if not essay_scope and not retry_code:
                     continue
                 attempt = repository.get_attempt(run_id, member.attempt_id)
                 if (
@@ -425,6 +430,20 @@ def inspect_terminal_candidates(
                 prior_retry = repository.get_attempt_for_request(
                     run_id, member.request_uid, attempt_number=2
                 )
+                if (
+                    essay_scope
+                    and prior_retry is None
+                    and not retry_code
+                    and (
+                        receipt.kind in ("response", "refusal")
+                        or receipt.kind == "provider_error"
+                        and type(code) is int
+                        and code not in (13, 14)
+                    )
+                ):
+                    dispositions[member.request_uid] = False
+                if not retry_code:
+                    continue
                 candidate = terminal_retry_candidate(
                     source,
                     request_uid=member.request_uid,
@@ -444,13 +463,17 @@ def inspect_terminal_candidates(
                     ),
                 )
                 if candidate is not None:
+                    if essay_scope:
+                        dispositions[member.request_uid] = True
                     if selected:
                         selected_candidates.add(candidate.request_uid)
                     if visit is None:
                         candidates.append(candidate)
                     else:
                         visit(repository, candidate)
-    if selected and selected != selected_candidates:
+    if essay_scope:
+        verified_essay_subset(tuple(selected), dispositions)
+    elif selected and selected != selected_candidates:
         raise LifecycleError(
             "validation",
             "At least one selected request has no verified terminal retry candidate",

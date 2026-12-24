@@ -12,8 +12,6 @@ from typing import Any, Literal
 
 import httpx2
 import pytest
-from test_managed_decisions_cut import private_directory as private_directory
-
 from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import (
     AnthropicBatchContextV1,
@@ -45,6 +43,7 @@ from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import fact
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from scripts.anthropic_batch_fixture import Service, installed, write_case
+from test_managed_decisions_cut import private_directory as private_directory
 
 
 def _serial_wave_seal(
@@ -869,7 +868,7 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
         )
 
 
-def test_managed_messages_essay_retry_preserves_an_independent_success(
+def test_managed_messages_essay_retry_resolves_verified_members(
     private_directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from judgmentllm.batch_models import BatchRunStatusV1
@@ -885,10 +884,13 @@ def test_managed_messages_essay_retry_preserves_an_independent_success(
         native_mechanism="anthropic.messages.output_config.format",
     )
     spec["execution"].update(grouping="independent", explanations=False)
+    traits = spec["rubric"]["traits"]
+    traits.append(traits[-1] | {"trait_id": "03"})
     config.write_text(json.dumps(spec), encoding="utf-8")
     ledger = Service(private_directory / "provider.sqlite")
     ledger.set("status", "ended")
     ledger.set("first_result", "expired")
+    ledger.set("invalid_positions", [1])
     original = AnthropicBatchAdapter.__init__
 
     def initialize(
@@ -914,14 +916,18 @@ def test_managed_messages_essay_retry_preserves_an_independent_success(
                     (run,),
                 )
             ]
-        rejected_trait, successful_trait = traits
+        rejected_trait, _, successful_trait = traits
         ledger.set("traits_1", [successful_trait])
         ledger.set("traits_2", [rejected_trait])
         submit_batch(run, store=store)
         collect_batch(run, store=store)
         with authority_repository(catalog, read_only=True) as repository:
             before = tuple(repository.iter_results(run))
-        assert sorted(result.status for result in before) == ["complete", "errored"]
+        assert sorted(result.status for result in before) == [
+            "complete",
+            "errored",
+            "errored",
+        ]
         accepted = managed_batch_retry(run, store=store, item_ids=("001",))
         assert (
             isinstance(accepted, BatchRunStatusV1)
@@ -943,7 +949,7 @@ def test_managed_messages_essay_retry_preserves_an_independent_success(
         assert ledger.events() == events
         with authority_repository(catalog, read_only=True) as repository:
             after = tuple(repository.iter_results(run))
-        assert all(result in after for result in before) and len(after) == 3
+        assert all(result in after for result in before) and len(after) == 4
         assert {result.trait_id for result in after if result not in before} == {
             rejected_trait
         }

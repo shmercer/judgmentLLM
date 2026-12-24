@@ -772,6 +772,7 @@ async def aretry_gemini_batch(
     wait_seconds: float | None = None,
     _require_first: bool = False,
     _resume: bool = False,
+    _essay_scope: bool = False,
 ) -> BatchRunStatusV1:
     from judgmentllm.execution._gemini_batch_retry_evidence import (
         inspect_terminal_candidates,
@@ -815,6 +816,7 @@ async def aretry_gemini_batch(
                     fault=None,
                     retry=(retry_id, bundle_id, request_uids),
                     require_first=_require_first,
+                    essay_scope=_essay_scope,
                 )
 
             if wait_seconds is None:
@@ -945,8 +947,8 @@ def managed_batch_retry(
         retry_shards,
     )
     from judgmentllm.execution.batch_retry_selection import (
+        essay_retry_scope,
         research_request_uids,
-        resolve_essay_retry,
     )
     from judgmentllm.execution.managed_batch_exports import (
         export_managed_batch_audit,
@@ -1003,7 +1005,7 @@ def managed_batch_retry(
                 )
             essay_retry_id = None
             if item_ids is not None:
-                essay_retry_id, request_uids = resolve_essay_retry(
+                essay_retry_id, request_uids = essay_retry_scope(
                     repository, run_id, item_ids
                 )
             if pair_uids is not None:
@@ -1053,6 +1055,7 @@ def managed_batch_retry(
                 request_uids=request_uids,
                 wait_seconds=wait_seconds,
                 visit=_visit,
+                essay_scope=item_ids is not None,
             )
         if inspect:
             return inspect_terminal_candidates(run_id, root, None, None, visit=_visit)
@@ -1099,6 +1102,7 @@ def managed_batch_retry(
                 wait_seconds=wait_seconds,
                 _require_first=action == "retry",
                 _resume=plan is not None,
+                _essay_scope=item_ids is not None and plan is None,
             )
         )
 
@@ -2028,6 +2032,7 @@ async def _control_managed_gemini_batch(
     fault: Fault | None,
     retry: tuple[str, str, Sequence[str] | None] | None = None,
     require_first: bool = False,
+    essay_scope: bool = False,
 ) -> BatchRunStatusV1:
     from judgmentllm.execution._managed_gemini import run_managed_gemini
 
@@ -2044,6 +2049,7 @@ async def _control_managed_gemini_batch(
             fault=fault,
             retry=retry,
             require_first=require_first,
+            essay_scope=essay_scope,
         )
         if (progress := managed_collection_progress()) is not None:
             progress.verifying()
@@ -3181,7 +3187,6 @@ async def _control_vertex_batch(
     study_retry: tuple[str, GeminiBatchRetryInspectionV1] | None = None,
 ) -> BatchRunStatusV1:
     import httpx2
-
     from judgmentllm.execution._gemini_study_retry import register_retry
     from judgmentllm.execution.vertex_batch import VertexBatchSession
     from judgmentllm.providers.vertex_batch import VertexBatchHTTPError

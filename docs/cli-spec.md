@@ -2238,7 +2238,10 @@ batch result-cut --scope original > original-cut.json
 ```
 
 Choose verified original IDs from inspection. An essay ID selects all its
-eligible requests. Comparative IDs preserve the original occurrences and
+eligible requests on the settled original cut. Verified ineligible requests
+stay out of the selection. An unresolved or disputed request in the selection
+holds the new essay retry. An essay with only verified ineligible requests
+records a no-op. Comparative IDs preserve the original occurrences and
 orientations. Supply every ID from `groups[].pair_uids` for a comparative
 physical group. For larger explicit selections, `--item-id-file` and
 `--pair-uid-file` accept one ID per UTF-8 line. Save the original selector

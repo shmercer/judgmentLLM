@@ -9,10 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
-
 from judgmentllm._lifecycle_store import status_repository
 from judgmentllm.batch_models import (
+    BatchMemberReceiptV1,
     BatchRetryOutcomeV1,
     BatchRunStatusV1,
     BatchShardV1,
@@ -34,12 +33,19 @@ from judgmentllm.execution.anthropic_batch_retry import (
 from judgmentllm.execution.anthropic_batch_retry import (
     read_plan as read_anthropic_plan,
 )
+from judgmentllm.execution.batch_retry_selection import (
+    EMPTY_RETRY_SELECTOR,
+    verified_essay_subset,
+)
 from judgmentllm.execution.gemini_cache import gemini_cache_usage
 from judgmentllm.execution.managed_batch_exports import (
     export_managed_batch_audit,
     find_managed_original_audit,
 )
-from judgmentllm.execution.native_retry_disposition import partition_disposition
+from judgmentllm.execution.native_retry_disposition import (
+    original_source_disputed,
+    partition_disposition,
+)
 from judgmentllm.execution.openai_batch_retry import (
     OpenAIBatchRetryRequest,
     OpenAIBatchRetrySelection,
@@ -50,13 +56,14 @@ from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_execution import managed_executor
 from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.models import SHA256, IntegrityError
-from judgmentllm.persistence.native_batch import fact, latest
+from judgmentllm.persistence.native_batch import fact, latest, read_reference
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV20,
 )
+from pydantic import Field
 
 SavedRetryAction = Literal["retry", "new", "resume", "outcome"]
 SupportedSeal = ExecutableRunManifestV13 | ExecutableRunManifestV14
@@ -68,8 +75,132 @@ class NativeRetryUnsettledV1(EvidenceModel):
     eligible_requests: int = Field(default=0, ge=0)
 
 
-_EMPTY_PREFIX = "native-batch-retry-empty:"
 _FIRST_EXPLICIT_ONLY = ContextVar("batch_retry_first_explicit_only", default=False)
+_ESSAY_SCOPE = ContextVar[tuple[str, tuple[str, ...]] | None](
+    "batch_retry_essay_scope", default=None
+)
+
+
+def _read_essay_subset(
+    repository: AuthorityRepository,
+    root: Path,
+    manifest: SupportedSeal,
+    bundle_id: str,
+    scope: Sequence[str],
+) -> tuple[str, ...]:
+    """Use the provider's checked original audit and current dispositions."""
+    from judgmentllm.execution._anthropic_batch_failure import read_binding
+    from judgmentllm.execution._anthropic_batch_retry_evidence import (
+        committed_member_receipt,
+    )
+    from judgmentllm.execution.anthropic_batch_retry import inspect
+    from judgmentllm.execution.openai_batch_retry import (
+        select_managed_openai_batch_retry,
+    )
+
+    run = manifest.run_id
+    dispositions: dict[str, bool] = {}
+    if isinstance(manifest, ExecutableRunManifestV14):
+        messages, _ = inspect(
+            repository,
+            manifest,
+            root=root,
+            scratch=None,
+            bundle_id=bundle_id,
+            request_uids=scope,
+        )
+        if messages.sources_settled:
+            for row in messages.requests:
+                if row.eligible:
+                    dispositions[row.request_uid] = True
+                elif row.reason in ("successful", "other_provider_outcome"):
+                    receipt = committed_member_receipt(
+                        repository,
+                        run,
+                        attempt_id=row.original_attempt_id,
+                        member_key=row.member_key,
+                    )
+                    if (
+                        receipt is not None
+                        and receipt.disposition != "withheld"
+                        and (
+                            row.reason == "successful"
+                            and receipt.provider_result == "succeeded"
+                            or row.reason == "other_provider_outcome"
+                            and (binding := read_binding(repository, receipt))
+                            is not None
+                            and binding.category == "invalid_request"
+                        )
+                    ):
+                        dispositions[row.request_uid] = False
+    else:
+        responses = select_managed_openai_batch_retry(
+            repository, run, bundle_id=bundle_id, request_uids=scope
+        )
+        checked: dict[tuple[str, str], bool] = {}
+        for row in responses.requests:
+            if row.submission_id is None:
+                continue
+            job = (row.shard_id, row.submission_id)
+            if job not in checked:
+                checked[job] = not original_source_disputed(repository, run, *job)
+            if not checked[job]:
+                continue
+            if row.reason == "verified_expiration":
+                dispositions[row.request_uid] = True
+            elif row.reason in ("successful", "invalid_json_line"):
+                receipt = read_reference(
+                    repository,
+                    run,
+                    f"batch/members/{row.member_key}.json",
+                    BatchMemberReceiptV1,
+                    registered=True,
+                )
+                if (
+                    receipt is not None
+                    and receipt.disposition != "withheld"
+                    and receipt.kind
+                    == ("response" if row.reason == "successful" else "provider_error")
+                    and (
+                        receipt.identity.run_id,
+                        receipt.identity.request_uid,
+                        receipt.identity.attempt_id,
+                        receipt.identity.submission_id,
+                        receipt.member_key,
+                    )
+                    == (
+                        run,
+                        row.request_uid,
+                        row.original_attempt_id,
+                        row.submission_id,
+                        row.member_key,
+                    )
+                ):
+                    dispositions[row.request_uid] = False
+    return verified_essay_subset(scope, dispositions)
+
+
+def recheck_new_essay_selection(
+    repository: AuthorityRepository,
+    root: Path,
+    manifest: SupportedSeal,
+    operation_id: str,
+    bundle_id: str,
+    requested: Sequence[str] | None,
+) -> None:
+    """Recheck the whole research scope under the registration owner's lock."""
+    scope = _ESSAY_SCOPE.get()
+    if (
+        scope is not None
+        and scope[0] == operation_id
+        and (
+            _read_essay_subset(repository, root, manifest, bundle_id, scope[1])
+            != requested
+        )
+    ):
+        raise LifecycleError(
+            "validation", "The retry evidence changed. Repeat the selection."
+        )
 
 
 def require_new_for_later_selection(
@@ -91,11 +222,17 @@ def _dispatch_selection(
     operation_id: str,
     action: SavedRetryAction,
     dispatch: Callable[[], BatchRunStatusV1],
+    *,
+    essay_scope: tuple[str, ...] | None,
 ) -> BatchRunStatusV1:
     token = _FIRST_EXPLICIT_ONLY.set(action == "retry")
+    essay_token = _ESSAY_SCOPE.set(
+        (operation_id, essay_scope) if essay_scope is not None else None
+    )
     try:
         status = dispatch()
     finally:
+        _ESSAY_SCOPE.reset(essay_token)
         _FIRST_EXPLICIT_ONLY.reset(token)
     with status_repository(root) as repository:
         assert isinstance(repository, AuthorityRepository)
@@ -126,16 +263,16 @@ def _empty_selection(
         found = repository.connection.execute(
             "SELECT entity_id FROM batch_facts WHERE run_id=? AND kind='cursor' "
             "AND entity_id LIKE ? ORDER BY fact_seq DESC LIMIT 1",
-            (run_id, _EMPTY_PREFIX + "%"),
+            (run_id, EMPTY_RETRY_SELECTOR + "%"),
         ).fetchone()
         if found is None:
             return None
-        operation_id = str(found[0]).removeprefix(_EMPTY_PREFIX)
+        operation_id = str(found[0]).removeprefix(EMPTY_RETRY_SELECTOR)
     record = latest(
         repository,
         run_id,
         "cursor",
-        _EMPTY_PREFIX + operation_id,
+        EMPTY_RETRY_SELECTOR + operation_id,
         NativeRetryEmptyV1,
         require_retained=True,
     )
@@ -356,6 +493,7 @@ def _record_empty_selection(
     bundle_id: str,
     *,
     first_only: bool,
+    essay_scope: tuple[str, ...] | None,
 ) -> NativeRetryEmptyV1:
     """Commit a verified no-op while excluding a competing retry operation."""
     from judgmentllm.native_batch import (
@@ -389,7 +527,14 @@ def _record_empty_selection(
                         "validation", "Resume the active Batch retry selection."
                     )
             seal = repository.get_manifest(run_id).artifact.sha256
-        if isinstance(manifest, ExecutableRunManifestV14):
+            essay_eligible = (
+                _read_essay_subset(repository, root, manifest, bundle_id, essay_scope)
+                if essay_scope is not None
+                else None
+            )
+        if essay_eligible is not None:
+            eligible = bool(essay_eligible)
+        elif isinstance(manifest, ExecutableRunManifestV14):
             messages = inspect_anthropic_batch_retry(
                 run_id, store=root, bundle_id=bundle_id
             )
@@ -414,7 +559,7 @@ def _record_empty_selection(
                 run_id,
                 owner.owner.token,
                 "cursor",
-                _EMPTY_PREFIX + operation_id,
+                EMPTY_RETRY_SELECTOR + operation_id,
                 record,
             )
         return record
@@ -429,6 +574,7 @@ def managed_responses_or_messages_retry(
     inspect: bool,
     request_uids: Sequence[str] | None,
     wait_seconds: float | None,
+    essay_scope: bool = False,
     visit: Callable[
         [Repository, OpenAIBatchRetryRequest | AnthropicBatchRetryRequestV1], None
     ]
@@ -480,7 +626,12 @@ def managed_responses_or_messages_retry(
                 "AND e.kind='artifact_registered' WHERE f.run_id=? "
                 "AND f.kind='cursor' AND f.entity_id LIKE ?"
                 ") ORDER BY event_seq DESC LIMIT 1",
-                (run_id, len(_EMPTY_PREFIX) + 1, run_id, _EMPTY_PREFIX + "%"),
+                (
+                    run_id,
+                    len(EMPTY_RETRY_SELECTOR) + 1,
+                    run_id,
+                    EMPTY_RETRY_SELECTOR + "%",
+                ),
             ).fetchone()
             if marker is not None:
                 operation_id = str(marker[0])
@@ -556,6 +707,33 @@ def managed_responses_or_messages_retry(
     )
     assert bundle_id is not None
     selected = saved.uids if saved is not None else request_uids
+    scope = (
+        tuple(selected)
+        if saved is None and essay_scope and selected is not None
+        else None
+    )
+    if scope is not None:
+        with status_repository(root) as repository:
+            assert isinstance(repository, AuthorityRepository)
+            selected = _read_essay_subset(repository, root, manifest, bundle_id, scope)
+        if not selected:
+            _record_empty_selection(
+                root,
+                manifest,
+                operation_id,
+                bundle_id,
+                first_only=action == "retry",
+                essay_scope=scope,
+            )
+            return managed_responses_or_messages_retry(
+                root,
+                manifest,
+                operation_id,
+                action=action,
+                inspect=False,
+                request_uids=None,
+                wait_seconds=None,
+            )
     if isinstance(manifest, ExecutableRunManifestV14):
         selection = inspect_anthropic_batch_retry(
             run_id,
@@ -572,7 +750,12 @@ def managed_responses_or_messages_retry(
             and not any(row.eligible for row in selection.requests)
         ):
             _record_empty_selection(
-                root, manifest, operation_id, bundle_id, first_only=action == "retry"
+                root,
+                manifest,
+                operation_id,
+                bundle_id,
+                first_only=action == "retry",
+                essay_scope=None,
             )
             return managed_responses_or_messages_retry(
                 root,
@@ -604,6 +787,7 @@ def managed_responses_or_messages_retry(
                 if saved is not None
                 else True,
             ),
+            essay_scope=scope,
         )
     responses = inspect_openai_batch_retry(
         run_id,
@@ -616,7 +800,12 @@ def managed_responses_or_messages_retry(
         return responses
     if saved is None and selected is None and not responses.candidates:
         _record_empty_selection(
-            root, manifest, operation_id, bundle_id, first_only=action == "retry"
+            root,
+            manifest,
+            operation_id,
+            bundle_id,
+            first_only=action == "retry",
+            essay_scope=None,
         )
         return managed_responses_or_messages_retry(
             root,
@@ -645,4 +834,5 @@ def managed_responses_or_messages_retry(
             if saved is not None
             else True,
         ),
+        essay_scope=scope,
     )

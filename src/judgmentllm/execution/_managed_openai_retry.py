@@ -383,6 +383,19 @@ async def drive_managed_openai_retry(
             or isinstance(selected, RegisteredRetryPreparation)
             and not selected.complete
         ):
+            if selected is None:
+                from judgmentllm.execution.native_retry_public import (
+                    recheck_new_essay_selection,
+                )
+
+                recheck_new_essay_selection(
+                    repository,
+                    owner.root,
+                    manifest,
+                    command.retry_id,
+                    command.bundle_id,
+                    command.request_uids,
+                )
             eligibility, candidates = _verify_selection(repository, run, command, None)
 
             def checkpoint(stage: str, identifier: str) -> None:

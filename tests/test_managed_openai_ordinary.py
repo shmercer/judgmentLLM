@@ -7,11 +7,6 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 
 import pytest
-from openai_batch_fixture import Service, install, specification
-from test_managed_decisions_cut import private_directory as private_directory
-from test_openai_batch_retry_selection import error_row
-from test_openai_comparative_batch_cli import study_config
-
 from judgmentllm.batch_cli import _batch_status_summary  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
@@ -43,6 +38,10 @@ from judgmentllm.persistence.hashing import (
     semantic_digest,
 )
 from judgmentllm.planning import stable_id
+from openai_batch_fixture import Service, install, specification
+from test_managed_decisions_cut import private_directory as private_directory
+from test_openai_batch_retry_selection import error_row
+from test_openai_comparative_batch_cli import study_config
 
 
 @pytest.mark.parametrize(
@@ -703,3 +702,90 @@ def test_openai_saved_retry_partitions_share_one_active_operation(
     assert isinstance(completed, BatchRunStatusV1)
     assert completed.retry_operation is not None
     assert completed.retry_operation.settled_requests == 2
+
+
+def test_openai_essay_retry_resolves_verified_members(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.batch_models import BatchRunStatusV1
+
+    root = private_directory
+    catalog = ManagedCatalog(root / "active")
+    catalog.bootstrap()
+    config = specification(root, capture="full", responses=1, traits=3).model_dump(
+        mode="json"
+    )
+    config["prompt"].update(
+        structured_output="native", native_mechanism="openai.responses.text.format"
+    )
+    config["execution"].update(grouping="independent", explanations=False)
+    config["generation"] = {"max_output_tokens": 1024}
+    path = root / "spec.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    service = Service(root / "synthetic.sqlite")
+    service.set("stream_uploads", True)
+    service.set("initial_status", "expired")
+    install(monkeypatch, service)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-batch-key")
+    run = "essay-selection"
+    prepare_batch(
+        path,
+        store=catalog.root,
+        run_id=run,
+        openai_job_options=OpenAIJobOptionsV1(max_requests=3),
+    )
+    labels = {
+        t["trait_id"]: t["levels"][0]["label"] for t in config["rubric"]["traits"]
+    }
+    with (
+        authority_repository(catalog, read_only=True) as repository,
+        service.connect() as ledger,
+    ):
+        for member_key, uid, trait in repository.connection.execute(
+            "SELECT m.member_key,a.request_uid,t.trait_id FROM batch_prepared_members m "
+            "JOIN attempts a ON a.run_id=m.run_id AND a.attempt_id=m.attempt_id "
+            "JOIN attempt_tasks at ON at.run_id=a.run_id AND at.attempt_id=a.attempt_id "
+            "JOIN tasks t ON t.run_id=at.run_id AND t.task_id=at.task_id "
+            "ORDER BY m.position"
+        ):
+            answer = {"scores": [{"trait_id": trait, "category_label": labels[trait]}]}
+            retry_key = semantic_digest(
+                "batch-member-key-v1", [run, uid, stable_id("attempt", run, uid, 2)]
+            )
+            ledger.executemany(
+                "INSERT INTO outputs VALUES (?,?)",
+                [(key, json.dumps(answer)) for key in (member_key, retry_key)],
+            )
+    submit_batch(run, store=catalog.root)
+    success, expired, invalid = service.file("file-output_1")[0].splitlines(
+        keepends=True
+    )
+    errors = error_row(json.loads(expired)["custom_id"], "batch_expired") + error_row(
+        json.loads(invalid)["custom_id"], "invalid_json_line"
+    )
+    service.file("file-output_1", body=success, declared=len(success))
+    service.file("file-error_1", body=errors, declared=len(errors))
+    service.set("initial_status", "completed")
+    collect_batch(run, store=catalog.root)
+    with authority_repository(catalog, read_only=True) as repository:
+        before = tuple(repository.iter_results(run))
+        ((essay_id,),) = repository.connection.execute(
+            "SELECT DISTINCT item_id FROM tasks WHERE run_id=?", (run,)
+        ).fetchall()
+    selected = managed_batch_retry(run, store=catalog.root, item_ids=(essay_id,))
+    assert (
+        isinstance(selected, BatchRunStatusV1) and selected.retry_operation is not None
+    )
+    assert selected.retry_operation.authorized_requests == 1
+    collect_batch(run, store=catalog.root)
+    calls = service.events()
+    assert calls.count(("POST", "/v1/batches")) == 2
+    monkeypatch.delenv("OPENAI_API_KEY")
+    repeat = managed_batch_retry(run, store=catalog.root, item_ids=(essay_id,))
+    assert isinstance(repeat, BatchRunStatusV1) and repeat.retry_operation is not None
+    assert repeat.retry_operation.operation_id == selected.retry_operation.operation_id
+    assert repeat.retry_operation.disposition == "settled"
+    assert service.events() == calls
+    with authority_repository(catalog, read_only=True) as repository:
+        after = tuple(repository.iter_results(run))
+    assert len(before) == 3 and len(after) == 4 and all(row in after for row in before)

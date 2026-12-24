@@ -292,6 +292,18 @@ async def drive_managed_anthropic_retry(
             owner.repository() as repository,
             prepared.use_managed_repository(repository),
         ):
+            from judgmentllm.execution.native_retry_public import (
+                recheck_new_essay_selection,
+            )
+
+            recheck_new_essay_selection(
+                repository,
+                owner.root,
+                manifest,
+                command.retry_id,
+                command.bundle_id,
+                command.request_uids,
+            )
             selection, original = verify_selection(repository, None)
             plan = prepare(
                 ManagedRetryPreparation(
