@@ -1561,12 +1561,6 @@ def test_gemini_ordinary_retry_preserves_terminal_original_missingness(
 
         with authority_repository(catalog, read_only=True) as repository:
             before = tuple(repository.iter_results(run))
-        selector = selectors[0 if essay_scope else 1]
-        accepted = managed_batch_retry(run, store=catalog.root, **selector)
-        assert isinstance(accepted, BatchRunStatusV1)
-        assert accepted.retry_operation is not None
-        operation = accepted.retry_operation
-        assert operation.authorized_requests == operation.accepted_requests == 1
         # Retain the accepted terminal original through the ordinary public cut.
         original = read_scoped_managed_batch_audit(
             run, catalog.root, original=True
@@ -1576,6 +1570,12 @@ def test_gemini_ordinary_retry_preserves_terminal_original_missingness(
             next(file.rows for file in original.files if file.name == "members.jsonl")
             == 3
         )
+        selector = selectors[0 if essay_scope else 1]
+        accepted = managed_batch_retry(run, store=catalog.root, **selector)
+        assert isinstance(accepted, BatchRunStatusV1)
+        assert accepted.retry_operation is not None
+        operation = accepted.retry_operation
+        assert operation.authorized_requests == operation.accepted_requests == 1
         assert operation.original_bundle_id == original.bundle_id
         assert service.calls(1).count("create") == 1
         assert service.calls(2).count("create") == 1
@@ -1587,6 +1587,9 @@ def test_gemini_ordinary_retry_preserves_terminal_original_missingness(
         assert isinstance(repeated, BatchRunStatusV1)
         assert repeated.retry_operation is not None
         assert repeated.retry_operation.disposition == "settled"
+        assert repeated.retry_operation.known_input_tokens == 7
+        assert repeated.retry_operation.known_output_tokens == 3
+        assert repeated.retry_operation.verified_member_receipts == 1
         assert repeated.retry_operation.operation_id == operation.operation_id
         assert service.calls() == calls and calls.count("create") == 3
 
@@ -1604,3 +1607,130 @@ def test_gemini_ordinary_retry_preserves_terminal_original_missingness(
     assert {row.request_uid for row in after if row not in before} == {
         candidate.request_uid
     }
+
+
+@pytest.mark.parametrize("terminal", ["FAILED", "CANCELLED", "EXPIRED"])
+def test_gemini_collect_publishes_original_cut_without_member_receipts(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, terminal: str
+) -> None:
+    from test_gemini_cache_batch import installed_cli
+
+    from judgmentllm.execution.batch_retry_selection import EMPTY_RETRY_SELECTOR
+
+    service, catalog, kwargs = _case(
+        private_directory,
+        monkeypatch,
+        False,
+        provider_capacity=True,
+        max_requests=1,
+        count=1,
+    )
+    run = "001"
+    service.set("hold_job", True, 0)
+    cut_args = ("batch", "result-cut", "--run", run, "--store", str(catalog.root))
+    retry_args = ("batch", "retry", "--run", run, "--store", str(catalog.root))
+    collect_args = ("batch", "collect", "--run", run, "--store", str(catalog.root))
+    credential = ("GEMINI_API_KEY", CONFIGURED_KEY)
+
+    def saved_cuts() -> set[str]:
+        with catalog.snapshot_session() as session:
+            repository = AuthorityRepository(session)
+            return {
+                name
+                for (name,) in repository.connection.execute(
+                    "SELECT relative_name FROM authority_references "
+                    "WHERE run_id=? AND relative_name LIKE 'batch/audits/%.json'",
+                    (run,),
+                )
+            }
+
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        pending = collect_batch(run, **kwargs)
+        assert pending.batch.recovery_required
+        assert not saved_cuts()
+        pending_cut = export_batch_provenance(run, store=catalog.root).manifest
+        pending_names = saved_cuts()
+        assert len(pending_names) == 1 and pending_cut.cut.member_receipt_count == 0
+
+        service.set("study_terminal_state", "BATCH_STATE_" + terminal, 0)
+        service.set("hold_job", False, 0)
+        calls = service.calls()
+        hold = installed_cli(
+            private_directory, *cut_args, "--scope=original", expected=2
+        )
+        assert hold["error"]["category"] == "validation"
+        assert service.calls() == calls and saved_cuts() == pending_names
+
+        polled = poll_batch(run, **kwargs)
+        assert not polled.batch.recovery_required and saved_cuts() == pending_names
+        collected = installed_cli(
+            private_directory, *collect_args, credential=credential, expected=1
+        )
+        assert not collected["data"]["batch"]["recovery_required"]
+        assert collected["data"]["batch"]["missing_members"] == 1
+        before_read = service.calls()
+        original = installed_cli(private_directory, *cut_args, "--scope=original")[
+            "data"
+        ]["manifest"]
+        assert original["bundle_id"] != pending_cut.bundle_id
+        assert (
+            original["cut"]["member_receipt_count"]
+            == original["cut"]["result_high_water_mark"]
+            == 0
+        )
+        assert (
+            next(
+                file["rows"]
+                for file in original["files"]
+                if file["name"] == "members.jsonl"
+            )
+            == 1
+        )
+        assert service.calls() == before_read and before_read.count("create") == 1
+        published_names = saved_cuts()
+        assert len(published_names - pending_names) == 1
+
+        installed_cli(
+            private_directory, *collect_args, credential=credential, expected=1
+        )
+        assert saved_cuts() == published_names
+        assert (
+            export_batch_provenance(
+                run, store=catalog.root, bundle_id=pending_cut.bundle_id
+            ).manifest
+            == pending_cut
+        )
+        with authority_repository(catalog, read_only=True) as repository:
+            assert not repository.connection.execute(
+                "SELECT 1 FROM retry_operations WHERE run_id=?", (run,)
+            ).fetchone()
+            assert not repository.connection.execute(
+                "SELECT 1 FROM batch_facts WHERE run_id=? AND entity_id LIKE ?",
+                (run, EMPTY_RETRY_SELECTOR + "%"),
+            ).fetchone()
+            assert not repository.connection.execute(
+                "SELECT 1 FROM attempts WHERE run_id=? AND attempt_number>1", (run,)
+            ).fetchone()
+
+    before_retry = service.calls()
+    selector = ("--item-id", "001") if terminal == "CANCELLED" else ()
+    first = installed_cli(
+        private_directory, *retry_args, *selector, credential=credential
+    )
+    repeated = installed_cli(private_directory, *retry_args, *selector)
+    outcome = first["data"]["retry_operation"]
+    assert outcome == repeated["data"]["retry_operation"]
+    assert outcome["disposition"] == "no_eligible_members"
+    assert outcome["original_bundle_id"] == original["bundle_id"]
+    assert outcome["authorized_requests"] == outcome["verified_member_receipts"] == 0
+    assert (
+        outcome["known_input_tokens"] is None and outcome["known_output_tokens"] is None
+    )
+    assert (
+        installed_cli(private_directory, *cut_args, "--scope=original")["data"][
+            "manifest"
+        ]
+        == original
+    )
+    assert service.calls() == before_retry

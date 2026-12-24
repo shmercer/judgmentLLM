@@ -75,6 +75,24 @@ def inspect_managed_batch_audit(
     return report(reader, projection, named)
 
 
+def _original_cut_settled(
+    reader: Repository, manifest: NativeBatchManifest, cut: BatchAuditCutV1
+) -> bool:
+    if (
+        isinstance(manifest, ExecutableRunManifestV20)
+        and manifest.native_batch_retry_version == 1
+    ):
+        from judgmentllm.execution._gemini_study_release import (
+            managed_original_settlements,
+        )
+
+        return (
+            len(managed_original_settlements(reader, manifest, cut))
+            == manifest.batch_shard_count
+        )
+    return cut.member_receipt_count == manifest.batch_member_count
+
+
 def find_managed_original_audit(
     reader: AuthorityRepository,
     manifest: ExecutableRunManifest,
@@ -84,19 +102,6 @@ def find_managed_original_audit(
     """Find a retained original-only cut without inspecting mutable projections."""
     if not isinstance(manifest, NativeBatchManifest):
         return None
-    from judgmentllm.execution._gemini_study_release import managed_original_settlements
-
-    def settled(audit: BatchAuditManifestV1) -> bool:
-        if (
-            isinstance(manifest, ExecutableRunManifestV20)
-            and manifest.native_batch_retry_version == 1
-        ):
-            return (
-                len(managed_original_settlements(reader, manifest, audit.cut))
-                == manifest.batch_shard_count
-            )
-        return audit.cut.member_receipt_count == manifest.batch_member_count
-
     original_cuts = (
         audit
         for audit in _managed_audits(reader, manifest)
@@ -104,7 +109,7 @@ def find_managed_original_audit(
             file.name == "jobs.jsonl" and file.rows == manifest.batch_shard_count
             for file in audit.files
         )
-        and settled(audit)
+        and _original_cut_settled(reader, manifest, audit.cut)
     )
     if not newest:
         return next(original_cuts, None)
@@ -209,7 +214,15 @@ def has_unpublished_batch_projection(
 ) -> bool:
     """Look for a recent audit of the current scientific and provider evidence."""
     cut = _current_cut(reader, run_id, reader.get_manifest(run_id).artifact.sha256)
-    if cut.member_receipt_count == 0 and cut.result_high_water_mark == 0:
+    if (
+        cut.member_receipt_count == 0
+        and cut.result_high_water_mark == 0
+        and not (
+            isinstance(manifest, ExecutableRunManifestV20)
+            and manifest.native_batch_retry_version == 1
+            and _original_cut_settled(reader, manifest, cut)
+        )
+    ):
         return False
     # Registering an audit advances the event sequence itself. Compare the
     # evidence frontier without counting publication as new result work.
