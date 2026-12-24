@@ -468,8 +468,19 @@ class BatchRetryOutcomeV1(EvidenceModel):
     disposition: Literal["pending", "settled", "no_eligible_members"]
     authorized_requests: int = Field(ge=0)
     settled_requests: int = Field(ge=0)
+    verified_member_receipts: int = Field(ge=0)
     complete_scientific_units: int = Field(ge=0)
     planned_partitions: int = Field(ge=0)
+    accepted_requests: int = Field(ge=0)
+    unsent_requests: int = Field(ge=0)
+    failed_requests: int = Field(ge=0)
+    uncertain_requests: int = Field(ge=0)
+    fenced_requests: int = Field(ge=0)
+    unknown_usage_requests: int = Field(ge=0)
+    cache_resources: GeminiCacheUsageV1 | None = None
+    bound_cache_resources: int = Field(ge=0)
+    reused_cache_resources: int = Field(ge=0)
+    unused_cache_resources: int = Field(ge=0)
     known_input_tokens: int | None
     known_output_tokens: int | None
     known_cache_read_tokens: int | None

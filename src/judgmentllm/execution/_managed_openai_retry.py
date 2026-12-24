@@ -35,6 +35,7 @@ from judgmentllm.execution.native_batch import (
     commit_managed_operation_receipt,
     members_for_manifest,
 )
+from judgmentllm.execution.native_retry_disposition import partition_disposition
 from judgmentllm.execution.openai_batch_retry import (
     OpenAIBatchRetryRequest,
     OpenAIBatchRetrySelection,
@@ -156,10 +157,9 @@ async def _recover_retry_receipt(
         if raw is None:
             return None
         kept = adapter.decode_receipt(raw, intent)
-    if kept.outcome != "accepted":
-        return None
-    commit_managed_operation_receipt(owner, adapter, intent, kept)
-    return kept
+    if kept.outcome != "unresolved":
+        commit_managed_operation_receipt(owner, adapter, intent, kept)
+    return kept if kept.outcome == "accepted" else None
 
 
 async def drive_managed_openai_retry(
@@ -247,6 +247,10 @@ async def drive_managed_openai_retry(
         for job in retry_jobs(plan):
             with owner.repository(read_only=True) as repository:
                 intents = _verify_job(repository, manifest, job, approval)
+                if partition is not None and partition.envelope_version == 3:
+                    state = partition_disposition(repository, job.shard)
+                    if state.state == "fenced" or (state.closed and not chosen):
+                        continue
             if len(intents) == 2:
                 upload, create = intents
                 accepted_upload = read_openai_original_receipt(
@@ -273,7 +277,11 @@ async def drive_managed_openai_retry(
                     previous = (job.shard, None, plan.retry_id)
                     others.append((job.shard, None))
                     continue
-                if action != "retry" or budget.advances_retry_jobs:
+                if (
+                    action in ("poll", "collect", "resume", "wait")
+                    or budget.advances_retry_jobs
+                    or budget.resume_existing_retry
+                ):
                     await collect_original(
                         "wait" if action == "retry" else action,
                         owner,

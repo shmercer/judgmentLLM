@@ -1018,14 +1018,20 @@ def test_anthropic_saved_retry_partitions_can_run_together(
         collect_batch(run, store=root)
         ledger.set("status", "in_progress")
         first = managed_batch_retry(run, store=root)
-        second = managed_batch_retry(run, store=root, action="resume")
+        second = resume_batch(run, store=root)
         assert isinstance(first, BatchRunStatusV1)
         assert isinstance(second, BatchRunStatusV1)
         assert first.batch.accepted_jobs == 3
         assert second.batch.accepted_jobs == 4 and second.batch.recovery_required
         assert ledger.events().count(("POST", "/v1/messages/batches")) == 4
         ledger.set("status", "ended")
-        collect_batch(run, store=root)
+        resumed = managed_batch_retry(run, store=root, action="resume")
+        assert (
+            isinstance(resumed, BatchRunStatusV1)
+            and resumed.retry_operation is not None
+        )
+        assert resumed.retry_operation.disposition == "settled"
+        assert ledger.events().count(("POST", "/v1/messages/batches")) == 4
     monkeypatch.delenv("ANTHROPIC_API_KEY")
     completed = managed_batch_retry(run, store=root)
     assert isinstance(completed, BatchRunStatusV1)

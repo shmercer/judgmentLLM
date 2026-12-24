@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Generator, Iterable
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Sequence
 from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -23,6 +23,7 @@ from judgmentllm.execution.gemini_cache import (
     RunOwnedGeminiCache,
     gemini_batch_cache_row,
     gemini_cache_generations,
+    iter_original_gemini_caches,
     seal_gemini_cache_plan,
 )
 from judgmentllm.execution.native_batch import BudgetExhausted, GeminiInvocationBudget
@@ -331,6 +332,25 @@ def read_gemini_cache_spool(
     require_window: bool = False,
 ) -> ArtifactIdentity:
     """Read the exact final File binding without configuration or provider access."""
+    return _read_gemini_cache_spool(
+        repository,
+        manifest,
+        shard,
+        payload_sha256,
+        credential_binding_sha256,
+        require_window=require_window,
+    ).identity
+
+
+def _read_gemini_cache_spool(
+    repository: Repository,
+    manifest: ExecutableRunManifestV20,
+    shard: BatchShardV1,
+    payload_sha256: str,
+    credential_binding_sha256: str,
+    *,
+    require_window: bool = False,
+) -> _FinalSpool:
     run_id = manifest.run_id
     store = repository.receipt_store(run_id)
     try:
@@ -396,4 +416,58 @@ def read_gemini_cache_spool(
                 "The original Gemini Batch File cache may expire during processing. "
                 "Its original resource binding was preserved."
             )
-    return record.identity
+    return record
+
+
+def retry_cache_bindings(
+    repository: Repository,
+    manifest: ExecutableRunManifestV20,
+    partitions: Sequence[BatchShardV1],
+) -> tuple[int, int, int]:
+    """Count bound, reused and unused resources without double-counting storage."""
+    from judgmentllm.batch_models import BatchOperationIntentV1
+    from judgmentllm.execution.gemini_batch import CARRIER
+    from judgmentllm.gemini_batch_models import GeminiBatchCarrierV1
+    from judgmentllm.persistence.native_batch import latest, read_registered_metadata
+
+    run_id = manifest.run_id
+    carrier = latest(
+        repository,
+        run_id,
+        "cursor",
+        CARRIER,
+        GeminiBatchCarrierV1,
+        require_retained=True,
+    )
+    owned_partitions = frozenset(shard.shard_id for shard in partitions)
+    owned = {
+        intent.identity
+        for intent, receipt, _ in iter_original_gemini_caches(repository, run_id)
+        if intent.batch_retry_partition in owned_partitions and receipt is not None
+    }
+    bound: set[str] = set()
+    for shard in partitions:
+        for (digest,) in repository.connection.execute(
+            "SELECT intent_sha256 FROM batch_operations WHERE run_id=? AND shard_id=? AND kind='upload'",
+            (run_id, shard.shard_id),
+        ):
+            intent = BatchOperationIntentV1.model_validate_json(
+                read_registered_metadata(repository, run_id, digest)
+            )
+            if (
+                carrier is None
+                or carrier.credential_binding_sha256 is None
+                or intent.shard_id != shard.shard_id
+            ):
+                raise IntegrityError(
+                    "Gemini retry cache lacks its original carrier or partition."
+                )
+            binding = _read_gemini_cache_spool(
+                repository,
+                manifest,
+                shard,
+                intent.payload_sha256,
+                carrier.credential_binding_sha256,
+            )
+            bound.update(generation.intent_sha256 for generation in binding.generations)
+    return len(bound), len(bound - owned), len(owned - bound)

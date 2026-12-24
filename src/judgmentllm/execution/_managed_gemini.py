@@ -33,6 +33,7 @@ from judgmentllm.execution._gemini_study_retry import (
     GeminiRetryPlanV1,
     dispatch_shards,
     managed_retry_plan,
+    managed_retry_ready,
     managed_retry_selector,
     register_managed_retry,
     retry_shards,
@@ -52,6 +53,7 @@ from judgmentllm.execution.native_batch import (
     Fault,
     GeminiInvocationBudget,
 )
+from judgmentllm.execution.native_retry_disposition import partition_disposition
 from judgmentllm.gemini_batch_models import (
     GeminiBatchCreateReceiptV1,
     GeminiBatchFailureV1,
@@ -182,6 +184,19 @@ async def run_managed_gemini(
                 pending, failed = await _drive_provider_capacity(
                     action, ops, prepared, manifest, scheduled
                 )
+                if (
+                    manifest.native_batch_retry_version == 1
+                    and (
+                        action in ("submit", "resume") or budget.advances_original_waves
+                    )
+                    and not pending
+                    and not failed
+                ):
+                    advanced = await _advance_managed_retry(
+                        action, ops, prepared, manifest, scheduled
+                    )
+                    if advanced is not None:
+                        return advanced
                 if action != "submit":
                     child_pending, child_failed = await _collect_retry_jobs(
                         action, ops, prepared, manifest
@@ -190,20 +205,6 @@ async def run_managed_gemini(
                     failed |= child_failed
                     if scheduled is not None:
                         scheduled.local_progress |= budget.result_rows > 0
-                if (
-                    manifest.native_batch_retry_version == 1
-                    and manifest.execution.automatic_retry
-                    and (
-                        action in ("submit", "resume") or budget.advances_original_waves
-                    )
-                    and not pending
-                    and not failed
-                ):
-                    retry_pending, retry_failed = await _drive_opted_in_retry(
-                        action, ops, prepared, manifest, scheduled
-                    )
-                    pending |= retry_pending
-                    failed |= retry_failed
                 return pending, failed
             for ordinal in range(manifest.batch_shard_count):
                 budget.read_ready()
@@ -327,7 +328,9 @@ async def _collect_retry_jobs(
         _, receipt, uncertain = ops.original(shard)
         if uncertain:
             pending = True
-        if receipt is not None and not _retry_released(ops, receipt):
+        with ops.owner.repository(read_only=True) as repository:
+            settled = partition_disposition(repository, shard).closed
+        if receipt is not None and not settled:
             state = await _collect_job(
                 action, ops, prepared, shard, receipt, repeat_polls=False
             )
@@ -351,8 +354,7 @@ async def _drive_retry(
     run_id = owner.run_id
     retry_id, bundle_id, selected = command
     with owner.repository(read_only=True) as repository:
-        if stopped(repository, run_id):
-            raise LifecycleError("validation", "Gemini Batch retry is stopped")
+        is_stopped = stopped(repository, run_id)
         originals = tuple(iter_verified_gemini_study_shards(repository, manifest))
         plans = tuple(
             GeminiRetryPlanV1.model_validate_json(raw)
@@ -361,6 +363,26 @@ async def _drive_retry(
                 (run_id, RETRY_PLAN + "%"),
             )
         )
+        existing = next((plan for plan in plans if plan.retry_id == retry_id), None)
+        shards = (
+            ()
+            if existing is None
+            else tuple(retry_shards(repository, manifest, retry_id=retry_id))
+        )
+        ready = existing is not None and managed_retry_ready(
+            repository, existing, shards
+        )
+        if existing is not None:
+            if (
+                bundle_id,
+                tuple(sorted(selected)) if selected is not None else None,
+            ) != (existing.bundle_id, managed_retry_selector(repository, existing)):
+                raise LifecycleError(
+                    "validation", "Gemini retry ID already binds a different selection"
+                )
+            automatic = existing.automatic
+        if is_stopped and not ready:
+            raise LifecycleError("validation", "Gemini Batch retry is stopped")
     if (
         require_first
         and any(not plan.automatic for plan in plans)
@@ -382,35 +404,36 @@ async def _drive_retry(
             continue
         with owner.repository(read_only=True) as repository:
             previous = tuple(retry_shards(repository, manifest, retry_id=plan.retry_id))
-        if sum(shard.member_count for shard in previous) != plan.member_count:
-            raise LifecycleError(
-                "validation", "Resume the active Gemini Batch retry selection"
-            )
-        for shard in previous:
-            _, receipt, _ = ops.original(shard)
-            if receipt is None or not _retry_released(ops, receipt):
+            if not managed_retry_ready(repository, plan, previous) or any(
+                not partition_disposition(repository, shard).closed
+                for shard in previous
+            ):
                 raise LifecycleError(
                     "validation", "Resume the active Gemini Batch retry selection"
                 )
 
-    inspection = inspect_terminal_candidates(
-        run_id, owner.root, bundle_id, selected, existing_retry=retry_id
-    )
-    with owner.repository() as repository, prepared.use_managed_repository(repository):
-        register_managed_retry(
-            repository,
-            prepared,
-            manifest,
-            owner.owner.token,
-            ops.approval,
-            retry_id,
-            inspection,
-            check=budget.read_ready,
-            checkpoint=ops.fault or (lambda _stage, _identity: None),
-            requested=selected,
-            automatic=automatic,
+    if not ready:
+        inspection = inspect_terminal_candidates(
+            run_id, owner.root, bundle_id, selected, existing_retry=retry_id
         )
-        shards = tuple(dispatch_shards(repository, manifest, retry_id))
+        with (
+            owner.repository() as repository,
+            prepared.use_managed_repository(repository),
+        ):
+            register_managed_retry(
+                repository,
+                prepared,
+                manifest,
+                owner.owner.token,
+                ops.approval,
+                retry_id,
+                inspection,
+                check=budget.read_ready,
+                checkpoint=ops.fault or (lambda _stage, _identity: None),
+                requested=selected,
+                automatic=automatic,
+            )
+            shards = tuple(dispatch_shards(repository, manifest, retry_id))
     states: list[
         tuple[
             BatchShardV1,
@@ -423,13 +446,20 @@ async def _drive_retry(
     pending = failed = False
     for shard in shards:
         budget.read_ready()
+        with owner.repository(read_only=True) as repository:
+            disposition = partition_disposition(repository, shard)
+        if disposition.closed:
+            failed |= disposition.state == "failed"
+            continue
         uploaded, receipt, uncertain = ops.original(shard)
+        uncertain |= disposition.state == "uncertain" and receipt is None
         released = receipt is not None and _retry_released(ops, receipt)
         if receipt is not None and not released and action in ("resume", "wait"):
             collected = await _collect_job(
                 action, ops, prepared, shard, receipt, repeat_polls=scheduled is None
             )
-            released = collected == "released" or _retry_released(ops, receipt)
+            with owner.repository(read_only=True) as repository:
+                released = partition_disposition(repository, shard).closed
             failed |= collected == "failed"
         if uncertain or (receipt is not None and not released):
             active += 1
@@ -464,58 +494,62 @@ async def _drive_retry(
     return pending, failed
 
 
-async def _drive_opted_in_retry(
+async def _advance_managed_retry(
     action: str,
     ops: ManagedGeminiOperations,
     prepared: PreparedRun,
     manifest: ExecutableRunManifestV20,
     scheduled: CollectWaitPass | None,
-) -> tuple[bool, bool]:
+) -> tuple[bool, bool] | None:
     owner, budget = ops.owner, ops.budget
     run = owner.run_id
     retry_id = stable_id("native-batch-automatic-retry-v1", run)
-    selected: Sequence[str] | None = None
     with owner.repository(read_only=True) as repository:
         if stopped(repository, run):
-            return False, False
+            return None
         prior = managed_retry_plan(repository, run, retry_id)
         active = managed_retry_plan(repository, run)
-        if prior is None and active is not None:
-            # Finish any researcher-authorized work first. A new automatic
-            # operation must not bypass the one-active-selection restriction.
-            pending_shards = tuple(
-                retry_shards(repository, manifest, retry_id=active.retry_id)
+        if active is not None:
+            shards = tuple(retry_shards(repository, manifest, retry_id=active.retry_id))
+            pending = not managed_retry_ready(repository, active, shards) or any(
+                not partition_disposition(repository, shard).closed for shard in shards
             )
+            selected = managed_retry_selector(repository, active) if pending else None
         else:
-            pending_shards = ()
-        if prior is not None:
-            selected = managed_retry_selector(repository, prior)
-    for shard in pending_shards:
-        _, receipt, _ = ops.original(shard)
-        if receipt is None or not _retry_released(ops, receipt):
-            return False, False
-    budget.read_ready()
-    if prior is None:
-        # In a submit pass accepted originals may be awaiting collection even
-        # though the original create wave has finished.
-        with owner.repository(read_only=True) as repository:
-            originals = tuple(iter_verified_gemini_study_shards(repository, manifest))
-        for original in originals:
-            _, receipt, _ = ops.original(original)
-            if receipt is None or not _retry_released(ops, receipt):
-                return False, False
-        inspected = inspect_terminal_candidates(run, owner.root, None, None)
-        selected = tuple(
-            candidate.request_uid
-            for candidate in inspected.candidates
-            if candidate.code == 14
+            pending = False
+            selected = None
+    if active is not None and pending:
+        ops.dispatch = "retry"
+        return await _drive_retry(
+            "resume" if action == "submit" else action,
+            ops,
+            prepared,
+            manifest,
+            scheduled,
+            (active.retry_id, active.bundle_id, selected),
+            require_first=False,
+            automatic=active.automatic,
         )
-        if not selected:
-            return False, False
-        bundle = export_managed_batch_audit(run, owner.root, bundle_id=None)
-        bundle_id = bundle.manifest.bundle_id
-    else:
-        bundle_id = prior.bundle_id
+    if prior is not None or not manifest.execution.automatic_retry:
+        return None
+    budget.read_ready()
+    with owner.repository(read_only=True) as repository:
+        originals = tuple(iter_verified_gemini_study_shards(repository, manifest))
+    for original in originals:
+        _, receipt, _ = ops.original(original)
+        if receipt is None or not _retry_released(ops, receipt):
+            return None
+    inspected = inspect_terminal_candidates(run, owner.root, None, None)
+    selected = tuple(
+        candidate.request_uid
+        for candidate in inspected.candidates
+        if candidate.code == 14
+    )
+    if not selected:
+        return None
+    bundle_id = export_managed_batch_audit(
+        run, owner.root, bundle_id=None
+    ).manifest.bundle_id
     ops.dispatch = "retry"
     return await _drive_retry(
         action,

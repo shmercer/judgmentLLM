@@ -796,9 +796,12 @@ def _select_audit(
             reason=reason,
             failure_category=category,
         )
-        if row.request_uid in seen:
-            raise IntegrityError("Retry inspection found a duplicate original request.")
-        seen.add(row.request_uid)
+        if visit is None or selected is not None:
+            if row.request_uid in seen:
+                raise IntegrityError(
+                    "Retry inspection found a duplicate original request."
+                )
+            seen.add(row.request_uid)
         if visit is None:
             requests.append(row)
         else:

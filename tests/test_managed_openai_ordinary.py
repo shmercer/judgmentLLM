@@ -586,6 +586,23 @@ def test_managed_openai_automatic_expiry_uses_saved_policy(
         == 1
     )
     assert len(page.requests) == 1 and page.next_cursor is not None
+    from judgmentllm.execution import native_retry_inspection
+
+    def forbid_rescan(*args: object) -> None:
+        del args
+        raise AssertionError("Continuation scanned the original audit again.")
+
+    with monkeypatch.context() as continuation:
+        continuation.setattr(
+            native_retry_inspection, "_build_page_index", forbid_rescan
+        )
+        second_page = inspect_managed_retry_page(
+            run, catalog.root, page_size=1, cursor=page.next_cursor
+        )
+        assert second_page.reasons == page.reasons and second_page.next_cursor is None
+        assert {row.request_uid for row in page.requests}.isdisjoint(
+            row.request_uid for row in second_page.requests
+        )
 
     resume_batch(run, store=catalog.root)
     assert service.events().count(("POST", "/v1/batches")) == 1 + enable
@@ -667,7 +684,7 @@ def test_openai_saved_retry_partitions_share_one_active_operation(
     service.set("initial_status", "in_progress")
     service.set("all_members_expire", False)
     first = managed_batch_retry(run, store=root)
-    second = managed_batch_retry(run, store=root, action="resume")
+    second = resume_batch(run, store=root)
     assert isinstance(first, BatchRunStatusV1)
     assert isinstance(second, BatchRunStatusV1)
     assert first.batch.accepted_jobs == 3
@@ -677,7 +694,10 @@ def test_openai_saved_retry_partitions_share_one_active_operation(
         ledger.execute(
             "UPDATE jobs SET body=json_set(body,'$.status','completed') WHERE id IN ('batch_3','batch_4')"
         )
-    collect_batch(run, store=root)
+    resumed = managed_batch_retry(run, store=root, action="resume")
+    assert isinstance(resumed, BatchRunStatusV1) and resumed.retry_operation is not None
+    assert resumed.retry_operation.disposition == "settled"
+    assert service.events().count(("POST", "/v1/batches")) == 4
     monkeypatch.delenv("OPENAI_API_KEY")
     completed = managed_batch_retry(run, store=root)
     assert isinstance(completed, BatchRunStatusV1)

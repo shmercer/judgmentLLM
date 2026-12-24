@@ -2531,8 +2531,12 @@ the backend as well as the exact local preparation.
 Use `batch collect --wait` for accepted jobs, or add `--advance-waves` to
 authorize further original submissions. A local `batch status --original-job-offset N`
 lists the next page. `batch retry --inspect --bundle-id ID` reads candidates
-from the named audit. Production retry dispatch requires a separately qualified
-terminal failure category. [Study Batch workflow](native-batch.md#study-scale-gemini-batch)
+from the named audit. On a new managed retry seal, `batch retry --inspect`
+reads verified terminal dispositions and `batch retry --action resume`
+continues the saved operation. Verified codes 13 and 14 support explicit
+retry. A sealed opt-in permits automatic retry for code 14. Older Gemini
+Developer seals retain original recovery and named candidate inspection.
+[Study Batch workflow](native-batch.md#study-scale-gemini-batch)
 
 #### Historical one-job Developer seals
 

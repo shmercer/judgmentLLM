@@ -31,7 +31,6 @@ from judgmentllm.batch_models import (
     AnthropicOriginalJobV1,
     AnthropicStudyCapacityV1,
     BatchControlOptionsV1,
-    BatchCursorV1,
     BatchDiagnosticV1,
     BatchMockOptions,
     BatchOccurrenceCrosswalkV1,
@@ -939,9 +938,9 @@ def managed_batch_retry(
     from judgmentllm.execution._gemini_batch_retry_evidence import (
         inspect_terminal_candidates,
     )
-    from judgmentllm.execution._gemini_study_release import RELEASE
     from judgmentllm.execution._gemini_study_retry import (
         managed_retry_plan,
+        managed_retry_ready,
         managed_retry_selector,
         retry_shards,
     )
@@ -950,6 +949,7 @@ def managed_batch_retry(
         export_managed_batch_audit,
         find_managed_original_audit,
     )
+    from judgmentllm.execution.native_retry_disposition import partition_disposition
     from judgmentllm.execution.native_retry_public import (
         managed_responses_or_messages_retry,
         retry_disposition,
@@ -1035,33 +1035,10 @@ def managed_batch_retry(
                     shards = tuple(
                         retry_shards(repository, manifest, retry_id=retry_id)
                     )
-                    settled = (
-                        sum(shard.member_count for shard in shards) == plan.member_count
+                    settled = managed_retry_ready(repository, plan, shards) and all(
+                        partition_disposition(repository, shard).closed
+                        for shard in shards
                     )
-                    for shard in shards:
-                        ids = repository.connection.execute(
-                            "SELECT submission_id FROM submissions WHERE run_id=? AND batch_uid=? "
-                            "AND certainty='accepted' LIMIT 2",
-                            (run_id, shard.shard_id),
-                        ).fetchall()
-                        if len(ids) != 1:
-                            settled = False
-                            break
-                        release = latest(
-                            repository,
-                            run_id,
-                            "cursor",
-                            RELEASE + ids[0][0],
-                            BatchCursorV1,
-                            require_retained=True,
-                        )
-                        if (
-                            release is None
-                            or not release.exhausted
-                            or release.position != shard.member_count
-                        ):
-                            settled = False
-                            break
         if isinstance(manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)):
             return managed_responses_or_messages_retry(
                 root,
@@ -1087,7 +1064,7 @@ def managed_batch_retry(
                     retry_id,
                     plan.bundle_id,
                     automatic=plan.automatic,
-                    partitions=len(shards),
+                    partitions=shards,
                     settled=settled,
                     empty=plan.member_count == 0,
                 )
@@ -1108,7 +1085,7 @@ def managed_batch_retry(
             ).manifest.bundle_id
         )
         _no_event_loop("managed_batch_retry")
-        return asyncio.run(
+        status = asyncio.run(
             aretry_gemini_batch(
                 run_id,
                 store=root,
@@ -1120,6 +1097,26 @@ def managed_batch_retry(
                 _resume=plan is not None,
             )
         )
+
+        with status_repository(root) as repository:
+            assert isinstance(repository, AuthorityRepository)
+            plan = managed_retry_plan(repository, run_id, retry_id)
+            if plan is None:
+                return status
+            shards = tuple(retry_shards(repository, manifest, retry_id=retry_id))
+            settled = managed_retry_ready(repository, plan, shards) and all(
+                partition_disposition(repository, shard).closed for shard in shards
+            )
+            return retry_disposition(
+                repository,
+                status,
+                retry_id,
+                plan.bundle_id,
+                automatic=plan.automatic,
+                partitions=shards,
+                settled=settled,
+                empty=plan.member_count == 0,
+            )
 
 
 def get_batch_create_proof(
@@ -4049,6 +4046,8 @@ async def aretry_anthropic_batch(
     wait_seconds: float | None = None,
     _fault: Fault | None = None,
     _concurrent_partitions: bool = False,
+    _resume: bool = False,
+    _automatic: bool = False,
 ) -> AnthropicBatchRetryStatusV1:
     """Submit a retry job or wait and advance a registered Messages wave retry."""
     entered = asyncio.get_running_loop().time()
@@ -4068,6 +4067,8 @@ async def aretry_anthropic_batch(
             _fault,
             scheduled,
             concurrent_partitions=_concurrent_partitions,
+            resume=_resume,
+            automatic=_automatic,
         )
 
     if wait_seconds is None:
@@ -4095,6 +4096,8 @@ async def _retry_anthropic_batch_pass(
     scheduled: CollectWaitPass | None,
     *,
     concurrent_partitions: bool = False,
+    resume: bool = False,
+    automatic: bool = False,
 ) -> AnthropicBatchRetryStatusV1:
     selected = discover_store(store)
     if directory_uses_authority(selected):
@@ -4110,6 +4113,8 @@ async def _retry_anthropic_batch_pass(
             fault,
             scheduled,
             concurrent_partitions=concurrent_partitions,
+            resume=resume,
+            automatic=automatic,
         )
     from judgmentllm.execution._anthropic_original_waves import control_original_waves
     from judgmentllm.execution.anthropic_batch import (
@@ -4223,6 +4228,8 @@ async def _retry_managed_anthropic_batch_pass(
     scheduled: CollectWaitPass | None,
     *,
     concurrent_partitions: bool = False,
+    resume: bool = False,
+    automatic: bool = False,
 ) -> AnthropicBatchRetryStatusV1:
     from judgmentllm.execution._managed_anthropic_ordinary import (
         run_managed_anthropic_ordinary,
@@ -4233,7 +4240,12 @@ async def _retry_managed_anthropic_batch_pass(
         _require_sha256(bundle_id, "Batch audit bundle ID")
         retry = command(
             retry_id, bundle_id, request_uids, expected_create_proof_sha256
-        ).model_copy(update={"concurrent_partitions": concurrent_partitions})
+        ).model_copy(
+            update={
+                "concurrent_partitions": concurrent_partitions,
+                "automatic": automatic,
+            }
+        )
         with status_repository(root) as repository:
             manifest = _load_manifest(repository, run_id, unsealed=False)
         if not isinstance(manifest, ExecutableRunManifestV14):
@@ -4247,6 +4259,7 @@ async def _retry_managed_anthropic_batch_pass(
                 "Retry wait requires ordinary Anthropic Messages Batch waves",
             )
         budget = _anthropic_retry_budget(manifest, options, scheduled)
+        budget.resume_existing_retry = resume
         receipt = None
         interrupted = False
         try:
@@ -4347,6 +4360,8 @@ def retry_anthropic_batch(
     options: BatchControlOptionsV1 | None = None,
     wait_seconds: float | None = None,
     _concurrent_partitions: bool = False,
+    _resume: bool = False,
+    _automatic: bool = False,
 ) -> AnthropicBatchRetryStatusV1:
     _no_event_loop("retry_anthropic_batch")
     return asyncio.run(
@@ -4361,6 +4376,8 @@ def retry_anthropic_batch(
             options=options,
             wait_seconds=wait_seconds,
             _concurrent_partitions=_concurrent_partitions,
+            _resume=_resume,
+            _automatic=_automatic,
         )
     )
 
@@ -4421,6 +4438,8 @@ async def aretry_openai_batch(
     options: BatchControlOptionsV1 | None = None,
     wait_seconds: float | None = None,
     _concurrent_partitions: bool = False,
+    _resume: bool = False,
+    _automatic: bool = False,
 ) -> OpenAIBatchRetryStatusV1:
     """Submit one job or explicitly wait and advance a saved retry selection."""
     from judgmentllm.execution._openai_batch_retry_dispatch import retry_command
@@ -4428,7 +4447,10 @@ async def aretry_openai_batch(
     entered = asyncio.get_running_loop().time()
     with _errors():
         command = retry_command(retry_id, bundle_id, request_uids).model_copy(
-            update={"concurrent_partitions": _concurrent_partitions}
+            update={
+                "concurrent_partitions": _concurrent_partitions,
+                "automatic": _automatic,
+            }
         )
         spec = _checked_spec(spec) if spec is not None else None
         selected = discover_store(store, spec)
@@ -4444,7 +4466,7 @@ async def aretry_openai_batch(
     ) -> OpenAIBatchRetryStatusV1:
         if managed:
             return await _retry_managed_openai_batch_pass(
-                identifier, root, command, spec, pass_options, scheduled
+                identifier, root, command, spec, pass_options, scheduled, resume=_resume
             )
         assert scratch is not None
         return await _retry_openai_batch_pass(
@@ -4465,6 +4487,8 @@ async def _retry_managed_openai_batch_pass(
     spec: RunSpecification | None,
     options: BatchControlOptionsV1,
     scheduled: CollectWaitPass | None,
+    *,
+    resume: bool = False,
 ) -> OpenAIBatchRetryStatusV1:
     from judgmentllm.execution._managed_openai_ordinary import (
         run_managed_openai_ordinary,
@@ -4492,6 +4516,7 @@ async def _retry_managed_openai_batch_pass(
                     "Retry wait requires ordinary OpenAI Responses Batch waves",
                 )
         budget = InvocationBudget(options, waiting=scheduled is not None)
+        budget.resume_existing_retry = resume
         if scheduled is not None:
             budget.schedule_pass(scheduled)
         interrupted = False
@@ -4849,6 +4874,8 @@ def retry_openai_batch(
     options: BatchControlOptionsV1 | None = None,
     wait_seconds: float | None = None,
     _concurrent_partitions: bool = False,
+    _resume: bool = False,
+    _automatic: bool = False,
 ) -> OpenAIBatchRetryStatusV1:
     _no_event_loop("retry_openai_batch")
     return asyncio.run(
@@ -4862,6 +4889,8 @@ def retry_openai_batch(
             options=options,
             wait_seconds=wait_seconds,
             _concurrent_partitions=_concurrent_partitions,
+            _resume=_resume,
+            _automatic=_automatic,
         )
     )
 

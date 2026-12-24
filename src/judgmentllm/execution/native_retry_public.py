@@ -11,7 +11,12 @@ from typing import Literal
 from pydantic import Field
 
 from judgmentllm._lifecycle_store import status_repository
-from judgmentllm.batch_models import BatchRetryOutcomeV1, BatchRunStatusV1
+from judgmentllm.batch_models import (
+    BatchRetryOutcomeV1,
+    BatchRunStatusV1,
+    BatchShardV1,
+    GeminiStudyExecutionContextV1,
+)
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._openai_batch_retry_dispatch import (
     RegisteredRetryPreparation,
@@ -28,10 +33,12 @@ from judgmentllm.execution.anthropic_batch_retry import (
 from judgmentllm.execution.anthropic_batch_retry import (
     read_plan as read_anthropic_plan,
 )
+from judgmentllm.execution.gemini_cache import gemini_cache_usage
 from judgmentllm.execution.managed_batch_exports import (
     export_managed_batch_audit,
     find_managed_original_audit,
 )
+from judgmentllm.execution.native_retry_disposition import partition_disposition
 from judgmentllm.execution.openai_batch_retry import (
     OpenAIBatchRetryRequest,
     OpenAIBatchRetrySelection,
@@ -47,6 +54,7 @@ from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
+    ExecutableRunManifestV20,
 )
 
 SavedRetryAction = Literal["retry", "new", "resume", "outcome"]
@@ -77,13 +85,31 @@ def require_new_for_later_selection(
 
 
 def _dispatch_selection(
-    action: SavedRetryAction, dispatch: Callable[[], BatchRunStatusV1]
+    root: Path,
+    manifest: SupportedSeal,
+    operation_id: str,
+    action: SavedRetryAction,
+    dispatch: Callable[[], BatchRunStatusV1],
 ) -> BatchRunStatusV1:
     token = _FIRST_EXPLICIT_ONLY.set(action == "retry")
     try:
-        return dispatch()
+        status = dispatch()
     finally:
         _FIRST_EXPLICIT_ONLY.reset(token)
+    with status_repository(root) as repository:
+        assert isinstance(repository, AuthorityRepository)
+        saved = read_selection(repository, manifest, operation_id, restore_uids=False)
+        if saved is None:
+            return status
+        return retry_disposition(
+            repository,
+            status,
+            operation_id,
+            saved.bundle_id,
+            automatic=saved.automatic,
+            partitions=saved.shards,
+            settled=selection_settled(repository, saved),
+        )
 
 
 class NativeRetryEmptyV1(EvidenceModel):
@@ -127,7 +153,7 @@ def retry_disposition(
     bundle_id: str,
     *,
     automatic: bool,
-    partitions: int,
+    partitions: Sequence[BatchShardV1],
     settled: bool,
     empty: bool = False,
 ) -> BatchRunStatusV1:
@@ -136,7 +162,16 @@ def retry_disposition(
         "SELECT count(*),sum(EXISTS (SELECT 1 FROM batch_member_receipts r "
         "WHERE r.run_id=a.run_id AND r.attempt_id=a.attempt_id)), "
         "sum(a.input_tokens),sum(a.output_tokens),"
-        "sum(a.cache_read_tokens),sum(a.cache_write_tokens) "
+        "sum(a.cache_read_tokens),sum(a.cache_write_tokens), "
+        "sum(EXISTS (SELECT 1 FROM batch_member_receipts r "
+        "WHERE r.run_id=a.run_id AND r.attempt_id=a.attempt_id "
+        "AND (json_extract(r.record_json,'$.kind')<>'response' OR EXISTS ("
+        "SELECT 1 FROM attempt_tasks t JOIN results s ON s.run_id=t.run_id "
+        "AND s.attempt_id=t.attempt_id AND s.task_id=t.task_id WHERE t.run_id=a.run_id "
+        "AND t.attempt_id=a.attempt_id AND s.status<>'complete')))), "
+        "sum((a.input_tokens IS NULL OR a.output_tokens IS NULL) AND EXISTS ("
+        "SELECT 1 FROM batch_members m JOIN submissions s ON s.run_id=m.run_id AND s.batch_uid=m.batch_uid "
+        "WHERE m.run_id=a.run_id AND m.attempt_id=a.attempt_id AND s.certainty IN ('accepted','unknown'))) "
         "FROM attempts a WHERE a.run_id=? AND a.authorization_id=?",
         (status.run_id, operation_id),
     ).fetchone()
@@ -147,6 +182,31 @@ def retry_disposition(
         "WHERE a.run_id=? AND a.authorization_id=? AND r.status='complete'",
         (status.run_id, operation_id),
     ).fetchone()[0]
+    states = [partition_disposition(repository, shard) for shard in partitions]
+    accepted = sum(
+        p.members for p in states if p.state in ("accepted", "settled", "failed")
+    )
+    uncertain = sum(p.members for p in states if p.state == "uncertain")
+    cache_usage = None
+    bound = reused = unused = 0
+    if partitions and isinstance(partitions[0].context, GeminiStudyExecutionContextV1):
+        from judgmentllm.execution._managed_gemini_cache import retry_cache_bindings
+        from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
+
+        manifest = _load_manifest(repository, status.run_id, unsealed=False)
+        if (
+            isinstance(manifest, ExecutableRunManifestV20)
+            and manifest.execution.cache_policy == "explicit"
+        ):
+            cache_usage = gemini_cache_usage(
+                repository,
+                status.run_id,
+                retry_partitions=tuple(shard.shard_id for shard in partitions),
+            )
+            bound, reused, unused = retry_cache_bindings(
+                repository, manifest, partitions
+            )
+    failed_without_members = sum(p.members for p in states if p.state == "failed")
     outcome = BatchRetryOutcomeV1(
         operation_id=operation_id,
         original_bundle_id=bundle_id,
@@ -157,9 +217,20 @@ def retry_disposition(
         if settled
         else "pending",
         authorized_requests=counts[0],
-        settled_requests=counts[1] or 0,
+        settled_requests=(counts[1] or 0) + failed_without_members,
+        verified_member_receipts=counts[1] or 0,
         complete_scientific_units=science,
-        planned_partitions=partitions,
+        accepted_requests=accepted,
+        unsent_requests=max(0, counts[0] - accepted - uncertain),
+        failed_requests=(counts[6] or 0) + failed_without_members,
+        uncertain_requests=uncertain,
+        fenced_requests=sum(p.members for p in states if p.state == "fenced"),
+        unknown_usage_requests=counts[7] or 0,
+        planned_partitions=len(partitions),
+        cache_resources=cache_usage,
+        bound_cache_resources=bound,
+        reused_cache_resources=reused,
+        unused_cache_resources=unused,
         known_input_tokens=counts[2],
         known_output_tokens=counts[3],
         known_cache_read_tokens=counts[4],
@@ -173,16 +244,19 @@ class SavedSelection:
     operation_id: str
     bundle_id: str
     uids: tuple[str, ...] | None
-    shards: tuple[str, ...]
+    shards: tuple[BatchShardV1, ...]
     complete: bool
     automatic: bool
     concurrent_partitions: bool
+    create_proof_sha256: str | None = None
 
 
 def read_selection(
     repository: AuthorityRepository,
     manifest: SupportedSeal,
     operation_id: str,
+    *,
+    restore_uids: bool = True,
 ) -> SavedSelection | None:
     run = manifest.run_id
     if isinstance(manifest, ExecutableRunManifestV14):
@@ -193,10 +267,11 @@ def read_selection(
             operation_id,
             messages.command.bundle_id,
             messages.command.request_uids,
-            tuple(shard.shard_id for shard in messages.shards),
+            messages.shards,
             True,
             messages.command.automatic,
             messages.command.concurrent_partitions,
+            messages.command.create_proof_sha256,
         )
     responses = read_openai_plan(repository, run, operation_id)
     if responses is None:
@@ -205,7 +280,7 @@ def read_selection(
     complete = True
     if isinstance(responses, RegisteredRetryPreparation):
         complete = responses.complete
-        if responses.preparation.explicit_selection_sha256 is not None:
+        if restore_uids and responses.preparation.explicit_selection_sha256 is not None:
             uids = tuple(
                 sorted(
                     row.request_uid
@@ -220,39 +295,44 @@ def read_selection(
         operation_id,
         responses.command.bundle_id,
         uids,
-        tuple(job.shard.shard_id for job in retry_jobs(responses)),
+        tuple(job.shard for job in retry_jobs(responses)),
         complete,
         responses.command.automatic,
         responses.command.concurrent_partitions,
     )
 
 
-def _settled(
-    repository: AuthorityRepository, run_id: str, operation: SavedSelection
+def selection_settled(
+    repository: AuthorityRepository, operation: SavedSelection
 ) -> bool:
-    if not operation.complete:
-        return False
-    for shard_id in operation.shards:
-        if (
-            repository.connection.execute(
-                "SELECT 1 FROM submissions s JOIN batch_operations i "
-                "ON i.run_id=s.run_id AND i.instance_id=s.submission_id AND i.kind='create' "
-                "WHERE s.run_id=? AND s.batch_uid=? AND s.certainty='accepted' "
-                "AND (SELECT count(*) FROM batch_member_receipts m WHERE m.run_id=s.run_id "
-                "AND m.submission_id=s.submission_id)=(SELECT count(*) FROM batch_prepared_members m "
-                "WHERE m.run_id=s.run_id AND m.shard_id=s.batch_uid) "
-                "AND NOT EXISTS (SELECT 1 FROM batch_facts f WHERE f.run_id=s.run_id AND f.kind='conflict' "
-                "AND (f.entity_id=s.submission_id OR f.entity_id IN "
-                "(SELECT m.member_key FROM batch_prepared_members m WHERE m.run_id=s.run_id "
-                "AND m.shard_id=s.batch_uid))) AND NOT EXISTS "
-                "(SELECT 1 FROM authority_reservations r WHERE r.run_id=s.run_id "
-                "AND r.operation_id=s.submission_id AND r.remaining>0)",
-                (run_id, shard_id),
-            ).fetchone()
-            is None
-        ):
-            return False
-    return True
+    return operation.complete and all(
+        partition_disposition(repository, shard).closed for shard in operation.shards
+    )
+
+
+def read_active_selection(
+    repository: AuthorityRepository, manifest: SupportedSeal
+) -> SavedSelection | None:
+    run = manifest.run_id
+    active = None
+    for (operation_id,) in repository.connection.execute(
+        "SELECT operation_id FROM retry_operations WHERE run_id=? ORDER BY rowid",
+        (run,),
+    ):
+        selection = read_selection(
+            repository, manifest, operation_id, restore_uids=False
+        )
+        if selection is None:
+            raise IntegrityError(
+                "Active retry authorization lacks its saved selection."
+            )
+        if not selection_settled(repository, selection):
+            if active is not None:
+                raise IntegrityError(
+                    "Multiple live retry operations claim the same saved run."
+                )
+            active = operation_id
+    return read_selection(repository, manifest, active) if active is not None else None
 
 
 def _record_empty_selection(
@@ -290,7 +370,7 @@ def _record_empty_selection(
                         "validation",
                         "Use the new action to start a later disjoint retry selection.",
                     )
-                if prior is None or not _settled(repository, run_id, prior):
+                if prior is None or not selection_settled(repository, prior):
                     raise LifecycleError(
                         "validation", "Resume the active Batch retry selection."
                     )
@@ -346,11 +426,9 @@ def managed_responses_or_messages_retry(
     | AnthropicBatchRetrySelectionV1
 ):
     from judgmentllm.native_batch import (
-        collect_batch,
         get_batch_status,
         inspect_anthropic_batch_retry,
         inspect_openai_batch_retry,
-        resume_batch,
         retry_anthropic_batch,
         retry_openai_batch,
     )
@@ -404,12 +482,12 @@ def managed_responses_or_messages_retry(
                     prior_empty.operation_id,
                     prior_empty.original_bundle_id,
                     automatic=False,
-                    partitions=0,
+                    partitions=(),
                     settled=True,
                     empty=True,
                 )
             if saved is not None:
-                settled = _settled(repository, run_id, saved)
+                settled = selection_settled(repository, saved)
                 if action == "outcome" or settled:
                     return retry_disposition(
                         repository,
@@ -417,7 +495,7 @@ def managed_responses_or_messages_retry(
                         saved.operation_id,
                         saved.bundle_id,
                         automatic=saved.automatic,
-                        partitions=len(saved.shards),
+                        partitions=saved.shards,
                         settled=settled,
                     )
             if saved is None and action in ("resume", "outcome"):
@@ -438,12 +516,6 @@ def managed_responses_or_messages_retry(
                         "Use the new action to start a later disjoint retry selection.",
                     )
         audit = find_managed_original_audit(repository, manifest)
-    if saved is not None and saved.automatic and not inspect:
-        if wait_seconds is None:
-            return resume_batch(run_id, store=root)
-        return collect_batch(
-            run_id, store=root, wait=True, wait_seconds=wait_seconds, advance_waves=True
-        )
     if saved is None and audit is None:
         if inspect:
             return NativeRetryUnsettledV1(
@@ -498,6 +570,9 @@ def managed_responses_or_messages_retry(
                 wait_seconds=None,
             )
         return _dispatch_selection(
+            root,
+            manifest,
+            operation_id,
             action,
             lambda: retry_anthropic_batch(
                 run_id,
@@ -506,6 +581,11 @@ def managed_responses_or_messages_retry(
                 retry_id=operation_id,
                 request_uids=selected,
                 wait_seconds=wait_seconds,
+                expected_create_proof_sha256=saved.create_proof_sha256
+                if saved
+                else None,
+                _resume=saved is not None,
+                _automatic=saved.automatic if saved else False,
                 _concurrent_partitions=saved.concurrent_partitions
                 if saved is not None
                 else True,
@@ -534,6 +614,9 @@ def managed_responses_or_messages_retry(
             wait_seconds=None,
         )
     return _dispatch_selection(
+        root,
+        manifest,
+        operation_id,
         action,
         lambda: retry_openai_batch(
             run_id,
@@ -542,6 +625,8 @@ def managed_responses_or_messages_retry(
             retry_id=operation_id,
             request_uids=selected,
             wait_seconds=wait_seconds,
+            _resume=saved is not None,
+            _automatic=saved.automatic if saved else False,
             _concurrent_partitions=saved.concurrent_partitions
             if saved is not None
             else True,

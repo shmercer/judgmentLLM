@@ -691,6 +691,31 @@ def retry_shards(
             yield shard
 
 
+def managed_retry_ready(
+    repository: Repository, plan: GeminiRetryPlanV1, shards: Sequence[BatchShardV1]
+) -> bool:
+    plan_sha = bytes_digest(canonical_bytes(plan))
+    ready = latest(
+        repository,
+        plan.run_id,
+        "cursor",
+        RETRY_READY + plan_sha,
+        GeminiRetryReadyV1,
+        require_retained=True,
+    )
+    if ready is None:
+        return False
+    if (ready.plan_sha256, ready.jobs, ready.members) != (
+        plan_sha,
+        len(shards),
+        plan.member_count,
+    ) or sum(shard.member_count for shard in shards) != ready.members:
+        raise IntegrityError(
+            "Gemini retry readiness differs from its checked job directory"
+        )
+    return True
+
+
 def dispatch_shards(
     repository: Repository,
     manifest: ExecutableRunManifestV20 | ExecutableRunManifestV21,
@@ -707,23 +732,8 @@ def dispatch_shards(
         )
         if command is None:
             raise IntegrityError("Gemini retry has no durable authorization")
-        plan_sha = bytes_digest(canonical_bytes(command))
-        ready = latest(
-            repository,
-            manifest.run_id,
-            "cursor",
-            RETRY_READY + plan_sha,
-            GeminiRetryReadyV1,
-            require_retained=True,
-        )
         shards = tuple(retry_shards(repository, manifest, retry_id=retry_id))
-        if (
-            ready is None
-            or ready.plan_sha256 != plan_sha
-            or len(shards) != ready.jobs
-            or sum(shard.member_count for shard in shards) != ready.members
-            or ready.members != command.member_count
-        ):
+        if not managed_retry_ready(repository, command, shards):
             raise IntegrityError(
                 "Gemini retry has no complete authorized job directory"
             )

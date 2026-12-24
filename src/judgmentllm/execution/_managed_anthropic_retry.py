@@ -40,6 +40,7 @@ from judgmentllm.execution.native_batch import (
     InvocationBudget,
     members_for_manifest,
 )
+from judgmentllm.execution.native_retry_disposition import partition_disposition
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.authority_batch import (
     ManagedBatchApprovalV1,
@@ -126,16 +127,9 @@ async def drive_managed_anthropic_retry(
                 has_explicit=any(not saved.command.automatic for saved in plans),
             )
             for saved in plans:
-                previous_creates = _read_retry_creates(
-                    repository, saved, account, scope, adapter, seal
-                )
                 if any(
-                    create is None
-                    or create.receipt is None
-                    or not _predecessor_settled(repository, seal, shard, create.receipt)
-                    for shard, create in zip(
-                        saved.shards, previous_creates, strict=True
-                    )
+                    not partition_disposition(repository, shard).closed
+                    for shard in saved.shards
                 ):
                     raise LifecycleError(
                         "validation",
@@ -193,6 +187,12 @@ async def drive_managed_anthropic_retry(
     previous = None
     if plan is not None:
         for shard, create in zip(plan.shards, creates, strict=True):
+            if disjoint:
+                with owner.repository(read_only=True) as repository:
+                    disposition = partition_disposition(repository, shard)
+                if disposition.state == "fenced":
+                    index += 1
+                    continue
             if create is None:
                 break
             if create.receipt is None:
@@ -208,6 +208,7 @@ async def drive_managed_anthropic_retry(
             if (
                 action in ("poll", "collect", "resume", "wait")
                 or budget.advances_retry_jobs
+                or budget.resume_existing_retry
             ):
                 await collect_anthropic_original(
                     owner,
@@ -226,11 +227,19 @@ async def drive_managed_anthropic_retry(
         if command is None:
             return previous
         if index and not concurrent:
-            assert previous is not None
             with owner.repository(read_only=True) as repository:
-                if not _predecessor_settled(
-                    repository, seal, plan.shards[index - 1], previous
-                ):
+                predecessor = plan.shards[index - 1]
+                settled = (
+                    partition_disposition(repository, predecessor).closed
+                    if disjoint
+                    else (
+                        previous is not None
+                        and _predecessor_settled(
+                            repository, seal, predecessor, previous
+                        )
+                    )
+                )
+                if not settled:
                     return previous
     assert command is not None
 

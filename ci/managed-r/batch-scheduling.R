@@ -135,6 +135,22 @@ if (retry_case) {
       else submit_pairwise_batch(saved$reference, progress = FALSE)
       cut <- settle_retry_case(saved, 1L)
       saveRDS(cut, "original-cut.rds")
+    } else if (phase == "automatic-start") {
+      operation <- NULL
+      for (i in seq_len(3L)) {
+        collect(saved, advance = TRUE, seconds = 8)
+        operation <- retry(saved, action = "outcome")$data$retry_operation
+        if (!is.null(operation)) break
+      }
+      stopifnot(operation$origin == "automatic", operation$disposition == "pending",
+                operation$accepted_requests == 2L)
+      saveRDS(operation$operation_id, "automatic-operation.rds")
+    } else if (phase %in% c("automatic-resume", "automatic-outcome")) {
+      action <- if (phase == "automatic-resume") "resume" else "outcome"
+      operation <- retry(saved, action = action)$data$retry_operation
+      stopifnot(identical(operation$operation_id, readRDS("automatic-operation.rds")),
+                operation$origin == "automatic", operation$disposition == "settled",
+                operation$verified_member_receipts == 2L, operation$uncertain_requests == 0L)
     } else if (phase == "inspect") {
       first <- retry(saved, inspect = TRUE, page_size = 1L)
       stopifnot(first$automatic_retry, first$total$physical_requests == 3L,

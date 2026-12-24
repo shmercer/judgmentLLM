@@ -65,6 +65,7 @@ from judgmentllm.execution._openai_original_waves import (
 )
 from judgmentllm.execution.managed_batch_exports import export_managed_batch_audit
 from judgmentllm.execution.native_batch import Fault, InvocationBudget
+from judgmentllm.execution.native_retry_public import read_active_selection
 from judgmentllm.execution.openai_batch import (
     extend_result_prefix,
     result_prefix,
@@ -358,7 +359,11 @@ async def _drive_provider_capacity(
             pending = pending[1:]
     if budget.scheduled is not None:
         budget.scheduled.pending = bool(pending)
-    if action != "submit":
+    managed_retry = (
+        manifest.ordinary_partition is not None
+        and manifest.ordinary_partition.envelope_version == 3
+    )
+    if action != "submit" or managed_retry:
         originals: list[tuple[OpenAIBatchShardV1, BatchOperationReceiptV1]] = []
         for job in accepted_jobs:
             receipt = await collect_original(
@@ -376,27 +381,40 @@ async def _drive_provider_capacity(
             if receipt is not None:
                 originals.append((job.shard, receipt))
         if len(originals) == len(jobs):
-            automatic = None
-            if (
-                retry_command is None
-                and manifest.execution.automatic_retry
-                and (action == "resume" or budget.advances_original_waves)
-            ):
-                automatic = _automatic_retry_command(
-                    owner, manifest, budget, tuple(originals)
-                )
-            result = await drive_managed_openai_retry(
-                action,
-                owner,
-                budget,
-                adapter,
-                prepared,
-                manifest,
-                approval,
-                tuple(originals),
-                retry_command or automatic,
-                fault,
+            advancing_retry = managed_retry and (
+                action in ("submit", "resume") or budget.advances_original_waves
             )
+            saved = None
+            if retry_command is None and advancing_retry:
+                with owner.repository(read_only=True) as repository:
+                    active = read_active_selection(repository, manifest)
+                    if active is not None and not stopped(repository, owner.run_id):
+                        saved = OpenAIBatchRetryCommand(
+                            retry_id=active.operation_id,
+                            bundle_id=active.bundle_id,
+                            request_uids=active.uids,
+                            automatic=active.automatic,
+                            concurrent_partitions=active.concurrent_partitions,
+                        )
+                if saved is None and manifest.execution.automatic_retry:
+                    saved = _automatic_retry_command(
+                        owner, manifest, budget, tuple(originals)
+                    )
+            if action != "submit" or saved is not None:
+                result = await drive_managed_openai_retry(
+                    "resume" if saved is not None and action == "submit" else action,
+                    owner,
+                    budget,
+                    adapter,
+                    prepared,
+                    manifest,
+                    approval,
+                    tuple(originals),
+                    retry_command or saved,
+                    fault,
+                )
+            else:
+                result = None
             if retry_command is not None:
                 return result
     return accepted

@@ -82,6 +82,7 @@ from judgmentllm.execution.native_batch import (
     InvocationBudget,
     invoke_managed_batch_operation,
 )
+from judgmentllm.execution.native_retry_public import read_active_selection
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_batch import (
@@ -657,30 +658,47 @@ async def _drive_waves(
                 "validation",
                 "Collect and verify all original Anthropic Batch jobs before retrying",
             )
-        if candidate is None and action != "submit":
-            automatic = None
-            if (
-                retry_command is None
-                and partition.original_admission == "provider_capacity"
-                and manifest.execution.automatic_retry
-                and (action == "resume" or budget.advances_original_waves)
-            ):
-                automatic = _automatic_retry_command(
-                    owner, manifest, budget, seal, jobs, scope, account, adapter
-                )
-            child = await drive_managed_anthropic_retry(
-                action,
-                owner,
-                budget,
-                prepared,
-                manifest,
-                adapter,
-                scope,
-                account,
-                approval,
-                retry_command or automatic,
-                fault,
+        managed_retry = (
+            partition.envelope_version == 2
+            and partition.original_admission == "provider_capacity"
+        )
+        if candidate is None and (action != "submit" or managed_retry):
+            advancing_retry = managed_retry and (
+                action in ("submit", "resume") or budget.advances_original_waves
             )
+            saved = None
+            if retry_command is None and advancing_retry:
+                with owner.repository(read_only=True) as repository:
+                    active = read_active_selection(repository, manifest)
+                    if active is not None and not stopped(repository, run_id):
+                        saved = RetryCommand(
+                            retry_id=active.operation_id,
+                            bundle_id=active.bundle_id,
+                            request_uids=active.uids,
+                            create_proof_sha256=active.create_proof_sha256,
+                            automatic=active.automatic,
+                            concurrent_partitions=active.concurrent_partitions,
+                        )
+                if saved is None and manifest.execution.automatic_retry:
+                    saved = _automatic_retry_command(
+                        owner, manifest, budget, seal, jobs, scope, account, adapter
+                    )
+            if action != "submit" or saved is not None:
+                child = await drive_managed_anthropic_retry(
+                    "resume" if saved is not None and action == "submit" else action,
+                    owner,
+                    budget,
+                    prepared,
+                    manifest,
+                    adapter,
+                    scope,
+                    account,
+                    approval,
+                    retry_command or saved,
+                    fault,
+                )
+            else:
+                child = None
             if retry_command is not None:
                 return child
         if budget.scheduled is not None:

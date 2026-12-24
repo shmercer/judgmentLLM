@@ -68,12 +68,13 @@ def _case(
     automatic_retry: bool = False,
     count: int = 3,
     max_input_bytes: int = 65536,
+    capture: str | None = None,
 ) -> tuple[Service, ManagedCatalog, StoreSeal]:
     config = write_case(
         private_directory,
         count=count,
         pairwise=comparative,
-        capture="minimal" if comparative else "full",
+        capture=capture or ("minimal" if comparative else "full"),
     )
     values = json.loads(config.read_bytes())
     values["model"] = "gemini-3.5-flash-lite"
@@ -754,6 +755,151 @@ def test_installed_gemini_retry_holds_missing_create_acknowledgment(
         private_directory, *args, "--action=resume", credential=credential, expected=3
     )
     assert service.calls(2) == calls
+
+
+@pytest.mark.parametrize("comparative", [False, True])
+def test_installed_gemini_automatic_operation_resumes_with_original_origin(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, comparative: bool
+) -> None:
+    from test_gemini_cache_batch import installed_cli
+
+    service, catalog, kwargs = _case(
+        private_directory,
+        monkeypatch,
+        comparative,
+        provider_capacity=True,
+        max_requests=2,
+        automatic_retry=True,
+        capture="full",
+    )
+    service.set("shards", 3)
+    service.set("study_failure_count", 1, 0)
+    service.set("study_failure_code", 14, 0)
+    service.set("hold_job", False, 1)
+    service.set("hold_job", True, 2)
+    run = "001"
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        resume_batch(run, **kwargs)
+    assert service.calls(2).count("create") == 1
+    args = ("batch", "retry", "--store", str(catalog.root), "--run", run)
+    pending = installed_cli(private_directory, *args, "--action=outcome", expected=3)
+    operation = pending["data"]["retry_operation"]
+    assert operation["origin"] == "automatic" and operation["accepted_requests"] == 1
+    service.set("hold_job", False, 2)
+    finished = installed_cli(
+        private_directory,
+        *args,
+        "--action=resume",
+        credential=("GEMINI_API_KEY", CONFIGURED_KEY),
+    )
+    settled = finished["data"]["retry_operation"]
+    assert settled["operation_id"] == operation["operation_id"]
+    assert settled["origin"] == "automatic" and settled["verified_member_receipts"] == 1
+    assert settled["disposition"] == "settled" and settled["uncertain_requests"] == 0
+    after = service.calls(2)
+    assert after.count("create") == 1
+    assert (
+        installed_cli(private_directory, *args, "--action=outcome")["data"][
+            "retry_operation"
+        ]
+        == settled
+    )
+    assert service.calls(2) == after
+
+
+def test_gemini_terminal_retry_without_output_closes_the_operation(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.batch_models import BatchRunStatusV1
+
+    service, catalog, kwargs = _case(
+        private_directory,
+        monkeypatch,
+        False,
+        provider_capacity=True,
+        max_requests=2,
+    )
+    service.set("shards", 3)
+    service.set("study_failure_count", 1, 0)
+    service.set("hold_job", False, 1)
+    service.set("hold_job", True, 2)
+    run = "001"
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        resume_batch(run, **kwargs)
+        first = managed_batch_retry(run, store=catalog.root)
+        assert isinstance(first, BatchRunStatusV1) and first.retry_operation is not None
+        assert first.retry_operation.accepted_requests == 1
+        service.set("study_terminal_state", "BATCH_STATE_FAILED", 2)
+        service.set("hold_job", False, 2)
+        terminal = managed_batch_retry(run, store=catalog.root, action="resume")
+    assert (
+        isinstance(terminal, BatchRunStatusV1) and terminal.retry_operation is not None
+    )
+    final = terminal.retry_operation
+    assert final.operation_id == first.retry_operation.operation_id
+    assert (
+        final.disposition == "settled"
+        and final.failed_requests == final.settled_requests == 1
+    )
+    assert final.verified_member_receipts == 0 and final.unknown_usage_requests == 1
+    assert service.calls(2).count("create") == 1
+    assert "results" not in service.calls(2)
+
+
+def test_gemini_sticky_stop_fences_registered_unsent_retry(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.batch_models import BatchRunStatusV1
+    from judgmentllm.execution._batch_processing import ProcessingCapacityBusy
+    from judgmentllm.execution._managed_gemini_operations import ManagedGeminiOperations
+    from judgmentllm.native_batch import stop_batch
+
+    service, catalog, kwargs = _case(
+        private_directory,
+        monkeypatch,
+        False,
+        provider_capacity=True,
+        max_requests=2,
+    )
+    service.set("shards", 3)
+    service.set("study_failure_count", 1, 0)
+    service.set("hold_job", False, 1)
+    run = "001"
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        resume_batch(run, **kwargs)
+
+        async def capacity_busy(*args: object) -> None:
+            del args
+            raise ProcessingCapacityBusy("Synthetic request capacity is held.")
+
+        with monkeypatch.context() as limited:
+            limited.setattr(ManagedGeminiOperations, "submit", capacity_busy)
+            first = managed_batch_retry(run, store=catalog.root)
+        stop_batch(run, store=catalog.root)
+    assert isinstance(first, BatchRunStatusV1) and first.retry_operation is not None
+    assert (
+        first.retry_operation.disposition == "pending"
+        and first.retry_operation.unsent_requests == 1
+    )
+    assert service.calls(2) == []
+    final = managed_batch_retry(run, store=catalog.root, action="outcome")
+    assert isinstance(final, BatchRunStatusV1) and final.retry_operation is not None
+    assert final.retry_operation.operation_id == first.retry_operation.operation_id
+    assert final.retry_operation.disposition == "settled"
+    assert (
+        final.retry_operation.authorized_requests
+        == final.retry_operation.fenced_requests
+        == 1
+    )
+    assert (
+        final.retry_operation.uncertain_requests
+        == final.retry_operation.accepted_requests
+        == 0
+    )
+    assert service.calls(2) == []
 
 
 @pytest.mark.parametrize(

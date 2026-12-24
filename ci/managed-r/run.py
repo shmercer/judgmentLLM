@@ -257,6 +257,7 @@ def native_batch_retry_witness(
     env: dict[str, str],
     *,
     provider: str = "gemini",
+    automatic: bool = False,
 ) -> None:
     # Require inherited isolation even when this witness is run outside CI.
     for family in (socket.AF_INET, socket.AF_INET6):
@@ -268,7 +269,8 @@ def native_batch_retry_witness(
         except PermissionError:
             pass
 
-    work = scratch / f"native-batch-retry-{provider}"
+    mode = f"{provider}-automatic" if automatic else provider
+    work = scratch / f"native-batch-retry-{mode}"
     work.mkdir(mode=0o700)
     (work / "native-batch-retry").touch()
     (work / "scheduled-provider").write_text(provider + "\n", encoding="ascii")
@@ -289,6 +291,9 @@ def native_batch_retry_witness(
             "study_failure_count": 2,
         }.items():
             service.set(name, value)
+        if automatic:
+            service.set("study_failure_code", 14, 0)
+            service.set("hold_job", True, 1)
         key = {"GEMINI_API_KEY": "synthetic-gemini-developer-original"}
         create = "create"
         events = service.calls
@@ -339,6 +344,16 @@ def native_batch_retry_witness(
     phase("original", with_key=True)
     before_inspect = events()
     assert before_inspect.count(create) == 1
+    if automatic:
+        phase("automatic-start", with_key=True)
+        assert events().count(create) == 2
+        service.set("hold_job", False, 1)
+        phase("automatic-resume", with_key=True)
+        assert events().count(create) == 2
+        completed = events()
+        phase("automatic-outcome")
+        assert events() == completed
+        return
     phase("inspect")
     assert events() == before_inspect
     phase("retry", with_key=True)
@@ -971,6 +986,9 @@ def main() -> None:
             native_batch_retry_witness(
                 package, stage, source, scratch, rscript, env, provider=provider
             )
+        native_batch_retry_witness(
+            package, stage, source, scratch, rscript, env, automatic=True
+        )
     if "generative-original-live-v1" in capabilities:
         generative_witnesses(
             package,

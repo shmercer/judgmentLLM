@@ -2423,10 +2423,22 @@ eligible request. Repeating an accepted selection recovers its own operation.
 Use `new` for a later disjoint selection after the active operation settles.
 Inspection and outcome lookup work without provider credentials. The
 inspection envelope includes original scientific and physical denominators
-and a cursor for the next page.
+and a cursor for the next page. The first page checks the evidence and
+builds a private temporary index outside the run. Later pages reuse that
+snapshot. Open the first page again if the evidence changes or the
+temporary index expires.
 
-Ordinary resume and `batch collect --wait --advance-waves` can advance an
-opted-in run. Ordinary collection settles accepted jobs. An uncertain upload,
+Ordinary resume and `batch collect --wait --advance-waves` continue the
+active retry selection before looking for an opted-in automatic selection.
+`batch retry --action resume` continues the saved operation and its original
+explicit or automatic policy. Ordinary collection settles accepted jobs.
+The operation outcome reports accepted, unsent, uncertain, failed, and
+fenced requests. A terminal job without results retains its verified job
+disposition and reports zero member receipts when none were collected.
+Unreported usage and actual charges remain unknown. Gemini reports cache
+generations created for the operation separately from shared resources it
+reused, including confirmed resources without a File upload binding.
+An uncertain upload,
 cache create or Batch create holds its original operation for reconciliation.
 Keep the original credential for any remote continuation. When Gemini cache
 is enabled, the retry must use the original sealed prefix and a verified

@@ -411,7 +411,10 @@ def iter_original_gemini_caches(
 
 
 def gemini_cache_usage(
-    repository: Repository, run_id: str
+    repository: Repository,
+    run_id: str,
+    *,
+    retry_partitions: tuple[str, ...] | None = None,
 ) -> GeminiCacheUsageV1 | None:
     """Aggregate each confirmed named resource once, including prior generations."""
     creates = unresolved = rejected = unsent = reported = prefix_tokens = storage = 0
@@ -420,6 +423,11 @@ def gemini_cache_usage(
     for intent, receipt, was_rejected in iter_original_gemini_caches(
         repository, run_id
     ):
+        if (
+            retry_partitions is not None
+            and intent.batch_retry_partition not in retry_partitions
+        ):
+            continue
         creates += 1
         if receipt is None:
             if was_rejected:
