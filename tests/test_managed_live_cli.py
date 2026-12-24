@@ -16,6 +16,7 @@ from test_managed_live_preparation import home_store as home_store
 from test_openai_lifecycle import production_spec
 
 from judgmentllm.config import RunSpecV3
+from judgmentllm.persistence.hashing import bytes_digest
 
 
 def case_console(
@@ -91,7 +92,23 @@ def test_managed_live_console_saved_retry_and_result_views(
     spec = production_spec(inputs, pairwise=comparative, explanations=False)
     run, config, ledger = case_console(home_store, spec)
     prepared = run("runs", "prepare", "--config", str(config))["data"]
-    assert prepared["generative_run"]["managed_live_retry"] is True
+    reference = prepared["generative_run"]
+    assert reference["managed_live_retry"] is True
+    identity = ("--pair-uid", "pair-0001") if comparative else ("--item-id", "001")
+    seal = reference["source_manifest_sha256"]
+    preview = run("runs", "preview", *identity, "--expected-seal", seal)["data"]
+    assert preview["availability"] == "exact"
+    assert preview["preparation_run_id"] == "fixture"
+    (initial_request,) = preview["requests"]
+    assert (
+        bytes_digest(initial_request["prompt_text"].encode())
+        == initial_request["prompt"]["sha256"]
+    )
+    bad_preview = run(
+        "runs", "preview", *identity, "--expected-seal", "0" * 64, codes=(2,)
+    )
+    assert bad_preview["error"]["category"] == "validation"
+    assert run("runs", "status")["data"]["generative_run"] == reference
     assert not ledger.exists()
     run("runs", "start", "--max-new-requests", "1", provider=True, codes=(0, 3))
     before = run("results", "provenance", "--view", "original")["data"]["manifest"]
@@ -121,6 +138,10 @@ def test_managed_live_console_saved_retry_and_result_views(
         json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()
     ]
     assert len(records) == 2 and records[0] == records[1]
+    assert (
+        bytes_digest(records[0]["body"].encode())
+        == initial_request["payload"]["sha256"]
+    )
     after = run("results", "provenance", "--view", "original")["data"]["manifest"]
     combined = run("results", "provenance", "--view", "cumulative")["data"]["manifest"]
     for field in ("files", "result_high_water_mark", "usage_high_water_mark"):
