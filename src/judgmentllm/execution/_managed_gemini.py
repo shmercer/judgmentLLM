@@ -27,7 +27,11 @@ from judgmentllm.execution._batch_processing import (
 from judgmentllm.execution._gemini_batch_retry_evidence import (
     inspect_terminal_candidates,
 )
-from judgmentllm.execution._gemini_study_release import RELEASE
+from judgmentllm.execution._gemini_study_release import (
+    RELEASE,
+    managed_job_settlement,
+    managed_original_settlements,
+)
 from judgmentllm.execution._gemini_study_retry import (
     RETRY_PLAN,
     GeminiRetryPlanV1,
@@ -283,44 +287,6 @@ async def run_managed_gemini(
             await budget.close_reader(adapter)
 
 
-def _retry_released(
-    ops: ManagedGeminiOperations, receipt: GeminiBatchCreateReceiptV1
-) -> bool:
-    owner, job = ops.owner, receipt.instance_id
-    with owner.repository(read_only=True) as repository:
-        release = latest(
-            repository,
-            owner.run_id,
-            "cursor",
-            RELEASE + job,
-            BatchCursorV1,
-            require_retained=True,
-        )
-        if release is not None:
-            if (
-                not release.exhausted
-                or release.submission_id != job
-                or release.position != receipt.member_count
-            ):
-                raise IntegrityError(
-                    "Gemini retry settlement does not match the accepted job"
-                )
-            return True
-        status = latest(
-            repository,
-            owner.run_id,
-            "status",
-            job,
-            GeminiStudyBatchJobV1,
-            require_retained=True,
-        )
-    return (
-        status is not None
-        and status.state in ("failed", "cancelled")
-        and status.output_file is None
-    )
-
-
 async def _collect_retry_jobs(
     action: str,
     ops: ManagedGeminiOperations,
@@ -365,7 +331,6 @@ async def _drive_retry(
     retry_id, bundle_id, selected = command
     with owner.repository(read_only=True) as repository:
         is_stopped = stopped(repository, run_id)
-        originals = tuple(iter_verified_gemini_study_shards(repository, manifest))
         plans = tuple(
             GeminiRetryPlanV1.model_validate_json(raw)
             for (raw,) in repository.connection.execute(
@@ -405,13 +370,6 @@ async def _drive_retry(
             "validation",
             "Use the new action to start a later disjoint retry selection.",
         )
-    for original in originals:
-        budget.read_ready()
-        _, receipt, _ = ops.original(original)
-        if receipt is None or not _retry_released(ops, receipt):
-            raise LifecycleError(
-                "validation", "Gemini Batch retry requires settled original jobs"
-            )
     for plan in plans:
         if plan.retry_id == retry_id:
             continue
@@ -433,7 +391,7 @@ async def _drive_retry(
             selected,
             existing_retry=retry_id,
             essay_scope=essay_scope,
-            require_all_sources=existing is None and selected is None,
+            require_original_settlement=existing is None,
         )
         if essay_scope:
             selected = (
@@ -476,7 +434,11 @@ async def _drive_retry(
             continue
         uploaded, receipt, uncertain = ops.original(shard)
         uncertain |= disposition.state == "uncertain" and receipt is None
-        released = receipt is not None and _retry_released(ops, receipt)
+        with owner.repository(read_only=True) as repository:
+            released = (
+                receipt is not None
+                and managed_job_settlement(repository, run_id, receipt) is not None
+            )
         if receipt is not None and not released and action in ("resume", "wait"):
             collected = await _collect_job(
                 action, ops, prepared, shard, receipt, repeat_polls=scheduled is None
@@ -575,10 +537,10 @@ async def _advance_managed_retry(
         return None
     budget.read_ready()
     with owner.repository(read_only=True) as repository:
-        originals = tuple(iter_verified_gemini_study_shards(repository, manifest))
-    for original in originals:
-        _, receipt, _ = ops.original(original)
-        if receipt is None or not _retry_released(ops, receipt):
+        if (
+            len(managed_original_settlements(repository, manifest))
+            != manifest.batch_shard_count
+        ):
             return None
     inspected = inspect_terminal_candidates(run, owner.root, None, None)
     selected = tuple(

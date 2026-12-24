@@ -155,7 +155,7 @@ def inspect_terminal_candidates(
     existing_retry: str | None = None,
     visit: Callable[[Repository, GeminiBatchRetryCandidateV1], None] | None = None,
     essay_scope: bool = False,
-    require_all_sources: bool = False,
+    require_original_settlement: bool = False,
 ) -> GeminiBatchRetryInspectionV1:
     from judgmentllm._lifecycle_store import status_repository
     from judgmentllm.batch_models import (
@@ -168,6 +168,7 @@ def inspect_terminal_candidates(
         GeminiStudyCursorV1,
         GeminiStudyMediaV1,
     )
+    from judgmentllm.execution._gemini_study_release import managed_original_settlements
     from judgmentllm.execution._vertex_batch_results import SOURCE as VERTEX_SOURCE
     from judgmentllm.execution.batch_exports import (
         BatchAuditReportV5,
@@ -183,7 +184,6 @@ def inspect_terminal_candidates(
     )
     from judgmentllm.execution.native_batch import members_for_manifest
     from judgmentllm.execution.native_retry_disposition import original_source_disputed
-    from judgmentllm.gemini_batch_models import GeminiStudyBatchJobV1
     from judgmentllm.persistence.artifacts import ArtifactStore
     from judgmentllm.persistence.authority import directory_uses_authority
     from judgmentllm.persistence.authority_repository import AuthorityRepository
@@ -222,6 +222,7 @@ def inspect_terminal_candidates(
     dispositions: dict[str, bool] = {}
     selected_candidates: set[str] = set()
     settled_sources = 0
+    require_all_sources = require_original_settlement and request_uids is None
     reader = (
         status_repository(root)
         if managed
@@ -263,6 +264,23 @@ def inspect_terminal_candidates(
             cut = report.manifest.cut
             bundle_id = report.manifest.bundle_id
 
+        # Previously registered selectors retain their original named evidence.
+        check_settlement = dispatch_qualified and (
+            require_original_settlement or existing_retry is None
+        )
+        original_settlements = {}
+        if check_settlement and isinstance(manifest, ExecutableRunManifestV20):
+            original_settlements = managed_original_settlements(
+                repository, manifest, cut
+            )
+            if (
+                require_original_settlement
+                and len(original_settlements) != manifest.batch_shard_count
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Collect and verify the original Gemini Batch sources.",
+                )
         for shard in iter_verified_gemini_study_shards(repository, manifest):
             submission = repository.connection.execute(
                 "SELECT s.submission_id FROM submissions s JOIN events e "
@@ -288,32 +306,32 @@ def inspect_terminal_candidates(
                     repository, store, run_id, cut.fact_high_water_mark, kind, entity
                 )
 
-            if ready is None:
-                if (
-                    require_all_sources
-                    and repository.connection.execute(
-                        "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='status' AND entity_id=? "
-                        "AND fact_seq<=? LIMIT 1",
-                        (run_id, identifier, cut.fact_high_water_mark),
-                    ).fetchone()
+            if check_settlement and shard.shard_id not in original_settlements:
+                continue
+            if original_settlements.get(shard.shard_id) == "no_output":
+                if not original_source_disputed(
+                    repository, run_id, shard.shard_id, identifier
                 ):
-                    status = GeminiStudyBatchJobV1.model_validate_json(
-                        fact_at("status", identifier)
-                    )
-                    create = operation_receipt_model(
-                        manifest.batch_context, "create"
-                    ).model_validate_json(fact_at("operation", identifier))
-                    if (
-                        status.state in ("failed", "cancelled")
-                        and status.output_file is None
-                        and create.outcome == "accepted"
-                        and (status.submission_id, status.remote_id)
-                        == (create.instance_id, create.remote_id)
-                        and not original_source_disputed(
-                            repository, run_id, shard.shard_id, identifier
+                    settled_sources += 1
+                    if essay_scope:
+                        members = tuple(
+                            members_for_manifest(repository, run_id, shard.shard_id)
                         )
-                    ):
-                        settled_sources += 1
+                        if (
+                            len(members) != shard.member_count
+                            or shard_membership_digest(manifest, members)
+                            != shard.membership_sha256
+                        ):
+                            raise IntegrityError(
+                                "Gemini terminal absence differs from its original membership"
+                            )
+                        dispositions.update(
+                            (member.request_uid, False)
+                            for member in members
+                            if member.request_uid in selected
+                        )
+                continue
+            if ready is None:
                 continue
 
             terminal = fact_at("status", identifier)

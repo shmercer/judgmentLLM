@@ -84,14 +84,27 @@ def find_managed_original_audit(
     """Find a retained original-only cut without inspecting mutable projections."""
     if not isinstance(manifest, NativeBatchManifest):
         return None
+    from judgmentllm.execution._gemini_study_release import managed_original_settlements
+
+    def settled(audit: BatchAuditManifestV1) -> bool:
+        if (
+            isinstance(manifest, ExecutableRunManifestV20)
+            and manifest.native_batch_retry_version == 1
+        ):
+            return (
+                len(managed_original_settlements(reader, manifest, audit.cut))
+                == manifest.batch_shard_count
+            )
+        return audit.cut.member_receipt_count == manifest.batch_member_count
+
     original_cuts = (
         audit
         for audit in _managed_audits(reader, manifest)
-        if audit.cut.member_receipt_count == manifest.batch_member_count
-        and any(
+        if any(
             file.name == "jobs.jsonl" and file.rows == manifest.batch_shard_count
             for file in audit.files
         )
+        and settled(audit)
     )
     if not newest:
         return next(original_cuts, None)

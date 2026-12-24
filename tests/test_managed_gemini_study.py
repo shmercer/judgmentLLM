@@ -1486,3 +1486,121 @@ def test_managed_gemini_retry_crosses_original_partition_boundary(
         assert not status.batch.recovery_required
         cumulative = export_batch_provenance("001", store=catalog.root)
         assert cumulative.manifest.cut.member_receipt_count == 2 * (ceiling + 1)
+
+
+@pytest.mark.parametrize("terminal", ["FAILED", "CANCELLED", "EXPIRED"])
+@pytest.mark.parametrize("essay_scope", [False, True], ids=["all-eligible", "essay"])
+def test_gemini_ordinary_retry_preserves_terminal_original_missingness(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    terminal: str,
+    essay_scope: bool,
+) -> None:
+    from judgmentllm.execution._gemini_batch_retry_evidence import (
+        GeminiBatchRetryInspectionV1,
+    )
+    from judgmentllm.execution.managed_batch_exports import (
+        read_scoped_managed_batch_audit,
+    )
+
+    service, catalog, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True, max_requests=2
+    )
+    service.set("shards", 3)
+    service.set("study_failure_count", 1, 0)
+    run = "001"
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        resume_batch(run, **kwargs)
+        pending = managed_batch_retry(run, store=catalog.root, inspect=True)
+        assert isinstance(pending, GeminiBatchRetryInspectionV1)
+        (candidate,) = pending.candidates
+        with authority_repository(catalog, read_only=True) as repository:
+            (essay_id,) = {
+                repository.get_task(run, task).item_id
+                for task in repository.request_task_ids(run, candidate.request_uid)
+            }
+            ((missing_essay,),) = repository.connection.execute(
+                "SELECT DISTINCT t.item_id FROM batch_preparations p "
+                "JOIN batch_prepared_members m ON m.run_id=p.run_id AND m.shard_id=p.shard_id "
+                "JOIN attempt_tasks a ON a.run_id=m.run_id AND a.attempt_id=m.attempt_id "
+                "JOIN tasks t ON t.run_id=a.run_id AND t.task_id=a.task_id "
+                "WHERE p.run_id=? AND p.ordinal=1",
+                (run,),
+            ).fetchall()
+        assert (
+            essay_id is not None
+            and missing_essay is not None
+            and essay_id != missing_essay
+        )
+        selectors = ({"item_ids": (essay_id, missing_essay)}, {})
+        calls = service.calls()
+        assert calls.count("create") == 2
+        for selector in selectors:
+            with pytest.raises(LifecycleError, match="Collect and verify.*original"):
+                managed_batch_retry(run, store=catalog.root, **selector)
+
+        service.set("study_terminal_state", "BATCH_STATE_" + terminal, 1)
+        service.set("hold_job", False, 1)
+        # The provider fixture has changed, while the accepted original still has
+        # no terminal evidence in the store.
+        for selector in selectors:
+            with pytest.raises(LifecycleError, match="Collect and verify.*original"):
+                managed_batch_retry(run, store=catalog.root, **selector)
+        assert service.calls() == calls
+        with authority_repository(catalog, read_only=True) as repository:
+            assert not repository.connection.execute(
+                "SELECT 1 FROM retry_operations WHERE run_id=?", (run,)
+            ).fetchone()
+
+        collected = resume_batch(run, **kwargs)
+        assert collected.batch.missing_members == 1
+        inspected = managed_batch_retry(run, store=catalog.root, inspect=True)
+        assert isinstance(inspected, GeminiBatchRetryInspectionV1)
+        assert inspected.candidates == (candidate,)
+
+        with authority_repository(catalog, read_only=True) as repository:
+            before = tuple(repository.iter_results(run))
+        selector = selectors[0 if essay_scope else 1]
+        accepted = managed_batch_retry(run, store=catalog.root, **selector)
+        assert isinstance(accepted, BatchRunStatusV1)
+        assert accepted.retry_operation is not None
+        operation = accepted.retry_operation
+        assert operation.authorized_requests == operation.accepted_requests == 1
+        # Retain the accepted terminal original through the ordinary public cut.
+        original = read_scoped_managed_batch_audit(
+            run, catalog.root, original=True
+        ).manifest
+        assert original.cut.member_receipt_count == 2
+        assert (
+            next(file.rows for file in original.files if file.name == "members.jsonl")
+            == 3
+        )
+        assert operation.original_bundle_id == original.bundle_id
+        assert service.calls(1).count("create") == 1
+        assert service.calls(2).count("create") == 1
+        finished = resume_batch(run, **kwargs)
+        assert finished.batch.missing_members == 1
+        calls = service.calls()
+        monkeypatch.delenv("GEMINI_API_KEY")
+        repeated = managed_batch_retry(run, store=catalog.root, **selector)
+        assert isinstance(repeated, BatchRunStatusV1)
+        assert repeated.retry_operation is not None
+        assert repeated.retry_operation.disposition == "settled"
+        assert repeated.retry_operation.operation_id == operation.operation_id
+        assert service.calls() == calls and calls.count("create") == 3
+
+    assert (
+        read_scoped_managed_batch_audit(run, catalog.root, original=True).manifest
+        == original
+    )
+    cumulative = read_scoped_managed_batch_audit(
+        run, catalog.root, original=False
+    ).manifest
+    assert cumulative.cut.member_receipt_count == 3
+    with authority_repository(catalog, read_only=True) as repository:
+        after = tuple(repository.iter_results(run))
+    assert all(result in after for result in before)
+    assert {row.request_uid for row in after if row not in before} == {
+        candidate.request_uid
+    }

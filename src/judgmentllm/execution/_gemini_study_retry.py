@@ -723,6 +723,7 @@ def gemini_retry_batch_detail(
     detail: BatchDetailV1,
 ) -> BatchDetailV1:
     """Keep missing-result counts distinct from recoverable collection work."""
+    from judgmentllm.execution._gemini_study_release import managed_original_settlements
     from judgmentllm.execution.native_retry_disposition import partition_disposition
 
     run = manifest.run_id
@@ -740,6 +741,16 @@ def gemini_retry_batch_detail(
                 "AND NOT EXISTS (SELECT 1 FROM results r WHERE r.run_id=m.run_id AND r.attempt_id=m.attempt_id)",
                 (run, shard.shard_id),
             ).fetchone()[0]
+    if detail.missing_members > closed_missing:
+        for shard_id, settlement in managed_original_settlements(
+            repository, manifest
+        ).items():
+            if settlement == "no_output":
+                closed_missing += repository.connection.execute(
+                    "SELECT count(*) FROM batch_prepared_members m WHERE m.run_id=? AND m.shard_id=? "
+                    "AND NOT EXISTS (SELECT 1 FROM results r WHERE r.run_id=m.run_id AND r.attempt_id=m.attempt_id)",
+                    (run, shard_id),
+                ).fetchone()[0]
     active = managed_retry_plan(repository, run)
     if active is not None and not pending:
         shards = tuple(retry_shards(repository, manifest, retry_id=active.retry_id))

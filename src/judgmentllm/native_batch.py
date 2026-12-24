@@ -940,6 +940,7 @@ def managed_batch_retry(
     from judgmentllm.execution._gemini_batch_retry_evidence import (
         inspect_terminal_candidates,
     )
+    from judgmentllm.execution._gemini_study_release import managed_original_settlements
     from judgmentllm.execution._gemini_study_retry import (
         managed_retry_plan,
         managed_retry_ready,
@@ -1079,12 +1080,16 @@ def managed_batch_retry(
                     empty=plan.member_count == 0,
                 )
         if plan is None and original_cut is None:
-            original_status = get_batch_status(run_id, store=root)
-            if original_status.batch.recovery_required:
-                raise LifecycleError(
-                    "validation",
-                    "Collect and verify the original Batch results before retrying.",
-                )
+            assert isinstance(manifest, ExecutableRunManifestV20)
+            with status_repository(root) as repository:
+                if (
+                    len(managed_original_settlements(repository, manifest))
+                    != manifest.batch_shard_count
+                ):
+                    raise LifecycleError(
+                        "validation",
+                        "Collect and verify the original Gemini Batch sources.",
+                    )
         bundle_id = (
             plan.bundle_id
             if plan is not None
