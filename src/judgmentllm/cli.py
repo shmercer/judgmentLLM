@@ -1197,7 +1197,7 @@ def runs_retry_decisions(
     ] = None,
     page_size: Annotated[int, typer.Option(min=1, max=4096)] = 256,
     cursor: Annotated[str | None, typer.Option()] = None,
-    deadline_seconds: Annotated[float | None, typer.Option(min=0.001)] = None,
+    deadline_seconds: Annotated[float | None, typer.Option(min=0.0)] = None,
 ) -> None:
     """Inspect native eligibility or advance a saved synthetic Decisions retry."""
     if operation_id is None or action is not None or inspect:

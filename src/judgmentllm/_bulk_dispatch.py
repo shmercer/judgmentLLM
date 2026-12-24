@@ -57,15 +57,17 @@ def presenting(permit: BulkPermit) -> Generator[None]:
             permit.owner.retire(permit)
 
 
-_managed_forward: ContextVar[Callable[[str], None] | None] = ContextVar(
+_managed_forward: ContextVar[tuple[Callable[[str], None], bool] | None] = ContextVar(
     "managed_scoring_permit", default=None
 )
 
 
 @contextmanager
-def presenting_managed_scoring(consume: Callable[[str], None]) -> Generator[None]:
+def presenting_managed_scoring(
+    consume: Callable[[str], None], *, at_send: bool = False
+) -> Generator[None]:
     """Carry an owned, one-use managed permit to the SDK forwarding boundary."""
-    token = _managed_forward.set(consume)
+    token = _managed_forward.set((consume, at_send))
     try:
         yield
     finally:
@@ -75,11 +77,14 @@ def presenting_managed_scoring(consume: Callable[[str], None]) -> Generator[None
 @contextmanager
 def scoring_forward(prepared: PreparedRequest, submission_id: str) -> Generator[None]:
     """Wrap the delegated send and its response stream, including cancellation."""
-    consume = _managed_forward.get()
-    if consume is not None:
+    managed = _managed_forward.get()
+    consume, at_send = managed if managed is not None else (None, False)
+    if consume is not None and not at_send:
         consume(submission_id)
     permit = _permit.get()
     if not prepared.bulk_live and permit is None:
+        if consume is not None and at_send:
+            consume(submission_id)
         yield
         return
     if not prepared.bulk_live or permit is None:
@@ -104,6 +109,8 @@ def scoring_forward(prepared: PreparedRequest, submission_id: str) -> Generator[
         owner.peak_in_flight = max(owner.peak_in_flight, owner.in_flight)
         owner.report_transport()
     try:
+        if consume is not None and at_send:
+            consume(submission_id)
         yield
     finally:
         owner.end_send(permit)

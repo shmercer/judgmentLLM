@@ -181,10 +181,16 @@ selects nothing. Identical selections recover their registered operation.
 Use `--action new` for a different later disjoint selection. Use
 `--action resume` to advance the saved operation, or `--action outcome` to read
 it locally. An optional `--operation-id` on outcome opens an earlier operation.
+`--deadline-seconds` limits inspection, outcome reads and retry execution.
+If the deadline expires after registration and before forwarding, resume the
+saved selection. Outcome reports work held at that boundary as
+`registered_unsent`.
 
 The first nonempty selection pins the pre-retry cut. Publish that cut and the
 current cumulative cut into separate destinations. Both publications use the
 existing verified Decisions handoff and can be reopened without dispatch.
+New managed runs record retry readiness privately alongside the sealed
+preparation. The detached source seal keeps the V5 reader format.
 
 ```bash
 judgmentllm results publish-decisions --store active --run study \
@@ -192,6 +198,15 @@ judgmentllm results publish-decisions --store active --run study \
 judgmentllm results publish-decisions --store active --run study \
   --scope cumulative --destination cumulative-results --json
 ```
+
+A settled nonempty operation supplies `operation.result_reference` and
+`operation.usage_reference`. Both name the same immutable cut and provide
+the SHA-256 of their respective result or physical usage companion. The cut
+includes originals and retry rows through that operation. Later disjoint
+operations have their own cuts. To reopen this exact outcome, pass either
+reference's `cut_id` to `results publish-decisions --cut-id`, then use
+`results read-decisions --kind results` or `--kind physical` with the returned
+handoff digest.
 
 ### Historical synthetic selections
 

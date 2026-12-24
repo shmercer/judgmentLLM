@@ -10,9 +10,19 @@ from shutil import copyfileobj
 from tempfile import TemporaryFile
 from typing import Literal
 
-from judgmentllm._bulk_dispatch import BulkDispatch, BulkQuotaDeferred, presenting
+from judgmentllm._bulk_dispatch import (
+    BulkDispatch,
+    BulkQuotaDeferred,
+    presenting,
+    presenting_managed_scoring,
+)
 from judgmentllm.config import RunSpecification, RunSpecV4
 from judgmentllm.decisions.interpretation import interpret_decisions, outcome_vector
+from judgmentllm.decisions.managed_cuts import (
+    bind_decisions_operation_cut,
+    decisions_operation_cut,
+    freeze_decisions_cut,
+)
 from judgmentllm.decisions.records import (
     DECISIONS_RESPONSE_MAX_BYTES,
     GeminiDecisionsContextV1,
@@ -73,6 +83,9 @@ from judgmentllm.persistence.decisions_account import (
     recording_decisions_account,
     recording_native_decisions_account,
     register_account_proof,
+)
+from judgmentllm.persistence.decisions_retry_authority import (
+    has_decisions_retry_authority,
 )
 from judgmentllm.persistence.evidence import (
     AuthorizationCommitment,
@@ -314,6 +327,7 @@ async def execute_managed_decisions(
     retry_action: Literal["retry", "new", "resume"] | None = None,
     retry_selection: Iterable[LiveResearchID] | None = None,
     original_cut_id: str | None = None,
+    check_budget: Callable[[], None] | None = None,
 ) -> LiveRetryOperation | None:
     """Schedule originals or advance one saved synthetic Decisions selection."""
     if not isinstance(adapter, _LiveDecisions | MockDecisionsAdapter):
@@ -404,6 +418,9 @@ async def execute_managed_decisions(
                     execution_spec.execution.bulk_limits,
                     prior_debits=prior_debits,
                 )
+        # If a process stopped after committing its last response, close that
+        # outcome before a later original or disjoint operation can add rows.
+        _finish_decisions_retry_cut(executor, check_budget)
         operation = None
         if retry_action is not None:
             if retry_action == "resume":
@@ -417,9 +434,12 @@ async def execute_managed_decisions(
                     verify_credential=lambda _: None,
                     decisions=True,
                     decisions_original_cut=original_cut_id,
+                    check_budget=check_budget,
                 )
             if operation is None:
                 return None
+            if check_budget is not None:
+                check_budget()
             with executor.repository(read_only=True) as repository:
                 if not live_operation_open(repository, run_id, operation):
                     return operation
@@ -444,7 +464,23 @@ async def execute_managed_decisions(
                 if operation is not None and member is not None
                 else None
             )
-            submission = claim_managed_decisions_work(
+            if check_budget is not None:
+                check_budget()
+            interrupted = None
+            if retry is not None:
+                with executor.repository(read_only=True) as repository:
+                    current = repository.get_submission_for_attempt(
+                        run_id, work.attempt_id
+                    )
+                    if (
+                        current is not None
+                        and repository.has_local_interruption(
+                            run_id, current.submission_id, state=current.state
+                        )
+                        and current.state == "submitting"
+                    ):
+                        interrupted = current
+            submission = interrupted or claim_managed_decisions_work(
                 executor,
                 adapter,
                 execution_spec,
@@ -469,6 +505,7 @@ async def execute_managed_decisions(
                         preparation_seal=expected_seal,
                         bulk=bulk,
                         retry=retry,
+                        check_budget=check_budget,
                     )
                     if isinstance(adapter, MockDecisionsAdapter):
                         response = await recover_managed_decisions_response(
@@ -570,7 +607,13 @@ async def execute_managed_decisions(
         else:
             assert isinstance(adapter, MockDecisionsAdapter)
             await _advance_decisions_selection(
-                executor, prepared, execution_spec, adapter, operation, forward
+                executor,
+                prepared,
+                execution_spec,
+                adapter,
+                operation,
+                forward,
+                check_budget,
             )
 
         with executor.repository() as repository:
@@ -584,7 +627,43 @@ async def execute_managed_decisions(
             )
             with repository.execution_transaction(run_id, executor.owner.token):
                 repository.transition("run", run_id, run_id, state)
+        if operation is not None:
+            _finish_decisions_retry_cut(executor, check_budget)
         return operation
+
+
+def _finish_decisions_retry_cut(
+    executor: ManagedExecutor, check_budget: Callable[[], None] | None
+) -> None:
+    run_id = executor.run_id
+    with executor.repository(read_only=True) as repository:
+        operation = latest_live_operation(repository, run_id)
+        if (
+            operation is None
+            or not operation.physical_count
+            or live_operation_open(repository, run_id, operation)
+            or decisions_operation_cut(
+                repository, run_id, operation.operation_id, operation.selector_sha256
+            )
+            is not None
+        ):
+            return
+    if check_budget is not None:
+        check_budget()
+    frozen = freeze_decisions_cut(
+        ManagedCatalog(executor.root, wait_for_scope=True), run_id
+    )
+    with (
+        executor.repository() as repository,
+        repository.execution_transaction(run_id, executor.owner.token),
+    ):
+        bind_decisions_operation_cut(
+            repository,
+            run_id,
+            operation.operation_id,
+            operation.selector_sha256,
+            frozen,
+        )
 
 
 async def _advance_decisions_selection(
@@ -596,6 +675,7 @@ async def _advance_decisions_selection(
     forward: Callable[
         [ExecutionWork, LiveRetryMember], Coroutine[object, object, None]
     ],
+    check_budget: Callable[[], None] | None,
 ) -> None:
     run_id = executor.run_id
 
@@ -616,6 +696,8 @@ async def _advance_decisions_selection(
         last = -1
         remaining = operation.physical_count
         while remaining:
+            if check_budget is not None:
+                check_budget()
             page: list[tuple[LiveRetryMember, ExecutionWork, bool]] = []
             with (
                 executor.repository() as repository,
@@ -647,18 +729,26 @@ async def _advance_decisions_selection(
                     work = _prepare_decisions_retry(
                         repository, executor, prepared, operation, member
                     )
-                    page.append(
-                        (
-                            member,
-                            work,
-                            current is None or current.state in {"prepared", "claimed"},
+                    can_send = current is None or current.state in {
+                        "prepared",
+                        "claimed",
+                    }
+                    if current is not None and current.state == "submitting":
+                        can_send = repository.has_local_interruption(
+                            run_id, work.submission_id
                         )
-                    )
-            async with asyncio.TaskGroup() as group:
-                for member, work, unsent in page:
-                    group.create_task(
-                        forward(work, member) if unsent else recover(work)
-                    )
+                    page.append((member, work, can_send))
+            expired = False
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for member, work, unsent in page:
+                        group.create_task(
+                            forward(work, member) if unsent else recover(work)
+                        )
+            except* TimeoutError:
+                expired = True
+            if expired:
+                raise TimeoutError("Decisions retry deadline elapsed.")
         if spool.read(1):
             raise IntegrityError(
                 "Registered Decisions selection contains trailing data."
@@ -788,7 +878,11 @@ def _require_live_route(
         operation, member = retry
         if (
             not isinstance(adapter, MockDecisionsAdapter)
-            or manifest.managed_decisions_retry_version != 1
+            or not has_decisions_retry_authority(
+                repository,
+                run.run_id,
+                embedded_version=manifest.managed_decisions_retry_version,
+            )
             or attempt.attempt_number != 2
             or attempt.authorization_id != operation.operation_id
             or member.request_uid != attempt.request_uid
@@ -930,6 +1024,7 @@ async def forward_managed_decisions(
     preparation_seal: str | None = None,
     bulk: BulkDispatch | None = None,
     retry: tuple[LiveRetryOperation, LiveRetryMember] | None = None,
+    check_budget: Callable[[], None] | None = None,
 ) -> None:
     """Forward a route-admitted live Decisions request after its checked intent."""
     wire = work.prepared
@@ -963,6 +1058,15 @@ async def forward_managed_decisions(
         store = repository.receipt_store(run_id)
         authorization = read_authorization(store)
         manifest_sha256 = repository.get_manifest(run_id).artifact.sha256
+        bind_production_account = (
+            isinstance(adapter, (GeminiDecisionsAdapter, TypeSafeDecisionsAdapter))
+            and isinstance(manifest, ExecutableRunManifestV8)
+            and has_decisions_retry_authority(
+                repository,
+                run_id,
+                embedded_version=manifest.managed_decisions_retry_version,
+            )
+        )
         if (
             authorization is None
             or authorization.manifest_sha256 != manifest_sha256
@@ -990,13 +1094,50 @@ async def forward_managed_decisions(
             limits=spec.execution.bulk_limits,
             method="request_v1",
         )
-    permit = executor.commit_scoring_intent(
-        submission,
-        reservation,
-        evidence_bytes=evidence_bytes,
-        admission_limit=admission_limit,
-    )
-    permit.consume(work.submission_id)
+
+    def require_budget() -> None:
+        if check_budget is not None:
+            check_budget()
+
+    if retry is None:
+        permit = executor.commit_scoring_intent(
+            submission,
+            reservation,
+            evidence_bytes=evidence_bytes,
+            admission_limit=admission_limit,
+        )
+        permit.consume(work.submission_id)
+
+    def consume_retry(submission_id: str) -> None:
+        # Run in the adapter's guarded physical forwarding context. No await
+        # occurs between these checks and the adapter crossing that boundary.
+        require_budget()
+        if submission_id != work.submission_id:
+            raise IntegrityError("Decisions retry permit differs from its submission.")
+        if submission.state == "submitting":
+            guarded = executor.rearm_interrupted_scoring(submission, require_budget)
+        else:
+            guarded = executor.commit_scoring_intent(
+                submission,
+                reservation,
+                require_budget,
+                evidence_bytes=evidence_bytes,
+                admission_limit=admission_limit,
+            )
+        try:
+            require_budget()
+            guarded.consume(submission_id)
+            require_budget()
+        except TimeoutError:
+            with executor.repository() as repository:
+                with repository.execution_transaction(run_id, executor.owner.token):
+                    if not repository.record_local_forwarding(
+                        run_id, submission_id, rearm=False
+                    ):
+                        raise IntegrityError(
+                            "Could not retain the unspent Decisions send boundary."
+                        ) from None
+            raise
 
     async def submit() -> ProviderAcknowledgmentV2:
         try:
@@ -1038,10 +1179,7 @@ async def forward_managed_decisions(
         return accepted
 
     async def submit_checked() -> ProviderAcknowledgmentV2:
-        if isinstance(adapter, (GeminiDecisionsAdapter, TypeSafeDecisionsAdapter)) and (
-            isinstance(manifest, ExecutableRunManifestV8)
-            and manifest.managed_decisions_retry_version == 1
-        ):
+        if bind_production_account:
 
             def bind_native(proof: NativeDecisionsAccountProofV1) -> None:
                 if (
@@ -1087,7 +1225,12 @@ async def forward_managed_decisions(
         if bulk is not None and reservation is not None
         else nullcontext()
     )
-    with bulk_scope:
+    with (
+        bulk_scope,
+        presenting_managed_scoring(consume_retry, at_send=True)
+        if retry is not None
+        else nullcontext(),
+    ):
         accepted = await submit_checked()
     if fault is not None:
         fault("after_submit", wire.request_uid)

@@ -47,6 +47,10 @@ from judgmentllm.decisions.transport import (
 from judgmentllm.io import _revalidate_record  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority_repository import AuthorityRepository
+from judgmentllm.persistence.decisions_retry_authority import (
+    bind_decisions_retry_authority,
+)
 from judgmentllm.persistence.generation import build_generation_commitment
 from judgmentllm.persistence.hashing import (
     bytes_digest,
@@ -1067,9 +1071,6 @@ def prepare_decisions_run(
                     else "unchanged_originals",
                     package_version=__version__,
                     cache_policy_version=2,
-                    managed_decisions_retry_version=1
-                    if _managed_scope is not None
-                    else None,
                     question_renderer_version=2,
                     service_identity=context.service_identity,
                     limits=context.limits,
@@ -1182,9 +1183,18 @@ def prepare_decisions_run(
             for source in sources:
                 require_signature(Path(source.original_location), source.generation)
             manifest.verify_bound_start_identity(repository.root, run.created_at)
-            repository.seal_run(
-                run_id, ManifestReference(artifact=artifact), decisions_spec=spec
-            )
+            if isinstance(repository, AuthorityRepository):
+                with repository.execution_transaction(run_id, token):
+                    repository.seal_run(
+                        run_id,
+                        ManifestReference(artifact=artifact),
+                        decisions_spec=spec,
+                    )
+                    bind_decisions_retry_authority(repository, run_id, token)
+            else:
+                repository.seal_run(
+                    run_id, ManifestReference(artifact=artifact), decisions_spec=spec
+                )
             _checkpoint("after_preparation_seal")
         return prepared
     except BaseException as error:

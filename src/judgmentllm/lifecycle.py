@@ -2840,6 +2840,8 @@ def managed_decisions_retry(
     decisions_progress: DecisionsProgress | None = None,
 ) -> dict[str, object]:
     """Inspect or advance the native selection without involving original recovery."""
+    deadline = monotonic() + deadline_seconds if deadline_seconds is not None else None
+
     from judgmentllm.decisions.managed_cuts import (
         decisions_original_cut,
         freeze_decisions_cut,
@@ -2853,26 +2855,49 @@ def managed_decisions_retry(
     from judgmentllm.execution.managed_decisions import execute_managed_decisions
     from judgmentllm.persistence.authority_repository import AuthorityRepository
 
-    deadline = monotonic() + deadline_seconds if deadline_seconds is not None else None
     root = store.resolve()
+
+    def check_budget() -> None:
+        if deadline is not None and monotonic() >= deadline:
+            raise TimeoutError
+
+    def deadline_error() -> LifecycleError:
+        return LifecycleError(
+            "execution",
+            "Decisions retry deadline elapsed. Inspect the saved operation.",
+        )
+
+    def check_read_budget() -> None:
+        try:
+            check_budget()
+        except TimeoutError:
+            raise deadline_error() from None
+
+    check_read_budget()
     with _errors(run_id, root), status_repository(root) as repository:
+        check_read_budget()
         if not isinstance(repository, AuthorityRepository):
             raise LifecycleError(
                 "unsupported_capability", "Use an original managed Decisions store."
             )
         if inspect:
-            return inspect_live_retry(
+            outcome = inspect_live_retry(
                 repository,
                 run_id,
                 selection,
                 page_size=page_size,
                 cursor=cursor,
                 decisions=True,
+                check_budget=check_read_budget,
             )
+            check_read_budget()
+            return outcome
         if action == "outcome":
-            return saved_live_retry_outcome(
+            outcome = saved_live_retry_outcome(
                 repository, run_id, operation_id=operation_id, decisions=True
             )
+            check_read_budget()
+            return outcome
         run = repository.get_run(run_id)
         if (run.provider, run.endpoint) != ("mock", "synthetic"):
             raise LifecycleError(
@@ -2880,7 +2905,8 @@ def managed_decisions_retry(
                 "Production Decisions retry is closed pending verified endpoint-specific failure evidence.",
             )
         if action == "resume" and latest_live_operation(repository, run_id) is None:
-            return saved_live_retry_outcome(repository, run_id, decisions=True)
+            check_read_budget()
+            return {"run_id": run_id, "operation": None}
         existing_cut = decisions_original_cut(repository, run_id)
         seal = repository.get_manifest(run_id).artifact.sha256
 
@@ -2896,8 +2922,7 @@ def managed_decisions_retry(
         async with asyncio.timeout(
             None if deadline is None else max(0, deadline - monotonic())
         ):
-            if deadline is not None and monotonic() >= deadline:
-                raise TimeoutError
+            check_budget()
             if reporter is not None:
                 status = await asyncio.to_thread(get_run, run_id, store=root)
                 if status.saved_run is not None:
@@ -2916,6 +2941,7 @@ def managed_decisions_retry(
                 if action != "resume" and existing_cut is None
                 else None
             )
+            check_budget()
             adapter = _execution_adapter(
                 run.provider,
                 run.endpoint,
@@ -2935,6 +2961,7 @@ def managed_decisions_retry(
                     retry_action=action,
                     retry_selection=selection,
                     original_cut_id=cut_id,
+                    check_budget=check_budget if deadline is not None else None,
                 )
             finally:
                 await _close_adapter(adapter)
@@ -2944,15 +2971,15 @@ def managed_decisions_retry(
         try:
             _run_with_live_progress(advance, None, decisions_progress)
         except TimeoutError:
-            raise LifecycleError(
-                "execution",
-                "Decisions retry deadline elapsed. Inspect the saved operation.",
-            ) from None
+            raise deadline_error() from None
+        check_read_budget()
         with status_repository(root) as repository:
             assert isinstance(repository, AuthorityRepository)
-            return saved_live_retry_outcome(
+            outcome = saved_live_retry_outcome(
                 repository, run_id, operation, decisions=True
             )
+            check_read_budget()
+            return outcome
 
 
 def retry_decisions(

@@ -88,6 +88,101 @@ class FrozenDecisionsCut(DecisionsModel):
     coverage: DecisionsCutCoverageV1
 
 
+class DecisionsOperationCutV1(DecisionsModel):
+    binding_version: Literal[1] = 1
+    operation_id: str
+    selector_sha256: SHA256
+    cut_id: SHA256
+
+
+def _operation_cut_reference(operation_id: str) -> str:
+    return f"decisions-cuts/operations/{bytes_digest(operation_id.encode())}.json"
+
+
+def decisions_operation_cut(
+    repository: AuthorityRepository,
+    run_id: str,
+    operation_id: str,
+    selector_sha256: str,
+) -> FrozenDecisionsCut | None:
+    store = repository.receipt_store(run_id)
+    try:
+        raw = store.read_reference(
+            _operation_cut_reference(operation_id), max_bytes=4096
+        )
+    except FileNotFoundError:
+        return None
+    binding = DecisionsOperationCutV1.model_validate_json(raw)
+    if canonical_bytes(binding) != raw or (
+        binding.operation_id,
+        binding.selector_sha256,
+    ) != (operation_id, selector_sha256):
+        raise IntegrityError(
+            "Decisions outcome cut differs from its registered operation."
+        )
+    cut = read_result_cut(repository, run_id, binding.cut_id)
+    if cut.role != "decisions":
+        raise IntegrityError("Decisions outcome requires a native result cut.")
+    return _read_cut_seal(repository, cut)
+
+
+def bind_decisions_operation_cut(
+    repository: AuthorityRepository,
+    run_id: str,
+    operation_id: str,
+    selector_sha256: str,
+    frozen: FrozenDecisionsCut,
+) -> None:
+    stored = _read_cut_seal(
+        repository, read_result_cut(repository, run_id, frozen.selection.cut_id)
+    )
+    if stored != frozen:
+        raise IntegrityError("Decisions outcome projection differs from its saved cut.")
+    binding = DecisionsOperationCutV1(
+        operation_id=operation_id,
+        selector_sha256=selector_sha256,
+        cut_id=frozen.selection.cut_id,
+    )
+    store = repository.receipt_store(run_id)
+    store.publish_reference(
+        store.put(canonical_bytes(binding), "application/json"),
+        _operation_cut_reference(operation_id),
+    )
+
+
+def decisions_outcome_references(
+    repository: AuthorityRepository,
+    run_id: str,
+    operation_id: str,
+    selector_sha256: str,
+) -> dict[str, object]:
+    frozen = decisions_operation_cut(repository, run_id, operation_id, selector_sha256)
+    if frozen is None:
+        return {"result_reference": None, "usage_reference": None}
+    raw = repository.receipt_store(run_id).read(
+        frozen.provenance, max_bytes=_METADATA_LIMIT
+    )
+    bundle = _verify_cut_provenance(frozen.selection, raw)
+    usage = next(
+        (file.artifact for file in bundle.files if file.name == "physical.jsonl"),
+        None,
+    )
+    if usage is None:
+        raise IntegrityError("Decisions outcome has no physical usage companion.")
+    common = {
+        "cut_id": frozen.selection.cut_id,
+        "scope": "cumulative_through_operation",
+    }
+    return {
+        "result_reference": {
+            **common,
+            "kind": "results",
+            "sha256": frozen.results.sha256,
+        },
+        "usage_reference": {**common, "kind": "physical", "sha256": usage.sha256},
+    }
+
+
 def _prefix(cut_id: SHA256) -> str:
     return f"decisions-cuts/{cut_id}"
 
@@ -364,6 +459,36 @@ def _read_cut_seal(
     return frozen
 
 
+def _verify_cut_provenance(
+    cut: LogicalCutV1, bundle_bytes: bytes
+) -> DecisionsProvenanceManifestV1:
+    bundle = _parse_manifest(bundle_bytes)
+    if (
+        canonical_bytes(bundle) != bundle_bytes
+        or bundle.run_id != cut.run_id
+        or bundle.source_manifest_sha256 != cut.manifest_sha256
+        or (
+            bundle.result_high_water_mark,
+            bundle.usage_high_water_mark,
+            bundle.event_high_water_mark,
+        )
+        != (cut.result_high_water, cut.usage_high_water, cut.event_high_water)
+        or bundle.bundle_id
+        != semantic_digest(
+            f"decisions-provenance-v{bundle.provenance_manifest_version}",
+            [
+                cut.run_id,
+                cut.manifest_sha256,
+                cut.result_high_water,
+                cut.usage_high_water,
+                cut.event_high_water,
+            ],
+        )
+    ):
+        raise IntegrityError("Decisions provenance differs from its selected cut.")
+    return bundle
+
+
 def _collect_cut(
     catalog: ManagedCatalog,
     run_id: str,
@@ -385,30 +510,7 @@ def _collect_cut(
                 "not_found", f"Decisions cut {cut_id} has no committed projection seal."
             ) from exc
         bundle_bytes = store.read(frozen.provenance, max_bytes=_METADATA_LIMIT)
-        bundle = _parse_manifest(bundle_bytes)
-        if (
-            canonical_bytes(bundle) != bundle_bytes
-            or bundle.run_id != run_id
-            or bundle.source_manifest_sha256 != cut.manifest_sha256
-            or (
-                bundle.result_high_water_mark,
-                bundle.usage_high_water_mark,
-                bundle.event_high_water_mark,
-            )
-            != (cut.result_high_water, cut.usage_high_water, cut.event_high_water)
-            or bundle.bundle_id
-            != semantic_digest(
-                f"decisions-provenance-v{bundle.provenance_manifest_version}",
-                [
-                    run_id,
-                    cut.manifest_sha256,
-                    cut.result_high_water,
-                    cut.usage_high_water,
-                    cut.event_high_water,
-                ],
-            )
-        ):
-            raise IntegrityError("Decisions provenance differs from its selected cut.")
+        bundle = _verify_cut_provenance(cut, bundle_bytes)
         source = repository.get_manifest(run_id).artifact
         source_bytes = store.read(source, max_bytes=_METADATA_LIMIT)
         if paths is None:

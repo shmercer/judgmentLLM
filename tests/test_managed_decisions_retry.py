@@ -1,5 +1,6 @@
 """Public installed retry lifecycle and native scientific cuts."""
 
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -38,6 +39,29 @@ def configure(self, *args, **kwargs):
     kwargs["receiver_observer"] = observe
     original(self, *args, **kwargs)
 MockDecisionsAdapter.__init__ = configure
+if boundary := os.environ.get("NATIVE_DEADLINE_FAULT"):
+    from judgmentllm import lifecycle
+    from judgmentllm.execution import live_retry_selection
+    from judgmentllm.persistence.authority_execution import ManagedExecutor
+    tick = lifecycle.monotonic()
+    lifecycle.monotonic = lambda: tick
+    def expire(after):
+        def boundary(*args, **kwargs):
+            global tick
+            result = after(*args, **kwargs)
+            tick += 120
+            return result
+        return boundary
+    if boundary == "selector":
+        live_retry_selection._stage_scientific_selection = expire(
+            live_retry_selection._stage_scientific_selection
+        )
+    elif boundary == "outcome":
+        live_retry_selection.saved_live_retry_outcome = expire(
+            live_retry_selection.saved_live_retry_outcome
+        )
+    else:
+        ManagedExecutor.commit_scoring_intent = expire(ManagedExecutor.commit_scoring_intent)
 if fault := os.environ.get("NATIVE_RETRY_FAULT"):
     from judgmentllm.execution import managed_decisions
     if fault == "before-forward":
@@ -161,6 +185,24 @@ if fault := os.environ.get("NATIVE_RETRY_FAULT"):
     assert noop["data"]["original_cut_id"] is None
 
     restart = ("--action", "new", "--selection-file", str(selections[0]))
+    if kind == "score":
+        for boundary, options in (
+            ("selector", restart),
+            ("selector", ("--inspect", "--selection-file", str(selections[0]))),
+            ("outcome", ("--action", "outcome")),
+        ):
+            expired, _ = call(
+                env | {"NATIVE_DEADLINE_FAULT": boundary},
+                *retry,
+                *options,
+                "--deadline-seconds",
+                "2",
+                codes=(1,),
+            )
+            assert "deadline elapsed" in expired["error"]["message"]
+            assert len(forwards.read_text().splitlines()) == 2
+        previous_noop, _ = call(env, *retry, "--action", "outcome")
+        assert previous_noop["data"] == noop["data"]
     stopped = subprocess.run(
         [str(CLI), *retry, *restart, "--json"],
         env=env
@@ -179,6 +221,20 @@ if fault := os.environ.get("NATIVE_RETRY_FAULT"):
     saved, _ = call(env, *retry, "--action", "outcome")
     assert saved["data"]["operation"]["active"] is True
     assert len(forwards.read_text().splitlines()) == before_resume
+    if kind == "score":
+        expired, _ = call(
+            env | {"NATIVE_DEADLINE_FAULT": "intent"},
+            *retry,
+            *restart,
+            "--deadline-seconds",
+            "2",
+            codes=(1,),
+        )
+        assert "deadline elapsed" in expired["error"]["message"]
+        assert len(forwards.read_text().splitlines()) == 2
+        pending, _ = call(env, *retry, "--action", "outcome")
+        assert pending["data"]["operation"]["registered_unsent"] == 1
+        assert pending["data"]["operation"]["result_reference"] is None
     result, _ = call(env, *retry, *restart)
     assert len(forwards.read_text().splitlines()) == 3
     repeated, _ = call(
@@ -198,12 +254,20 @@ if fault := os.environ.get("NATIVE_RETRY_FAULT"):
         result["data"]["operation"]["operation_id"],
     )
     assert previous["data"] == result["data"]
+    one = previous["data"]["operation"]
+    two = last["data"]["operation"]
+    assert one["result_reference"]["cut_id"] == one["usage_reference"]["cut_id"]
+    assert two["result_reference"]["cut_id"] == two["usage_reference"]["cut_id"]
+    assert one["result_reference"]["cut_id"] != two["result_reference"]["cut_id"]
+    assert one["usage_reference"]["sha256"] != two["usage_reference"]["sha256"]
     resumed, _ = call(env, *retry, "--action", "resume")
     assert resumed["data"] == last["data"]
     exhausted, _ = call(env, *retry, "--inspect")
     assert not exhausted["data"]["counts"].get("eligible_terminal")
 
-    def rows(scope: str, companion: str) -> list[dict[str, Any]]:
+    def rows(
+        scope: str, companion: str, cut_ref: dict[str, str] | None = None
+    ) -> list[dict[str, Any]]:
         destination = root / scope
         cut, _ = call(
             env,
@@ -212,8 +276,11 @@ if fault := os.environ.get("NATIVE_RETRY_FAULT"):
             *common,
             "--destination",
             str(destination),
-            "--scope",
-            scope,
+            *(
+                ("--scope", scope)
+                if cut_ref is None
+                else ("--cut-id", cut_ref["cut_id"])
+            ),
         )
         result, _ = call(
             env,
@@ -228,7 +295,11 @@ if fault := os.environ.get("NATIVE_RETRY_FAULT"):
             "--handoff-sha256",
             cut["data"]["handoff_sha256"],
         )
-        return [json.loads(row) for row in result["data"]["jsonl"].splitlines()]
+        content = result["data"]["jsonl"]
+        if cut_ref is not None:
+            assert cut_ref["kind"] == companion
+            assert hashlib.sha256(content.encode()).hexdigest() == cut_ref["sha256"]
+        return [json.loads(row) for row in content.splitlines()]
 
     earlier = rows("original", "results")
     cumulative = rows("cumulative", "results")
@@ -245,6 +316,10 @@ if fault := os.environ.get("NATIVE_RETRY_FAULT"):
             row["winner_id"] in row["presented_order"] and row["confidence"] == 0.8
             for row in admitted
         )
+    assert len(rows("first-outcome", "physical", one["usage_reference"])) == 3
+    assert len(rows("first-outcome", "results", one["result_reference"])) == (
+        len(earlier) + len(admitted) // 2
+    )
     assert len(rows("original", "physical")) == 2
     all_physical = rows("cumulative", "physical")
     assert (
