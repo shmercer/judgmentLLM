@@ -8,6 +8,7 @@ import errno
 import hashlib
 import json
 import os
+import platform
 import sqlite3
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -124,9 +126,11 @@ def managed_parent() -> Iterator[Path]:
         yield Path(root)
 
 
+@pytest.mark.parametrize("windows_origin", [False, True])
 def test_managed_runtime_provenance_follows_original_epochs(
     managed_parent: Path,
     monkeypatch: pytest.MonkeyPatch,
+    windows_origin: bool,
 ) -> None:
     from test_native_batch import batch_spec, mock_fixture
 
@@ -147,10 +151,31 @@ def test_managed_runtime_provenance_follows_original_epochs(
     )
     catalog = ManagedCatalog(managed_parent / "active")
     catalog.bootstrap()
-    with prepare_managed_batch_run(
-        spec, store=catalog.root, run_id="r", adapter=adapter
-    ) as prepared:
-        original_seal = prepared.manifest_sha256
+    native_profile = require_authority_runtime()
+    origin_profile = native_profile
+    if windows_origin:
+        origin_profile = authority_runtime._PROFILES["win32"]  # pyright: ignore[reportPrivateUsage]
+    with monkeypatch.context() as origin:
+        if windows_origin:
+            # Simulate only the already-qualified provenance inputs. The catalog
+            # and receipt writer still use the actual local runtime and filesystem.
+            origin.setattr(
+                runtime_provenance, "require_authority_runtime", lambda: origin_profile
+            )
+            origin.setattr(
+                runtime_provenance,
+                "sys",
+                SimpleNamespace(platform="win32", implementation=sys.implementation),
+            )
+            origin.setattr(
+                runtime_provenance,
+                "platform",
+                SimpleNamespace(machine=lambda: "", python_version=lambda: "3.12.16"),
+            )
+        with prepare_managed_batch_run(
+            spec, store=catalog.root, run_id="r", adapter=adapter
+        ) as prepared:
+            original_seal = prepared.manifest_sha256
 
     with managed_executor(catalog, "r") as resumed:
         owner = resumed.owner.token
@@ -194,10 +219,19 @@ def test_managed_runtime_provenance_follows_original_epochs(
         version, source = repository.connection.execute(
             "SELECT sqlite_version(), sqlite_source_id()"
         ).fetchone()
-        for _, _, receipt in epochs[:-1]:
+        for index, (_, _, receipt) in enumerate(epochs[:-1]):
             assert receipt is not None
             assert receipt.package_payload_sha256 == payload
-            assert receipt.runtime_profile_id == require_authority_runtime().profile_id
+            profile = origin_profile if index < 2 else native_profile
+            assert receipt.runtime_profile_id == profile.profile_id
+            if index < 2 and windows_origin:
+                assert isinstance(profile, AuthorityRuntime)
+                assert receipt.runtime_platform == "win32"
+                assert receipt.runtime_architecture == "amd64"
+                assert receipt.runtime_archive_sha256 == profile.archive_sha256
+                assert receipt.filesystem == "ntfs"
+            else:
+                assert receipt.runtime_architecture == platform.machine().lower()
             assert receipt.sqlite_version == version
             assert receipt.sqlite_source_id == source
         (recorded_owner,) = repository.connection.execute(
