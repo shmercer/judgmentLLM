@@ -953,10 +953,59 @@ def test_managed_responses_cancel_exact_original_and_hold_lost_ack(
     assert not get_batch_status("control", store=catalog.root).batch.local_stop
     assert service.events() == prior
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-batch-key")
+    if not lost_ack:
+        from judgmentllm.execution import managed_batch_cancel
+
+        snapshot = managed_batch_cancel._snapshot  # pyright: ignore[reportPrivateUsage]
+        record_stop = managed_batch_cancel.record_stop
+
+        def expire_before_commit(
+            owner: Any, adapter: Any, approval: Any, budget: Any
+        ) -> Any:
+            def stop(*args: Any, **kwargs: Any) -> None:
+                record_stop(*args, **kwargs)
+                budget.deadline = 0
+
+            with monkeypatch.context() as deadline:
+                deadline.setattr(managed_batch_cancel, "record_stop", stop)
+                return snapshot(owner, adapter, approval, budget)
+
+        with monkeypatch.context() as deadline:
+            deadline.setattr(managed_batch_cancel, "_snapshot", expire_before_commit)
+            with pytest.raises(LifecycleError, match="deadline ended"):
+                cancel_batch("control", store=catalog.root, expected_cancel_seal=seal)
+        assert not get_batch_status("control", store=catalog.root).batch.local_stop
+        assert service.events() == prior
+
+        partial = cancel_batch(
+            "control",
+            store=catalog.root,
+            expected_cancel_seal=seal,
+            options=BatchControlOptionsV1(max_io_steps=1),
+        )
+        limited = partial.cancel_pass
+        assert partial.outcome == "partial" and partial.batch.local_stop
+        assert limited is not None and limited.budget_exhausted
+        assert (
+            limited.selected,
+            limited.unattempted,
+            limited.acknowledged,
+            limited.unknown,
+        ) == (1, 1, 0, 0)
+        assert not any(
+            method == "POST" and path.endswith("/cancel")
+            for method, path in service.events()
+        )
+
     service.set("lose_cancel_ack", lost_ack)
     stopped = cancel_batch("control", store=catalog.root, expected_cancel_seal=seal)
     assert stopped.batch.local_stop and stopped.batch.accepted_jobs == 1
     cancel = stopped.batch.managed_cancellation
+    report = stopped.cancel_pass
+    assert report is not None
+    assert report.selected == 1 and not report.additional_eligible
+    assert (report.acknowledged, report.unknown) == (int(not lost_ack), int(lost_ack))
+    assert stopped.outcome == ("partial" if lost_ack else "ok")
     assert cancel is not None
     assert (cancel.requested, cancel.acknowledged, cancel.unresolved) == (
         1,
@@ -1074,3 +1123,104 @@ def test_stop_orders_batch_create_and_cancellation_refuses_busy(
     assert (
         sum(method == "POST" and url.endswith("/cancel") for method, url in events) == 0
     )
+
+
+@pytest.mark.parametrize("jobs", [128, 129])
+def test_cancel_target_cap_is_exact_and_failed_read_yields_to_overflow(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, jobs: int
+) -> None:
+    from judgmentllm.native_batch import cancel_batch
+
+    root = private_directory
+    catalog = ManagedCatalog(root / "active")
+    catalog.bootstrap()
+    config = specification(root, responses=jobs).model_dump(mode="json")
+    config["prompt"].update(
+        structured_output="native", native_mechanism="openai.responses.text.format"
+    )
+    config["generation"] = {"max_output_tokens": 1024}
+    path = root / "spec.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    service = Service(root / "synthetic.sqlite")
+    service.set("initial_status", "validating")
+    service.set("stream_uploads", True)
+    install(monkeypatch, service)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-batch-key")
+    prepared = prepare_batch(
+        path,
+        store=catalog.root,
+        run_id="cap",
+        openai_job_options=OpenAIJobOptionsV1(
+            max_requests=1, max_input_bytes=128 * 1024**2
+        ),
+    )
+    trait = config["rubric"]["traits"][0]
+    answer = json.dumps(
+        {
+            "scores": [
+                {
+                    "trait_id": trait["trait_id"],
+                    "category_label": trait["levels"][0]["label"],
+                }
+            ]
+        }
+    )
+    with (
+        authority_repository(catalog, read_only=True) as repository,
+        service.connect() as ledger,
+    ):
+        keys = repository.connection.execute(
+            "SELECT member_key FROM batch_prepared_members"
+        )
+        ledger.executemany(
+            "INSERT INTO outputs VALUES (?,?)", ((row[0], answer) for row in keys)
+        )
+    options = BatchControlOptionsV1(deadline_seconds=180, max_io_steps=8192)
+    assert (
+        submit_batch("cap", store=catalog.root, options=options).batch.accepted_jobs
+        == jobs
+    )
+    status = OpenAIBatchAdapter.status
+    reads: list[str] = []
+
+    async def read(
+        self: OpenAIBatchAdapter, submission_id: str, remote_id: str, **kwargs: Any
+    ) -> Any:
+        reads.append(remote_id)
+        if jobs == 129 and remote_id == "batch_1":
+            raise OSError("synthetic status read unavailable")
+        return await status(self, submission_id, remote_id, **kwargs)
+
+    monkeypatch.setattr(OpenAIBatchAdapter, "status", read)
+    result = cancel_batch(
+        "cap",
+        store=catalog.root,
+        expected_cancel_seal=prepared.source_manifest_sha256,
+        options=options,
+    )
+    report = result.cancel_pass
+    assert report is not None and report.selected == 128
+    assert report.additional_eligible == (jobs == 129)
+    assert report.read_failed == int(jobs == 129)
+    assert report.acknowledged == 128 - int(jobs == 129)
+    assert result.outcome == ("ok" if jobs == 128 else "partial")
+    reads.clear()
+    result = cancel_batch(
+        "cap",
+        store=catalog.root,
+        expected_cancel_seal=prepared.source_manifest_sha256,
+        options=options,
+    )
+    if jobs == 129:
+        report = result.cancel_pass
+        assert report is not None
+        assert (report.selected, report.read_failed, report.acknowledged) == (2, 1, 1)
+        assert reads == ["batch_129", "batch_1"]
+    else:
+        assert not reads
+    posts = [
+        path
+        for method, path in service.events()
+        if method == "POST" and path.endswith("/cancel")
+    ]
+    assert len(posts) == len(set(posts)) == 128

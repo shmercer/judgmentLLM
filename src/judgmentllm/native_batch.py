@@ -1507,8 +1507,7 @@ def _batch_status(
             )
             executor_active = (
                 managed_executor_is_active(repository, identifier)
-                if batch_detail.local_stop
-                and isinstance(repository, AuthorityRepository)
+                if isinstance(repository, AuthorityRepository)
                 else None
             )
             if (
@@ -2975,7 +2974,7 @@ async def _control(
                         prepare_batch_retry(session, retry)
                     if action in ("submit", "resume"):
                         await session.submit()
-                    if action in ("cancel", "resume"):
+                    if action == "cancel":
                         await session.cancel_known()
                     if action in ("poll", "resume"):
                         await session.poll()
@@ -4010,7 +4009,7 @@ async def acancel_batch(
     with _errors(identifier, root):
         budget = InvocationBudget(kwargs.get("options") or BatchControlOptionsV1())
         try:
-            pending = await cancel_managed_batch(
+            report = await cancel_managed_batch(
                 root, identifier, expected_cancel_seal, budget
             )
         except BudgetExhausted:
@@ -4020,9 +4019,23 @@ async def acancel_batch(
             ) from None
         status = _batch_status(identifier, root)
         cancellation = status.batch.managed_cancellation
-        if pending or cancellation is not None and cancellation.unresolved:
-            return status.model_copy(update={"outcome": "partial"})
-        return status
+        partial_pass = (
+            report.additional_eligible
+            or report.unattempted
+            or report.read_failed
+            or report.unknown
+            or report.refused_before_forward
+            or cancellation is not None
+            and cancellation.unresolved
+        )
+        return status.model_copy(
+            update={
+                "outcome": "partial"
+                if status.outcome == "ok" and partial_pass
+                else status.outcome,
+                "cancel_pass": report,
+            }
+        )
 
 
 def _retry_scope(

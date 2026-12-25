@@ -297,6 +297,38 @@ class ManagedBatchCancellationV1(EvidenceModel):
     observed_terminal_jobs: int = Field(ge=0)
 
 
+class ManagedBatchCancelPassV1(EvidenceModel):
+    """Disposition of targets in this explicit cancellation invocation."""
+
+    schema_version: Literal[1] = 1
+    selected: int = Field(ge=0, le=128)
+    additional_eligible: bool
+    unattempted: int = Field(ge=0)
+    read_failed: int = Field(ge=0)
+    skipped_terminal: int = Field(ge=0)
+    skipped_cancel_pending: int = Field(ge=0)
+    acknowledged: int = Field(ge=0)
+    unknown: int = Field(ge=0)
+    refused_before_forward: int = Field(ge=0)
+    budget_exhausted: bool
+
+    @model_validator(mode="after")
+    def verify_total(self) -> Self:
+        if self.selected != (
+            self.unattempted
+            + self.read_failed
+            + self.skipped_terminal
+            + self.skipped_cancel_pending
+            + self.acknowledged
+            + self.unknown
+            + self.refused_before_forward
+        ):
+            raise ValueError(
+                "Batch cancellation target dispositions differ from the snapshot"
+            )
+        return self
+
+
 class BatchDetailV1(EvidenceModel):
     local_stop: bool
     cancel_all: bool
@@ -507,6 +539,9 @@ class BatchRetryOutcomeV1(EvidenceModel):
 
 
 class BatchRunStatusV1(EvidenceModel):
+    cancel_pass: ManagedBatchCancelPassV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     retry_operation: BatchRetryOutcomeV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

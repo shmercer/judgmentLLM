@@ -229,7 +229,13 @@ if (phase == "prepare") {
   check_status(saved, 0L, members)
 } else {
   saved <- readRDS("saved-run.rds")
-  if (phase == "stop-local") {
+  if (phase == "submit-uncertain") {
+    failed <- tryCatch(if (direct) submit_scoring_batch(saved$reference, progress = FALSE)
+      else submit_pairwise_batch(saved$reference, progress = FALSE), error = identity)
+    status <- if (direct) scoring_status(saved$reference) else pairwise_batch_status(saved$reference)
+    stopifnot(inherits(failed, "error"), !status$data$batch$local_stop,
+              status$data$batch$accepted_jobs == 0L, status$data$batch$unresolved_operations == 1L)
+  } else if (phase == "stop-local") {
     result <- if (direct) stop_scoring(saved$reference) else stop_pairwise_batch(saved$reference)
     stopifnot(isTRUE(result$data$batch$local_stop))
   } else if (phase %in% c("cancel-originals", "cancel-unavailable")) {
@@ -245,9 +251,12 @@ if (phase == "prepare") {
     } else {
       result <- cancel()
       cancel_status <- result$data$batch$managed_cancellation
+      pass <- result$data$cancel_pass
       stopifnot(isTRUE(result$data$batch$local_stop),
                 cancel_status$acknowledged == if (provider == "anthropic") 2L else 3L,
-                cancel_status$unresolved == 0L)
+                cancel_status$unresolved == 0L,
+                identical(pass$schema_version, 1L), !pass$additional_eligible,
+                pass$unknown == 0L, pass$unattempted == 0L)
     }
   } else if (phase == "collect-stopped") {
     status <- if (direct) scoring_status(saved$reference) else pairwise_batch_status(saved$reference)
@@ -264,7 +273,9 @@ if (phase == "prepare") {
           !latest$data$batch$accepted_collection_pending)) break
     }
     stopifnot(!is.null(cut), jobs == 0L || latest$data$batch$missing_members == 0L)
-    saveRDS(list(cut = cut, jobs = jobs), "stopped-cut.rds")
+    held <- status$data$batch$unresolved_operations > 0L
+    stopifnot(held == file.exists("lost-first-create"))
+    saveRDS(list(cut = cut, jobs = jobs, held = held), "stopped-cut.rds")
   } else if (phase == "reopen-stopped") {
     report <- readRDS("stopped-cut.rds")
     successful <- if (report$jobs == 0L) 0L else if (provider == "anthropic") 1L else members
@@ -273,13 +284,19 @@ if (phase == "prepare") {
       usage <- coverage$usage
       stopifnot(coverage$overall$planned_scores == 2L * members,
                 coverage$overall$admitted_scores == 2L * successful)
+      if (isTRUE(report$held)) {
+        stopifnot(coverage$request_counts$unresolved == 1L,
+                  !any(usage$input_tokens > 0, na.rm = TRUE))
+      }
     } else {
       imported <- import_pairwise_batch_results(saved$pairs, reference = saved$reference,
                                                result_cut = report$cut, research_dir = "stopped-archive")
       replay <- replay_pairwise_batch_results("stopped-archive", imported$research_export$manifest_sha256)
       usage <- pairwise_request_usage(replay)
       stopifnot(identical(replay$scientific, imported$scientific),
+                nrow(replay$scientific) == members,
                 sum(replay$scientific$status == "accepted") == successful)
+      if (isTRUE(report$held)) stopifnot(!any(usage$input_tokens > 0, na.rm = TRUE))
     }
     stopifnot(!anyDuplicated(usage$attempt_id))
   } else if (phase == "submit") {

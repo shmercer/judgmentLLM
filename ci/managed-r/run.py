@@ -498,6 +498,16 @@ def batch_scheduling_witnesses(
             phase("reopen-stopped")
             assert not events()
             return
+        if control == "uncertain-stop":
+            (work / "lose-first-create").touch()
+            phase("submit-uncertain", with_key=True)
+            writes = events()
+            assert (work / "lost-first-create").is_file() and writes.count(create) == 1
+            phase("stop-local")
+            phase("collect-stopped")
+            phase("reopen-stopped")
+            assert writes == events()
+            return
         phase("submit", with_key=True)
         if control == "provider-cancel":
             assert events().count(create) == job_count
@@ -737,6 +747,8 @@ def batch_scheduling_witnesses(
         for provider in providers:
             run_case(provider, control="local-stop")
             run_case(provider, control="provider-cancel")
+        run_case("openai", control="uncertain-stop")
+        run_case("anthropic", control="uncertain-stop")
         return
     for provider in providers:
         run_case(provider)
@@ -747,15 +759,23 @@ def luna_choice_witnesses(
     stage: Path, source: Path, scratch: Path, rscript: str, env: dict[str, str]
 ) -> None:
     driver = HERE / "luna-choice.R"
-    for mode in ("live", "bulk_live"):
-        work = scratch / ("luna-choice-" + mode)
+    for mode, lost in (("live", False), ("bulk_live", False), ("live", True)):
+        work = scratch / ("luna-choice-" + mode + ("-lost" if lost else ""))
         work.mkdir()
         console = launcher(stage, source, "luna-choice", work)
         local = {**env, "MANAGED_R_CONSOLE": str(console)}
-        for phase in ("prepare", "run", "publish", "reopen"):
+        if lost:
+            (work / "lose-luna-preparation").touch()
+            (work / "lose-luna-transport").touch()
+        phases = (
+            ("prepare", "recover", "run", "continue", "publish", "reopen")
+            if lost
+            else ("prepare", "run", "publish", "reopen")
+        )
+        for phase in phases:
             environment = (
                 local
-                if phase != "run"
+                if phase not in ("run", "continue")
                 else {
                     **local,
                     "OPENAI_API_KEY": "synthetic-decisions-key",

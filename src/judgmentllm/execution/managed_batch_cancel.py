@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hmac
+from collections import Counter
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field
 
@@ -17,6 +18,7 @@ from judgmentllm.batch_models import (
     AnthropicBatchStatusV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
+    ManagedBatchCancelPassV1,
     OpenAIBatchShardV1,
     OpenAIBatchStatusV1,
 )
@@ -106,7 +108,23 @@ _INTENT = "managed-cancel-intent:"
 _RECEIPT = "managed-cancel-receipt:"
 _TERMINAL = "managed-cancel-terminal:"
 _SNAPSHOT = "managed-cancel-snapshot:"
+_READ_FAILED = "managed-cancel-read-failed:"
 _TARGET_LIMIT = 128
+
+CancelDisposition = Literal[
+    "unattempted",
+    "read_failed",
+    "skipped_terminal",
+    "skipped_cancel_pending",
+    "acknowledged",
+    "unknown",
+    "refused_before_forward",
+]
+
+
+class CancelReadFailure(EvidenceModel):
+    remote_id: ID
+    snapshot_owner: ID
 
 
 class CancelTarget(EvidenceModel):
@@ -136,6 +154,7 @@ def managed_cancel_evidence_model(
         (_SNAPSHOT, CancelSnapshot),
         (_INTENT, CancelIntent),
         (_RECEIPT, BatchOperationReceiptV1),
+        (_READ_FAILED, CancelReadFailure),
         (_TERMINAL, AnthropicBatchStatusV1 if anthropic else OpenAIBatchStatusV1),
     ):
         if entity_id.startswith(prefix):
@@ -290,34 +309,68 @@ def _snapshot(
     owner: ManagedExecutor,
     adapter: OpenAIBatchAdapter | AnthropicBatchAdapter,
     approval: ManagedBatchApprovalV1,
-) -> CancelSnapshot:
+    budget: InvocationBudget,
+) -> tuple[CancelSnapshot, bool]:
     run_id = owner.run_id
     with (
         owner.repository() as repository,
         repository.execution_transaction(run_id, owner.owner.token),
     ):
+        budget.read_ready()
         targets: list[CancelTarget] = []
+        # Rank never-attempted reads first. A failed read rotates behind their
+        # work and earlier failed reads, without authorizing a prior POST again.
         rows = repository.connection.execute(
             """
-            SELECT s.submission_id, s.remote_id, s.batch_uid, o.intent_sha256,
-                   f.receipt_sha256, p.receipt_sha256, o.record_json
-            FROM submissions s
-            JOIN batch_operations o ON o.run_id=s.run_id AND o.instance_id=s.submission_id
-            JOIN batch_facts f ON f.run_id=s.run_id AND f.entity_id=s.submission_id AND f.kind='operation'
-            JOIN batch_preparations p ON p.run_id=s.run_id AND p.shard_id=s.batch_uid
-            WHERE s.run_id=? AND s.certainty='accepted' AND o.kind='create'
-              AND NOT EXISTS (
-                  SELECT 1 FROM batch_facts c WHERE c.run_id=s.run_id AND c.kind='cursor'
-                    AND c.entity_id IN (? || s.submission_id, ? || s.submission_id))
-              AND NOT EXISTS (
-                  SELECT 1 FROM batch_facts t WHERE t.run_id=s.run_id AND t.entity_id=s.submission_id
-                    AND t.kind='status' AND json_extract(t.record_json, '$.state') IN
-                      ('completed','failed','cancelled','expired'))
-            ORDER BY p.ordinal, s.submission_id LIMIT ?
+            WITH held_jobs(remote_id) AS (
+                SELECT json_extract(record_json, '$.operation.remote_id')
+                FROM batch_facts
+                WHERE run_id=:run AND kind='cursor' AND entity_id LIKE :intent
+                UNION
+                SELECT remote_id FROM batch_operations
+                WHERE run_id=:run AND kind='cancel'
+                UNION
+                SELECT s.remote_id FROM submissions s JOIN batch_facts t ON t.run_id=s.run_id
+                    AND ((t.kind='cursor' AND t.entity_id=:terminal || s.submission_id)
+                      OR (t.kind='status' AND t.entity_id=s.submission_id
+                        AND json_extract(t.record_json, '$.state') IN
+                          ('completed','failed','cancelled','expired')))
+                WHERE s.run_id=:run
+            ), delayed AS (
+                SELECT json_extract(record_json, '$.remote_id') AS remote_id,
+                       max(fact_seq) AS last_failure
+                FROM batch_facts WHERE run_id=:run AND kind='cursor' AND entity_id LIKE :failed
+                GROUP BY 1
+            ), candidates AS (
+                SELECT s.submission_id, s.remote_id, s.batch_uid, o.intent_sha256,
+                       f.receipt_sha256 AS receipt, p.receipt_sha256 AS preparation,
+                       o.record_json, p.ordinal,
+                       row_number() OVER (PARTITION BY s.remote_id ORDER BY p.ordinal, s.submission_id) AS alias_rank
+                FROM submissions s
+                JOIN batch_operations o ON o.run_id=s.run_id AND o.instance_id=s.submission_id
+                JOIN batch_facts f ON f.run_id=s.run_id AND f.entity_id=s.submission_id AND f.kind='operation'
+                JOIN batch_preparations p ON p.run_id=s.run_id AND p.shard_id=s.batch_uid
+                WHERE s.run_id=:run AND s.certainty='accepted' AND o.kind='create'
+                  AND s.remote_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM held_jobs h WHERE h.remote_id=s.remote_id)
+            )
+            SELECT c.submission_id, c.remote_id, c.batch_uid, c.intent_sha256, c.receipt,
+                   c.preparation, c.record_json
+            FROM candidates c LEFT JOIN delayed d ON d.remote_id=c.remote_id
+            WHERE c.alias_rank=1
+            ORDER BY coalesce(d.last_failure, 0), c.ordinal, c.submission_id LIMIT :lookahead
             """,
-            (run_id, _INTENT, _TERMINAL, _TARGET_LIMIT),
-        )
-        for row in rows:
+            {
+                "run": run_id,
+                "intent": _INTENT + "%",
+                "terminal": _TERMINAL,
+                "failed": _READ_FAILED + "%",
+                "lookahead": _TARGET_LIMIT + 1,
+            },
+        ).fetchall()
+        budget.read_ready()
+        for row in rows[:_TARGET_LIMIT]:
+            budget.read_ready()
             raw_intent = read_registered_metadata(repository, run_id, row[3])
             create = BatchOperationIntentV1.model_validate_json(raw_intent)
             if (
@@ -364,6 +417,7 @@ def _snapshot(
         snapshot = CancelSnapshot(
             approval=approval, owner_token=owner.owner.token, targets=tuple(targets)
         )
+        budget.read_ready()
         record_stop(repository, run_id, owner.owner.token, remote=False)
         fact(
             repository,
@@ -373,7 +427,8 @@ def _snapshot(
             _SNAPSHOT + owner.owner.token,
             snapshot,
         )
-        return snapshot
+        budget.read_ready()
+    return snapshot, len(rows) > _TARGET_LIMIT
 
 
 async def _cancel_target(
@@ -382,42 +437,59 @@ async def _cancel_target(
     budget: InvocationBudget,
     snapshot: CancelSnapshot,
     target: CancelTarget,
-) -> None:
+) -> tuple[CancelDisposition, bool]:
     run_id = owner.run_id
     create = target.create
     job_id = target.receipt.remote_id
     assert job_id is not None
     submission_id = create.instance_id
     job = None
-    if isinstance(adapter, AnthropicBatchAdapter):
-        assert isinstance(target.receipt, AnthropicBatchCreateReceiptV1)
-        job = AcceptedJob(
-            submission_id,
-            job_id,
-            target.member_count,
-            (target.receipt.created_at, target.receipt.expires_at),
-        )
-        status = await budget.call(partial(adapter.retrieve, job))
-        terminal = (
-            status.provider_state in ("canceling", "ended")
-            or status.cancel_initiated_at is not None
-        )
-    else:
-        status = await budget.call(
-            partial(adapter.status, submission_id, job_id, intent=create)
-        )
-        terminal = status.provider_state in (
-            "cancelling",
-            "cancelled",
-            "completed",
-            "failed",
-            "expired",
-        )
+    try:
+        if isinstance(adapter, AnthropicBatchAdapter):
+            assert isinstance(target.receipt, AnthropicBatchCreateReceiptV1)
+            job = AcceptedJob(
+                submission_id,
+                job_id,
+                target.member_count,
+                (target.receipt.created_at, target.receipt.expires_at),
+            )
+            status = await budget.call(partial(adapter.retrieve, job))
+            terminal = status.provider_state == "ended"
+            pending = not terminal and (
+                status.provider_state == "canceling"
+                or status.cancel_initiated_at is not None
+            )
+        else:
+            status = await budget.call(
+                partial(adapter.status, submission_id, job_id, intent=create)
+            )
+            pending = status.provider_state == "cancelling"
+            terminal = status.provider_state in (
+                "cancelled",
+                "completed",
+                "failed",
+                "expired",
+            )
+    except BudgetExhausted:
+        return "unattempted", True
+    except (OSError, BatchEvidenceWithheld):
+        with owner.repository() as repository:
+            fact(
+                repository,
+                run_id,
+                owner.owner.token,
+                "cursor",
+                _READ_FAILED + submission_id,
+                CancelReadFailure(
+                    remote_id=job_id, snapshot_owner=snapshot.owner_token
+                ),
+            )
+        return "read_failed", False
     if status.submission_id != submission_id or status.remote_id != job_id:
         raise IntegrityError(
             "Current Batch status differs from the verified cancellation target."
         )
-    if terminal:
+    if terminal or pending:
         # This observation settles eligibility without claiming a cancel send.
         with owner.repository() as repository:
             fact(
@@ -428,7 +500,7 @@ async def _cancel_target(
                 _TERMINAL + submission_id,
                 status,
             )
-        return
+        return ("skipped_terminal" if terminal else "skipped_cancel_pending"), False
     logical = semantic_digest(
         "managed-batch-cancel-target-v1", [run_id, submission_id, job_id]
     )
@@ -471,14 +543,11 @@ async def _cancel_target(
                 crossed
                 or saved != snapshot
                 or target not in snapshot.targets
-                or latest(
-                    repository,
-                    run_id,
-                    "cursor",
-                    _INTENT + submission_id,
-                    CancelIntent,
-                    require_retained=True,
-                )
+                or repository.connection.execute(
+                    "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id LIKE ? "
+                    "AND (entity_id=? OR json_extract(record_json, '$.operation.remote_id')=?) LIMIT 1",
+                    (run_id, _INTENT + "%", _INTENT + submission_id, job_id),
+                ).fetchone()
                 is not None
             ):
                 raise IntegrityError(
@@ -499,18 +568,24 @@ async def _cancel_target(
                 _INTENT + submission_id,
                 checked,
             )
+            budget.read_ready()
         crossed = True
 
-    if isinstance(adapter, AnthropicBatchAdapter):
-        # The adapter rechecks the exact job and timestamps at the real SDK boundary.
-        assert job is not None
-        adapter.cancel_job = lambda _: job
-        raw = await budget.call(
-            partial(adapter.invoke, intent, budget.payload(b""), guard)
-        )
-    else:
-        raw = await budget.call(partial(adapter.cancel_accepted, intent, guard))
-    receipt = adapter.decode_receipt(raw, intent)
+    try:
+        if isinstance(adapter, AnthropicBatchAdapter):
+            # The adapter rechecks the exact job and timestamps at the real SDK boundary.
+            assert job is not None
+            adapter.cancel_job = lambda _: job
+            raw = await budget.call(
+                partial(adapter.invoke, intent, budget.payload(b""), guard)
+            )
+        else:
+            raw = await budget.call(partial(adapter.cancel_accepted, intent, guard))
+        receipt = adapter.decode_receipt(raw, intent)
+    except BudgetExhausted:
+        return ("unknown" if crossed else "unattempted"), True
+    except (OSError, BatchEvidenceWithheld):
+        return ("unknown" if crossed else "refused_before_forward"), False
     if not crossed or receipt.remote_id != job_id:
         raise IntegrityError(
             "Batch cancellation receipt differs from its checked target."
@@ -538,12 +613,13 @@ async def _cancel_target(
             owner.owner.token,
             settle,
         )
+    return "acknowledged", False
 
 
 async def cancel_managed_batch(
     root: Path, run_id: str, seal: str, budget: InvocationBudget
-) -> bool:
-    """Cancel a fixed checked set. Return whether any target remained unprocessed."""
+) -> ManagedBatchCancelPassV1:
+    """Cancel a fixed checked set and report each selected target's disposition."""
     catalog = ManagedCatalog(root, wait_for_scope=True)
     with authority_repository(catalog, read_only=True) as repository:
         _verify_seal(repository, run_id, seal)
@@ -577,16 +653,30 @@ async def cancel_managed_batch(
                 adapter.publish_diagnostic = partial(
                     publish_anthropic_diagnostic, owner, manifest
                 )
-            snapshot = _snapshot(owner, adapter, approval)
-            interrupted = False
+            snapshot, more = _snapshot(owner, adapter, approval, budget)
+            counts: Counter[CancelDisposition] = Counter()
+            exhausted = False
             for target in snapshot.targets:
-                try:
-                    await _cancel_target(owner, adapter, budget, snapshot, target)
-                except BudgetExhausted:
-                    return True
-                except (OSError, BatchEvidenceWithheld):
-                    interrupted = True
-            return interrupted or len(snapshot.targets) == _TARGET_LIMIT
+                disposition, exhausted = await _cancel_target(
+                    owner, adapter, budget, snapshot, target
+                )
+                counts[disposition] += 1
+                if exhausted:
+                    break
+            selected = len(snapshot.targets)
+            counts["unattempted"] += selected - sum(counts.values())
+            return ManagedBatchCancelPassV1(
+                selected=selected,
+                additional_eligible=more,
+                unattempted=counts["unattempted"],
+                read_failed=counts["read_failed"],
+                skipped_terminal=counts["skipped_terminal"],
+                skipped_cancel_pending=counts["skipped_cancel_pending"],
+                acknowledged=counts["acknowledged"],
+                unknown=counts["unknown"],
+                refused_before_forward=counts["refused_before_forward"],
+                budget_exhausted=exhausted,
+            )
     except OwnershipError:
         raise LifecycleError(
             "execution",

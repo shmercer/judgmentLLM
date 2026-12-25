@@ -78,6 +78,11 @@ def respond_with_parity(request: httpx2.Request) -> httpx2.Response:
             )
             + "\n"
         )
+    if provider == "openai" and (root := os.getenv("DECISIONS_FIXTURE_ROOT")):
+        lost = Path(root) / "lose-luna-transport"
+        if lost.is_file():
+            lost.rename(Path(root) / "lost-luna-transport")
+            raise httpx2.ReadError("synthetic Luna reply loss")
     return httpx2.Response(200, json=response)
 
 
