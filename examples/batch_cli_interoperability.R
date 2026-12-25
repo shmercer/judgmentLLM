@@ -32,12 +32,20 @@ for (name in c("batch-terminal-full", "batch-terminal-minimal", "batch-missing")
     stopped$data$batch$accepted_jobs == 0L, stopped$data$batch$unresolved_operations == 1L)
   local <- cli(c("batch", "status", selection))
   stopifnot(local$data$batch$missing_members == 2L)
-  # A fresh process recovers the original job and sends one cancel. Its first
-  # finalizing status read fails transiently; creation is never retried.
+  # Ordinary resume reconciles the original create. A fresh cancel action
+  # is required to include the newly verified job in its cancellation snapshot.
   cli(c("batch", "resume", selection, settings), expected = 3L)
+  reconciled <- fixture("batch-inspect", directory)
+  stopifnot(identical(reconciled$jobs, killed$jobs), reconciled$forwards == 2L,
+    reconciled$cancelled_jobs == 0L, length(reconciled$attempts) == 2L)
+  cli(c("batch", "cancel", selection, settings))
   known <- fixture("batch-inspect", directory)
-  stopifnot(identical(known$jobs, killed$jobs), known$forwards == 3L,
-    known$cancelled_jobs == 1L, length(known$attempts) == 2L)
+  stopifnot(identical(known$jobs, reconciled$jobs), known$forwards == 3L,
+    known$cancelled_jobs == 1L, identical(known$attempts, reconciled$attempts))
+  cli(c("batch", "cancel", selection, settings))
+  repeated <- fixture("batch-inspect", directory)
+  stopifnot(identical(repeated$jobs, known$jobs), identical(repeated$forwards, known$forwards),
+    identical(repeated$cancelled_jobs, known$cancelled_jobs), identical(repeated$attempts, known$attempts))
   cli(c("batch", "status", selection, settings, "--refresh"))
   cli(c("batch", "collect", selection, settings, "--max-result-rows", "1"), expected = 3L)
   partial <- cli(c("results", "provenance", selection))$data
@@ -72,7 +80,8 @@ for (name in c("batch-terminal-full", "batch-terminal-minimal", "batch-missing")
     all(vapply(usage, function(x) is.null(x$reported_cost), logical(1L))))
   cli(c("batch", "resume", selection, settings), expected = if (missing) 3L else 0L)
   replay <- fixture("batch-inspect", directory)
-  stopifnot(replay$forwards == 3L, identical(replay$attempts, known$attempts),
+  stopifnot(replay$forwards == 3L, identical(replay$jobs, known$jobs),
+    identical(replay$cancelled_jobs, known$cancelled_jobs), identical(replay$attempts, known$attempts),
     length(replay$receipts) == if (missing) 1L else 2L)
   replay_bundle <- cli(c("results", "provenance", selection))$data
   replay_snapshot <- check_batch_audit(replay_bundle$manifest_path)
