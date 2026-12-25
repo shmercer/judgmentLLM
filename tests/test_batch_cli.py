@@ -1,7 +1,9 @@
 """Batch CLI controls and fresh source processes; installed acceptance stays separate."""
 
+import errno
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -9,6 +11,9 @@ from pathlib import Path
 import pytest
 from test_cli_lifecycle import control
 from test_native_batch import batch_spec
+
+from judgmentllm import cli_controls, native_batch
+from judgmentllm.lifecycle_models import RunStatus
 
 
 def configuration(directory: Path) -> Path:
@@ -34,6 +39,60 @@ def test_batch_machine_controls_use_public_services(tmp_path: Path) -> None:
     exported, _ = control(["results", "provenance", *selection])
     assert exported["data"]["manifest"]["kind"] == "native_batch_audit"
     control(["batch", "status", "--help"])
+
+
+@pytest.mark.parametrize("fault", ["early-io", "late-sqlite", "late-disk-full"])
+def test_prepare_error_does_not_publish_generic_run_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    config = configuration(tmp_path)
+    store = tmp_path / "store"
+    selection = ["--run", "001", "--store", str(store)]
+    inspections: list[str | Path] = []
+    original_status = cli_controls._get_run_status  # pyright: ignore[reportPrivateUsage]
+
+    def record_inspection(
+        run_id: str | Path, *, store: str | Path | None, control_preflight: bool
+    ) -> RunStatus:
+        inspections.append(run_id)
+        return original_status(run_id, store=store, control_preflight=control_preflight)
+
+    def inject(*args: object, **kwargs: object) -> None:
+        if fault == "early-io":
+            raise OSError(errno.EIO, "private diagnostic")
+        if fault == "late-disk-full":
+            raise OSError(errno.ENOSPC, "private diagnostic")
+        raise sqlite3.OperationalError("private diagnostic")
+
+    with monkeypatch.context() as patches:
+        patches.setattr(cli_controls, "_get_run_status", record_inspection)
+        target = "_checked_spec" if fault == "early-io" else "get_batch_status"
+        patches.setattr(native_batch, target, inject)
+        failed, diagnostics = control(
+            ["batch", "prepare", "--config", str(config), *selection], 1
+        )
+
+    assert inspections == []
+    assert failed["status"] == "error" and failed["run_id"] == "001"
+    assert failed["run_status"] is None and failed["artifacts"] == {}
+    assert failed["error"]["category"] == "execution"
+    assert "private diagnostic" not in json.dumps(failed) + diagnostics
+    if fault == "late-disk-full":
+        failure = failed["data"]["storage_failure"]
+        assert failure["phase"] == "writing local run storage"
+        assert "original saved run" in failure["recovery"]
+    else:
+        assert failed["data"] == {}
+
+    if fault == "early-io":
+        assert not store.exists()
+    else:
+        assert (
+            original_status("001", store=store, control_preflight=True).run_id == "001"
+        )
+        status, _ = control(["batch", "status", *selection])
+        assert status["data"]["batch"]["accepted_jobs"] == 0
+        assert status["data"]["batch"]["jobs"] > 0
 
 
 def test_batch_wait_collects_only_after_acceptance(tmp_path: Path) -> None:

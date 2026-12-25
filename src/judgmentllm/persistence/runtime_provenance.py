@@ -74,6 +74,11 @@ def _current(repository: AuthorityRepository) -> ManagedRuntimeProvenanceV1:
         system, filesystem = "darwin", "apfs"
     else:
         system, filesystem = "linux", "ext4"
+    if isinstance(profile, AuthorityRuntime) and profile.platform == "win32":
+        # The exact Windows profile already requires native AMD64 execution.
+        architecture = "amd64"
+    else:
+        architecture = platform.machine().lower()
     # The actual catalog connection has already passed the platform volume checks.
     return ManagedRuntimeProvenanceV1(
         catalog_generation_sha256=bytes_digest(repository.original_generation),
@@ -82,7 +87,7 @@ def _current(repository: AuthorityRepository) -> ManagedRuntimeProvenanceV1:
         if isinstance(profile, AuthorityRuntime)
         else None,
         runtime_platform=system,
-        runtime_architecture=platform.machine().lower(),
+        runtime_architecture=architecture,
         filesystem=filesystem,
         python_implementation=sys.implementation.name,
         python_version=platform.python_version(),
