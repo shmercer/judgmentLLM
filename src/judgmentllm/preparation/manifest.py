@@ -867,6 +867,17 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
         default=None, exclude_if=lambda value: value is None
     )
 
+    managed_decisions_retry_version: Literal[1] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("managed_decisions_retry_version", mode="before")
+    @classmethod
+    def _retry_version(cls, value: object) -> object:
+        if value is not None and (type(value) is not int or value != 1):
+            raise ValueError("managed Decisions retry version must be integer 1")
+        return value
+
     @field_validator("schema_version", mode="before")
     @classmethod
     def _version(cls, value: object) -> object:

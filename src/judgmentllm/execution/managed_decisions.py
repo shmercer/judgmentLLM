@@ -3,13 +3,26 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
+from shutil import copyfileobj
+from tempfile import TemporaryFile
+from typing import Literal
 
-from judgmentllm._bulk_dispatch import BulkDispatch, BulkQuotaDeferred, presenting
+from judgmentllm._bulk_dispatch import (
+    BulkDispatch,
+    BulkQuotaDeferred,
+    presenting,
+    presenting_managed_scoring,
+)
 from judgmentllm.config import RunSpecification, RunSpecV4
 from judgmentllm.decisions.interpretation import interpret_decisions, outcome_vector
+from judgmentllm.decisions.managed_cuts import (
+    bind_decisions_operation_cut,
+    decisions_operation_cut,
+    freeze_decisions_cut,
+)
 from judgmentllm.decisions.records import (
     DECISIONS_RESPONSE_MAX_BYTES,
     GeminiDecisionsContextV1,
@@ -25,10 +38,19 @@ from judgmentllm.decisions.transport import (
 )
 from judgmentllm.evidence import EvidenceIdentity, UsageContext
 from judgmentllm.execution.cancellation import cancel_owned
+from judgmentllm.execution.decisions_retry_basis import decisions_retry_basis
 from judgmentllm.execution.evidence import (
     committed_authorization,
     failed_invocation_receipt,
     received_evidence_receipt,
+)
+from judgmentllm.execution.live_retry_selection import (
+    LiveResearchID,
+    LiveRetryMember,
+    LiveRetryOperation,
+    latest_live_operation,
+    live_operation_open,
+    register_live_retry,
 )
 from judgmentllm.execution.processing import unsuccessful
 from judgmentllm.execution.retry import (
@@ -56,9 +78,14 @@ from judgmentllm.persistence.bulk import (
     event_high_water,
 )
 from judgmentllm.persistence.decisions_account import (
+    NativeDecisionsAccountProofV1,
     OpenAIDecisionsAccountProofV1,
     recording_decisions_account,
+    recording_native_decisions_account,
     register_account_proof,
+)
+from judgmentllm.persistence.decisions_retry_authority import (
+    has_decisions_retry_authority,
 )
 from judgmentllm.persistence.evidence import (
     AuthorizationCommitment,
@@ -77,6 +104,7 @@ from judgmentllm.persistence.hashing import (
 )
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
+    AttemptRecord,
     FailureEvidence,
     IntegrityError,
     RunRecord,
@@ -92,7 +120,10 @@ from judgmentllm.persistence.receipts import (
     ResponseReceipt,
     read_acknowledgment,
 )
-from judgmentllm.persistence.transport_receipts import read_transport_commitment
+from judgmentllm.persistence.transport_receipts import (
+    publish_transport_commitment,
+    read_transport_commitment,
+)
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
@@ -293,11 +324,19 @@ async def execute_managed_decisions(
     *,
     expected_seal: str,
     spec: RunSpecification | None,
-) -> None:
-    """Schedule only original never-dispatched live attempts under checked ownership."""
+    retry_action: Literal["retry", "new", "resume"] | None = None,
+    retry_selection: Iterable[LiveResearchID] | None = None,
+    original_cut_id: str | None = None,
+    check_budget: Callable[[], None] | None = None,
+) -> LiveRetryOperation | None:
+    """Schedule originals or advance one saved synthetic Decisions selection."""
     if not isinstance(adapter, _LiveDecisions | MockDecisionsAdapter):
         raise IntegrityError(
             "Managed live scheduling requires a qualified Decisions route."
+        )
+    if retry_action is not None and not isinstance(adapter, MockDecisionsAdapter):
+        raise LifecycleError(
+            "unsupported_capability", "Production Decisions retry is closed."
         )
     with (
         managed_executor(ManagedCatalog(root, wait_for_scope=True), run_id) as executor,
@@ -379,13 +418,75 @@ async def execute_managed_decisions(
                     execution_spec.execution.bulk_limits,
                     prior_debits=prior_debits,
                 )
+        # If a process stopped after committing its last response, close that
+        # outcome before a later original or disjoint operation can add rows.
+        _finish_decisions_retry_cut(executor, check_budget)
+        operation = None
+        if retry_action is not None:
+            if retry_action == "resume":
+                with executor.repository(read_only=True) as repository:
+                    operation = latest_live_operation(repository, run_id)
+            else:
+                operation = register_live_retry(
+                    executor,
+                    retry_selection,
+                    action=retry_action,
+                    verify_credential=lambda _: None,
+                    decisions=True,
+                    decisions_original_cut=original_cut_id,
+                    check_budget=check_budget,
+                )
+            if operation is None:
+                return None
+            if check_budget is not None:
+                check_budget()
+            with executor.repository(read_only=True) as repository:
+                if not live_operation_open(repository, run_id, operation):
+                    return operation
+                if latest_live_operation(repository, run_id) != operation:
+                    raise IntegrityError("Another Decisions retry selection is active.")
+        with executor.repository() as repository:
             with repository.execution_transaction(run_id, executor.owner.token):
                 if not cancelled and run.state != "running":
-                    repository.transition("run", run_id, run_id, "running")
+                    repository.transition(
+                        "run",
+                        run_id,
+                        run_id,
+                        "running",
+                        authorization_id=operation.operation_id if operation else None,
+                    )
 
-        async def forward(work: ExecutionWork) -> None:
-            submission = claim_managed_decisions_work(
-                executor, adapter, execution_spec, work, preparation_seal=expected_seal
+        async def forward(
+            work: ExecutionWork, member: LiveRetryMember | None = None
+        ) -> None:
+            retry = (
+                (operation, member)
+                if operation is not None and member is not None
+                else None
+            )
+            if check_budget is not None:
+                check_budget()
+            interrupted = None
+            if retry is not None:
+                with executor.repository(read_only=True) as repository:
+                    current = repository.get_submission_for_attempt(
+                        run_id, work.attempt_id
+                    )
+                    if (
+                        current is not None
+                        and repository.has_local_interruption(
+                            run_id, current.submission_id, state=current.state
+                        )
+                        and current.state == "submitting"
+                    ):
+                        interrupted = current
+            submission = interrupted or claim_managed_decisions_work(
+                executor,
+                adapter,
+                execution_spec,
+                work,
+                preparation_seal=expected_seal,
+                retry=retry,
             )
             while True:
                 changed = bulk.changed if bulk is not None else None
@@ -403,6 +504,8 @@ async def execute_managed_decisions(
                         admission_limit=2**63 - 1,
                         preparation_seal=expected_seal,
                         bulk=bulk,
+                        retry=retry,
+                        check_budget=check_budget,
                     )
                     if isinstance(adapter, MockDecisionsAdapter):
                         response = await recover_managed_decisions_response(
@@ -468,7 +571,7 @@ async def execute_managed_decisions(
                     for work in work_page:
                         group.create_task(action(work))
 
-        if isinstance(adapter, MockDecisionsAdapter):
+        if isinstance(adapter, MockDecisionsAdapter) and operation is None:
             original_service = adapter
 
             async def reconcile(work: ExecutionWork) -> None:
@@ -498,8 +601,20 @@ async def execute_managed_decisions(
 
             await process_pages(_MOCK_OUTSTANDING, reconcile)
         if cancelled:
-            return
-        await process_pages(_UNTOUCHED, forward)
+            return operation
+        if operation is None:
+            await process_pages(_UNTOUCHED, forward)
+        else:
+            assert isinstance(adapter, MockDecisionsAdapter)
+            await _advance_decisions_selection(
+                executor,
+                prepared,
+                execution_spec,
+                adapter,
+                operation,
+                forward,
+                check_budget,
+            )
 
         with executor.repository() as repository:
             summary = repository.summary(run_id)
@@ -512,6 +627,189 @@ async def execute_managed_decisions(
             )
             with repository.execution_transaction(run_id, executor.owner.token):
                 repository.transition("run", run_id, run_id, state)
+        if operation is not None:
+            _finish_decisions_retry_cut(executor, check_budget)
+        return operation
+
+
+def _finish_decisions_retry_cut(
+    executor: ManagedExecutor, check_budget: Callable[[], None] | None
+) -> None:
+    run_id = executor.run_id
+    with executor.repository(read_only=True) as repository:
+        operation = latest_live_operation(repository, run_id)
+        if (
+            operation is None
+            or not operation.physical_count
+            or live_operation_open(repository, run_id, operation)
+            or decisions_operation_cut(
+                repository, run_id, operation.operation_id, operation.selector_sha256
+            )
+            is not None
+        ):
+            return
+    if check_budget is not None:
+        check_budget()
+    frozen = freeze_decisions_cut(
+        ManagedCatalog(executor.root, wait_for_scope=True), run_id
+    )
+    with (
+        executor.repository() as repository,
+        repository.execution_transaction(run_id, executor.owner.token),
+    ):
+        bind_decisions_operation_cut(
+            repository,
+            run_id,
+            operation.operation_id,
+            operation.selector_sha256,
+            frozen,
+        )
+
+
+async def _advance_decisions_selection(
+    executor: ManagedExecutor,
+    prepared: DecisionsPreparedRun,
+    spec: RunSpecV4,
+    adapter: MockDecisionsAdapter,
+    operation: LiveRetryOperation,
+    forward: Callable[
+        [ExecutionWork, LiveRetryMember], Coroutine[object, object, None]
+    ],
+    check_budget: Callable[[], None] | None,
+) -> None:
+    run_id = executor.run_id
+
+    async def recover(work: ExecutionWork) -> None:
+        response = await recover_managed_decisions_response(executor, adapter, work)
+        if response is not None:
+            retain_decisions_response(
+                executor, spec, work, response, synthetic_adapter=adapter
+            )
+
+    with TemporaryFile("w+b", dir=executor.root) as spool:
+        with executor.repository(read_only=True) as repository:
+            with repository.open_retained_artifact(
+                run_id, operation.members, max_bytes=operation.members.byte_length
+            ) as saved:
+                copyfileobj(saved, spool, length=256 * 1024)
+        spool.seek(0)
+        last = -1
+        remaining = operation.physical_count
+        while remaining:
+            if check_budget is not None:
+                check_budget()
+            page: list[tuple[LiveRetryMember, ExecutionWork, bool]] = []
+            with (
+                executor.repository() as repository,
+                prepared.use_managed_repository(repository),
+            ):
+                for _ in range(min(spec.execution.concurrency, remaining)):
+                    line = spool.readline(65537)
+                    member = LiveRetryMember.model_validate_json(line)
+                    if (
+                        len(line) > 65536
+                        or canonical_bytes(member) + b"\n" != line
+                        or member.ordinal <= last
+                    ):
+                        raise IntegrityError(
+                            "Registered Decisions selection is invalid."
+                        )
+                    last = member.ordinal
+                    remaining -= 1
+                    current = repository.get_attempt_for_request(
+                        run_id, member.request_uid, attempt_number=2
+                    )
+                    if current is not None and current.state in {
+                        "normalized",
+                        "not_submitted",
+                        "errored",
+                        "cancelled",
+                    }:
+                        continue
+                    work = _prepare_decisions_retry(
+                        repository, executor, prepared, operation, member
+                    )
+                    can_send = current is None or current.state in {
+                        "prepared",
+                        "claimed",
+                    }
+                    if current is not None and current.state == "submitting":
+                        can_send = repository.has_local_interruption(
+                            run_id, work.submission_id
+                        )
+                    page.append((member, work, can_send))
+            expired = False
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for member, work, unsent in page:
+                        group.create_task(
+                            forward(work, member) if unsent else recover(work)
+                        )
+            except* TimeoutError:
+                expired = True
+            if expired:
+                raise TimeoutError("Decisions retry deadline elapsed.")
+        if spool.read(1):
+            raise IntegrityError(
+                "Registered Decisions selection contains trailing data."
+            )
+
+
+def _prepare_decisions_retry(
+    repository: AuthorityRepository,
+    executor: ManagedExecutor,
+    prepared: DecisionsPreparedRun,
+    operation: LiveRetryOperation,
+    member: LiveRetryMember,
+) -> ExecutionWork:
+    run_id = executor.run_id
+    request_uid = member.request_uid
+    attempt_id = stable_id("attempt", run_id, request_uid, 2)
+    original_id = member.basis.original_attempt_id
+    assert original_id is not None
+    identity = physical_identity(run_id, request_uid, attempt_id)
+    parent = prepared.transport_for_attempt(original_id)
+    dependency = prepared.dependency_for_request(request_uid)
+    wire = prepared.prepare_transport_attempt(dependency, identity, parent=parent)
+    if (
+        wire.transport_commitment.model_copy(
+            update={"identity": parent.identity, "parent_commitment_sha256": None}
+        )
+        != parent
+    ):
+        raise IntegrityError(
+            "Decisions retry differs from the original physical request."
+        )
+    prior = repository.get_attempt_for_request(run_id, request_uid, attempt_number=2)
+    if prior is None:
+        if decisions_retry_basis(repository, run_id, request_uid) != member.basis:
+            raise IntegrityError("Decisions retry lost its original failure evidence.")
+        with repository.execution_transaction(run_id, executor.owner.token):
+            receipt = publish_transport_commitment(
+                repository.receipt_store(run_id), wire.transport_commitment
+            )
+            repository.register_artifact(run_id, receipt)
+            repository.create_attempt(
+                AttemptRecord(
+                    run_id=run_id,
+                    attempt_id=attempt_id,
+                    request_uid=request_uid,
+                    attempt_number=2,
+                    authorization_id=operation.operation_id,
+                    prompt_sha256=wire.prompt_sha256,
+                    payload_sha256=wire.payload_sha256,
+                    membership_sha256=wire.transport_commitment.membership_sha256,
+                ),
+                wire.task_ids,
+            )
+    elif (
+        prior.attempt_id != attempt_id
+        or prior.authorization_id != operation.operation_id
+    ):
+        raise IntegrityError("Registered Decisions attempt differs from its selection.")
+    return ExecutionWork(
+        dependency, wire, attempt_id, identity.submission_id, identity.correlation_id
+    )
 
 
 def cancel_managed_decisions(root: Path, run_id: str) -> None:
@@ -536,6 +834,7 @@ def _require_live_route(
     adapter: ProviderAdapter,
     wire: PreparedDecisionsRequestV1,
     preparation_seal: str | None,
+    retry: tuple[LiveRetryOperation, LiveRetryMember] | None = None,
 ) -> None:
     if not (
         type(manifest) is ExecutableRunManifestV8
@@ -567,13 +866,40 @@ def _require_live_route(
             "Managed Decisions work requires its original preparation seal."
         )
     manifest.verify_bound_start_identity(repository.root, run.created_at)
-    if (
-        repository.get_attempt(
-            run.run_id, wire.transport_commitment.identity.attempt_id
-        ).attempt_number
-        > 1
-    ):
+    attempt = repository.get_attempt(
+        run.run_id, wire.transport_commitment.identity.attempt_id
+    )
+    if attempt.attempt_number > 1:
         require_explicit_retry_account(manifest)
+        if retry is None:
+            raise IntegrityError(
+                "Managed Decisions retry requires a checked operation."
+            )
+        operation, member = retry
+        if (
+            not isinstance(adapter, MockDecisionsAdapter)
+            or not has_decisions_retry_authority(
+                repository,
+                run.run_id,
+                embedded_version=manifest.managed_decisions_retry_version,
+            )
+            or attempt.attempt_number != 2
+            or attempt.authorization_id != operation.operation_id
+            or member.request_uid != attempt.request_uid
+            or latest_live_operation(repository, run.run_id) != operation
+            or decisions_retry_basis(
+                repository,
+                run.run_id,
+                attempt.request_uid,
+                registered_attempt_id=attempt.attempt_id,
+            )
+            != member.basis
+        ):
+            raise IntegrityError(
+                "Managed Decisions retry lost its checked authorization."
+            )
+    elif retry is not None:
+        raise IntegrityError("The retry operation cannot forward original work.")
 
 
 def claim_managed_decisions_work(
@@ -583,6 +909,7 @@ def claim_managed_decisions_work(
     work: ExecutionWork,
     *,
     preparation_seal: str | None = None,
+    retry: tuple[LiveRetryOperation, LiveRetryMember] | None = None,
 ) -> SubmissionRecord:
     """Claim exact authorized work and bind its capture policy before dispatch."""
     executor.require_dispatch_scope()
@@ -611,7 +938,9 @@ def claim_managed_decisions_work(
     owner_token = executor.owner.token
     with executor.repository() as repository:
         manifest = _load_manifest(repository, run_id, unsealed=False)
-        _require_live_route(repository, manifest, adapter, wire, preparation_seal)
+        _require_live_route(
+            repository, manifest, adapter, wire, preparation_seal, retry
+        )
         attempt = repository.get_attempt(run_id, work.attempt_id)
         store = repository.receipt_store(run_id)
         if (
@@ -644,7 +973,9 @@ def claim_managed_decisions_work(
             )
         with repository.execution_transaction(run_id, owner_token):
             if existing is None:
-                if attempt.attempt_number != 1 or attempt.authorization_id is not None:
+                if retry is None and (
+                    attempt.attempt_number != 1 or attempt.authorization_id is not None
+                ):
                     raise IntegrityError(
                         "Managed Decisions retry lacks its checked authorization."
                     )
@@ -692,6 +1023,8 @@ async def forward_managed_decisions(
     fault: Fault | None = None,
     preparation_seal: str | None = None,
     bulk: BulkDispatch | None = None,
+    retry: tuple[LiveRetryOperation, LiveRetryMember] | None = None,
+    check_budget: Callable[[], None] | None = None,
 ) -> None:
     """Forward a route-admitted live Decisions request after its checked intent."""
     wire = work.prepared
@@ -719,10 +1052,21 @@ async def forward_managed_decisions(
     with executor.repository(read_only=True) as repository:
         run_id = executor.run_id
         manifest = _load_manifest(repository, run_id, unsealed=False)
-        _require_live_route(repository, manifest, adapter, wire, preparation_seal)
+        _require_live_route(
+            repository, manifest, adapter, wire, preparation_seal, retry
+        )
         store = repository.receipt_store(run_id)
         authorization = read_authorization(store)
         manifest_sha256 = repository.get_manifest(run_id).artifact.sha256
+        bind_production_account = (
+            isinstance(adapter, (GeminiDecisionsAdapter, TypeSafeDecisionsAdapter))
+            and isinstance(manifest, ExecutableRunManifestV8)
+            and has_decisions_retry_authority(
+                repository,
+                run_id,
+                embedded_version=manifest.managed_decisions_retry_version,
+            )
+        )
         if (
             authorization is None
             or authorization.manifest_sha256 != manifest_sha256
@@ -750,13 +1094,50 @@ async def forward_managed_decisions(
             limits=spec.execution.bulk_limits,
             method="request_v1",
         )
-    permit = executor.commit_scoring_intent(
-        submission,
-        reservation,
-        evidence_bytes=evidence_bytes,
-        admission_limit=admission_limit,
-    )
-    permit.consume(work.submission_id)
+
+    def require_budget() -> None:
+        if check_budget is not None:
+            check_budget()
+
+    if retry is None:
+        permit = executor.commit_scoring_intent(
+            submission,
+            reservation,
+            evidence_bytes=evidence_bytes,
+            admission_limit=admission_limit,
+        )
+        permit.consume(work.submission_id)
+
+    def consume_retry(submission_id: str) -> None:
+        # Run in the adapter's guarded physical forwarding context. No await
+        # occurs between these checks and the adapter crossing that boundary.
+        require_budget()
+        if submission_id != work.submission_id:
+            raise IntegrityError("Decisions retry permit differs from its submission.")
+        if submission.state == "submitting":
+            guarded = executor.rearm_interrupted_scoring(submission, require_budget)
+        else:
+            guarded = executor.commit_scoring_intent(
+                submission,
+                reservation,
+                require_budget,
+                evidence_bytes=evidence_bytes,
+                admission_limit=admission_limit,
+            )
+        try:
+            require_budget()
+            guarded.consume(submission_id)
+            require_budget()
+        except TimeoutError:
+            with executor.repository() as repository:
+                with repository.execution_transaction(run_id, executor.owner.token):
+                    if not repository.record_local_forwarding(
+                        run_id, submission_id, rearm=False
+                    ):
+                        raise IntegrityError(
+                            "Could not retain the unspent Decisions send boundary."
+                        ) from None
+            raise
 
     async def submit() -> ProviderAcknowledgmentV2:
         try:
@@ -798,6 +1179,24 @@ async def forward_managed_decisions(
         return accepted
 
     async def submit_checked() -> ProviderAcknowledgmentV2:
+        if bind_production_account:
+
+            def bind_native(proof: NativeDecisionsAccountProofV1) -> None:
+                if (
+                    proof.manifest_sha256 != manifest_sha256
+                    or proof.identity != physical
+                    or proof.payload_sha256 != wire.payload_sha256
+                ):
+                    raise IntegrityError(
+                        "Managed credential proof differs from the sealed invocation."
+                    )
+                with executor.repository() as repository:
+                    register_account_proof(
+                        repository, None, proof, owner_token=executor.owner.token
+                    )
+
+            with recording_native_decisions_account(manifest_sha256, bind_native):
+                return await submit()
         if not isinstance(adapter, OpenAIDecisionsAdapter):
             return await submit()
 
@@ -826,7 +1225,12 @@ async def forward_managed_decisions(
         if bulk is not None and reservation is not None
         else nullcontext()
     )
-    with bulk_scope:
+    with (
+        bulk_scope,
+        presenting_managed_scoring(consume_retry, at_send=True)
+        if retry is not None
+        else nullcontext(),
+    ):
         accepted = await submit_checked()
     if fault is not None:
         fault("after_submit", wire.request_uid)

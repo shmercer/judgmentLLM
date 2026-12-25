@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
@@ -31,6 +32,7 @@ from judgmentllm.cli_controls import (
 from judgmentllm.config import RunSpecV2, RunSpecV3, RunSpecV4, load_run_spec
 from judgmentllm.decisions.handoff import DecisionsDeliveryKind
 from judgmentllm.decisions.records import DecisionsPreparationBindingV1
+from judgmentllm.execution.live_retry_selection import LiveResearchID
 from judgmentllm.installed_identity import (
     read_installed_identity,
     read_managed_installation,
@@ -55,6 +57,7 @@ from judgmentllm.lifecycle import (
     grouped_decisions_preparation_identity,
     initialize_managed_store,
     list_runs,
+    managed_decisions_retry,
     open_decisions_results,
     prepare_grouped_decisions,
     prepare_managed_generative_live,
@@ -143,6 +146,7 @@ def main(
                 "decisions-saved-run-v1",
                 "decisions-verified-delivery-v1",
                 "decisions-retry-selection-v1",
+                "managed-decisions-retry-v1",
                 "generative-original-live-v1",
                 "managed-generative-live-retry-v1",
             )
@@ -1142,7 +1146,10 @@ def runs_decisions_eligibility(
 def runs_retry_decisions(
     run: HandoffRunOption,
     store: Annotated[Path, typer.Option(help="Original local run store.")],
-    operation_id: Annotated[str, typer.Option(help="Stable retry selection ID.")],
+    operation_id: Annotated[
+        str | None,
+        typer.Option(help="Saved outcome ID or legacy synthetic selection ID."),
+    ] = None,
     handoff_sha256: Annotated[
         str | None, typer.Option(help="Original verified cut digest.")
     ] = None,
@@ -1168,8 +1175,92 @@ def runs_retry_decisions(
             help="Stream common Decisions progress to a draining stderr pipe.",
         ),
     ] = False,
+    inspect: Annotated[
+        bool, typer.Option(help="Inspect exact native eligibility offline.")
+    ] = False,
+    action: Annotated[
+        Literal["retry", "new", "resume", "outcome"] | None, typer.Option()
+    ] = None,
+    assessment: Annotated[
+        list[str] | None,
+        typer.Option(
+            click_type=ClickTuple([str, str]),
+            metavar="ITEM TRAIT",
+            help="Exact item and trait. Repeat for all members of a group.",
+        ),
+    ] = None,
+    occurrence_id: Annotated[
+        list[str] | None, typer.Option(help="Exact saved comparison occurrence.")
+    ] = None,
+    selection_file: Annotated[
+        Path | None, typer.Option(help="Bounded-read UTF-8 JSONL research IDs.")
+    ] = None,
+    page_size: Annotated[int, typer.Option(min=1, max=4096)] = 256,
+    cursor: Annotated[str | None, typer.Option()] = None,
+    deadline_seconds: Annotated[float | None, typer.Option(min=0.0)] = None,
 ) -> None:
-    """Run a supported selection or recover that operation using its saved ID."""
+    """Inspect native eligibility or advance a saved synthetic Decisions retry."""
+    if operation_id is None or action is not None or inspect:
+        from pydantic import RootModel
+
+        selectors = sum(
+            (bool(assessment), bool(occurrence_id), selection_file is not None)
+        )
+        if (
+            (inspect and action not in (None, "retry"))
+            or (not inspect and cursor is not None)
+            or (operation_id is not None and action != "outcome")
+            or (action in {"resume", "outcome"} and (selectors or all_eligible))
+            or selectors > 1
+            or (all_eligible and selectors)
+            or (progress_v2 and (not json_output or inspect or action == "outcome"))
+            or (mock_fixture is not None and (inspect or action == "outcome"))
+            or handoff_sha256 is not None
+            or task
+            or register_only
+            or config is not None
+        ):
+            fail(
+                "usage",
+                "Use one scientific selector with the appropriate Decisions retry action.",
+            )
+            return
+        perform(
+            lambda: RootModel(
+                managed_decisions_retry(
+                    run,
+                    store=store,
+                    action=action or "retry",
+                    inspect=inspect,
+                    selection=_research_selection(
+                        assessment, occurrence_id, selection_file
+                    )
+                    if selectors
+                    else None,
+                    page_size=page_size,
+                    cursor=cursor,
+                    operation_id=operation_id,
+                    deadline_seconds=deadline_seconds,
+                    mock=_mock(None, mock_fixture, False, False),
+                    decisions_progress=decisions_progress if progress_v2 else None,
+                )
+            ),
+            inspect_on_error=False,
+            command="runs retry-decisions",
+        )
+        return
+    if (
+        assessment
+        or occurrence_id
+        or selection_file is not None
+        or cursor is not None
+        or deadline_seconds is not None
+    ):
+        fail(
+            "usage",
+            "Use the saved-run Decisions retry action for scientific selectors.",
+        )
+        return
     if progress_v2 and (not json_output or register_only):
         fail("usage", "--decisions-progress requires JSON retry execution.")
         return
@@ -1188,6 +1279,27 @@ def runs_retry_decisions(
         ),
         processing=not register_only,
     )
+
+
+def _research_selection(
+    assessment: list[str] | None,
+    occurrence_id: list[str] | None,
+    selection_file: Path | None,
+) -> Iterator[LiveResearchID]:
+    if selection_file is not None:
+        with selection_file.open("rb") as source:
+            while raw := source.readline(65537):
+                if len(raw) > 65536:
+                    raise LifecycleError(
+                        "validation", "A retry selector row exceeds 64 KiB."
+                    )
+                yield LiveResearchID.model_validate_json(raw)
+    elif occurrence_id is not None:
+        for uid in occurrence_id:
+            yield LiveResearchID(pair_uid=uid)
+    else:
+        for item, trait in cast(list[tuple[str, str]], assessment):
+            yield LiveResearchID(item_id=item, trait=trait)
 
 
 @results_app.command("export")
@@ -1305,6 +1417,12 @@ def results_publish_decisions(
     cut_id: Annotated[
         str | None, typer.Option(help="Regenerate an exact saved managed cut.")
     ] = None,
+    scope: Annotated[
+        Literal["original", "cumulative"] | None,
+        typer.Option(
+            help="Publish the saved original cut or the current cumulative cut.",
+        ),
+    ] = None,
 ) -> None:
     """Publish a comparative V5 or settled Decisions rubric cut offline."""
     perform(
@@ -1315,6 +1433,7 @@ def results_publish_decisions(
             source_quiescent=source_quiescent,
             snapshot=snapshot,
             cut_id=cut_id,
+            scope=scope,
         )
     )
 

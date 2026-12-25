@@ -113,6 +113,7 @@ class AuthorityRepository(Repository):
         evidence_bytes: int,
         admission_limit: int,
         bulk_reservation: BulkReservation | None = None,
+        check_budget: Callable[[], None] | None = None,
     ) -> None:
         """Reserve and persist before the live owner may cross its send boundary.
 
@@ -164,6 +165,8 @@ class AuthorityRepository(Repository):
             self.transition(
                 "submission", current.run_id, current.submission_id, "submitting"
             )
+            if check_budget is not None:
+                check_budget()
 
     def record_reserved_fact(
         self,

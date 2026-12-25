@@ -164,6 +164,7 @@ class ManagedExecutor:
         self,
         prepared: SubmissionRecord,
         bulk_reservation: BulkReservation | None = None,
+        check_budget: Callable[[], None] | None = None,
         /,
         *,
         evidence_bytes: int,
@@ -183,7 +184,29 @@ class ManagedExecutor:
                 evidence_bytes=evidence_bytes,
                 admission_limit=admission_limit,
                 bulk_reservation=bulk_reservation,
+                check_budget=check_budget,
             )
+        self.require_live()
+        return _DispatchPermit(self, prepared.submission_id)
+
+    def rearm_interrupted_scoring(
+        self, prepared: SubmissionRecord, check_budget: Callable[[], None]
+    ) -> _DispatchPermit:
+        """Reissue a live permit only for a checked local no-forward fact."""
+        self.require_dispatch_scope()
+        if prepared.run_id != self.run_id:
+            raise OwnershipError("Managed scoring intent belongs to another run.")
+        with self.repository() as repository:
+            with repository.execution_transaction(self.run_id, self.owner.token):
+                if repository.get_submission(
+                    self.run_id, prepared.submission_id
+                ) != prepared or not repository.record_local_forwarding(
+                    self.run_id, prepared.submission_id, rearm=True
+                ):
+                    raise OwnershipError(
+                        "Managed scoring has no checked local no-forward fact."
+                    )
+                check_budget()
         self.require_live()
         return _DispatchPermit(self, prepared.submission_id)
 

@@ -703,9 +703,12 @@ def perform(
     human_summary: Callable[[_Model], tuple[str, ...]] | None = None,
     inspect_on_error: bool = True,
     max_response_bytes: int | None = None,
+    command: str | None = None,
 ) -> None:
     """Call one public service and present its typed outcome without interpretation of judgments."""
     invocation = _current()
+    if command is not None:
+        invocation.command = command
     invocation.inspect_on_error = inspect_on_error
     seen_warnings: set[str] = set()
 

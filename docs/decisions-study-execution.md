@@ -161,14 +161,63 @@ display fields. [Exact preview tracking](https://github.com/shmercer/judgmentLLM
 
 ## Inspect a possible new attempt
 
+For a managed Decisions saved run, inspect eligible groups and local blockers
+without credentials. The report counts scientific units separately from
+physical requests. A paged request includes the full group and its disposition.
+
+```bash
+judgmentllm runs retry-decisions --store active --run study --inspect --json
+judgmentllm runs retry-decisions --store active --run study --action outcome --json
+```
+
+Production Luna, Gemini Decision 1 and JEV retry is closed, and automatic
+retry is OFF. Existing original recovery stays available. On a new managed
+synthetic run with a fully eligible failed group, use the default retry action
+to select all eligible work. Select a direct group by repeating
+`--assessment ITEM TRAIT` for every member, or choose exact comparative
+occurrences with `--occurrence-id`. A JSON Lines selection file can hold
+`item_id` and `trait` or a `pair_uid` per comparison occurrence. An empty file
+selects nothing. Identical selections recover their registered operation.
+Use `--action new` for a different later disjoint selection. Use
+`--action resume` to advance the saved operation, or `--action outcome` to read
+it locally. An optional `--operation-id` on outcome opens an earlier operation.
+`--deadline-seconds` limits inspection, outcome reads and retry execution.
+If the deadline expires after registration and before forwarding, resume the
+saved selection. Outcome reports work held at that boundary as
+`registered_unsent`.
+
+The first nonempty selection pins the pre-retry cut. Publish that cut and the
+current cumulative cut into separate destinations. Both publications use the
+existing verified Decisions handoff and can be reopened without dispatch.
+New managed runs record retry readiness privately alongside the sealed
+preparation. The detached source seal keeps the V5 reader format.
+
+```bash
+judgmentllm results publish-decisions --store active --run study \
+  --scope original --destination original-results --json
+judgmentllm results publish-decisions --store active --run study \
+  --scope cumulative --destination cumulative-results --json
+```
+
+A settled nonempty operation supplies `operation.result_reference` and
+`operation.usage_reference`. Both name the same immutable cut and provide
+the SHA-256 of their respective result or physical usage companion. The cut
+includes originals and retry rows through that operation. Later disjoint
+operations have their own cuts. To reopen this exact outcome, pass either
+reference's `cut_id` to `results publish-decisions --cut-id`, then use
+`results read-decisions --kind results` or `--kind physical` with the returned
+handoff digest.
+
+### Historical synthetic selections
+
 Use `runs decisions-eligibility --run RUN --store STORE --handoff-sha256 DIGEST`
 with a V5 cut. It pages stable task IDs and explains which members are eligible,
 ineligible, unresolved or outside verified retry scope. Ordinary original-run
 recovery is independent of this decision.
 
-The credential-free synthetic route supports an explicitly selected subset or
+The historical synthetic selector supports an explicitly selected subset or
 all verified synthetic refusals from the cut, with up to 1024 members per
-operation. Bound synthetic comparisons are limited to original continuation.
+operation. Historical bound synthetic comparisons remain original-only.
 For supported selections, use `runs retry-decisions --operation-id ID --handoff-sha256 DIGEST`
 with either `--all-eligible` or repeated `--task ID` options. The exact
 selection and failure basis are durable before forwarding. To test registration

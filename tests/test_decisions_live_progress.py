@@ -506,6 +506,7 @@ def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
         "decisions-saved-run-v1",
         "decisions-verified-delivery-v1",
         "decisions-retry-selection-v1",
+        "managed-decisions-retry-v1",
         "generative-original-live-v1",
         "managed-generative-live-retry-v1",
     ]
