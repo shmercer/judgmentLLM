@@ -516,6 +516,8 @@ def fail(
         and invocation.inspect_on_error
         and invocation.command
         not in {
+            # Generic run status cannot prove a Batch preparation.
+            "batch prepare",
             "batch verify-gemini-preparation",
             "runs preparation-proof",
             "results publish-decisions",
