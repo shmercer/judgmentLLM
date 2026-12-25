@@ -29,6 +29,7 @@ from judgmentllm.persistence.models import (
     IntegrityError,
     RetryAuthorization,
 )
+from judgmentllm.persistence.native_batch import stopped
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.freezing import chunks
@@ -254,8 +255,12 @@ def register_live_retry(
                 "unsupported_capability",
                 "This saved run supports original continuation only.",
             )
-        if repository.get_run(run_id).state == "cancelled":
-            raise LifecycleError("validation", "This saved run has been cancelled.")
+        if repository.get_run(run_id).state == "cancelled" or stopped(
+            repository, run_id
+        ):
+            raise LifecycleError(
+                "validation", "Local scheduling has stopped for this saved run."
+            )
         if automatic and (policy is None or not policy.automatic_retry):
             return None
         seal = repository.get_manifest(run_id).artifact.sha256
@@ -380,6 +385,12 @@ def register_live_retry(
 
             original_cut = stage_managed_live_original(repository, run_id)
         with repository.execution_transaction(run_id, executor.owner.token):
+            if repository.get_run(run_id).state == "cancelled" or stopped(
+                repository, run_id
+            ):
+                raise LifecycleError(
+                    "validation", "Local scheduling has stopped for this saved run."
+                )
             if check_budget is not None:
                 check_budget()
             store = repository.receipt_store(run_id)

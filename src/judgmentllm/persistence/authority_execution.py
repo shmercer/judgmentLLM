@@ -135,19 +135,18 @@ def stop_managed_scheduling(root: Path, run_id: str, seal: str) -> None:
                 "validation", "Local stop requires the original saved run seal."
             )
         manifest = _load_manifest(repository, run_id, unsealed=False)
-        if isinstance(
-            manifest,
-            (
-                ExecutableRunManifestV13,
-                ExecutableRunManifestV14,
-                ExecutableRunManifestV20,
-            ),
+        if (
+            isinstance(
+                manifest,
+                (
+                    ExecutableRunManifestV13,
+                    ExecutableRunManifestV14,
+                    ExecutableRunManifestV20,
+                ),
+            )
+            or manifest.managed_live_retry is not None
         ):
             record_stop(repository, run_id, None, remote=False)
-        elif manifest.managed_live_retry is not None:
-            with repository.transaction():
-                if run.state not in {"cancelled", "completed"}:
-                    repository.transition("run", run_id, run_id, "cancelled")
         else:
             raise LifecycleError(
                 "unsupported_capability",

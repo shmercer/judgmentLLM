@@ -154,6 +154,7 @@ def generative_witnesses(
     env: dict[str, str],
     *,
     require_current_workflows: bool = False,
+    execution_controls: bool = False,
 ) -> None:
     driver = scratch / "generative-witness.R"
     driver.write_bytes((HERE / "generative.R").read_bytes())
@@ -168,8 +169,10 @@ def generative_witnesses(
         ("gemini", "live", "resume"),
         ("openai", "live", "lose-response"),
     ]
-    if package == "rubricLLM":
+    if package == "rubricLLM" or execution_controls:
         cases.append(("openai", "live", "stop"))
+    if package == "pairwiseLLM" and execution_controls:
+        cases.append(("anthropic", "bulk_live", "stop"))
 
     def run_case(provider: str, mode: str, exercise: str) -> None:
         work = scratch / f"generative-{provider}-{exercise}"
@@ -489,6 +492,7 @@ def batch_scheduling_witnesses(
         phase("prepare")
         assert not events()
         if control == "local-stop":
+            phase("stop-local")
             phase("stop-local")
             phase("collect-stopped")
             phase("reopen-stopped")
@@ -1086,6 +1090,7 @@ def main() -> None:
             rscript,
             env,
             require_current_workflows=options.require_public_generative,
+            execution_controls="managed-execution-controls-v1" in capabilities,
         )
     elif options.require_public_generative:
         raise RuntimeError(

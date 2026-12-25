@@ -191,10 +191,8 @@ if (phase == "prepare") {
   invisible(tryCatch(advance(), error = identity))
   stopifnot(status()$data$unresolved_submissions == 1L, status()$data$attempts == 1L)
 } else if (phase == "stop") {
-  if (direct) {
-    stopped <- stop_scoring("prepared")
-    stopifnot(stopped$run_status == "cancelled")
-  }
+  stopped <- if (direct) stop_scoring("prepared") else stop_pairwise_live_run("prepared.json")
+  stopifnot(stopped$run_status == "cancelled")
 } else if (phase == "zero") {
   check_results(0L)
 } else if (phase == "partial") {

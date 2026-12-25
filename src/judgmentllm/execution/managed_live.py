@@ -64,6 +64,7 @@ from judgmentllm.persistence.models import (
     ManagedSchedulingStopped,
     SubmissionRecord,
 )
+from judgmentllm.persistence.native_batch import stopped
 from judgmentllm.persistence.original_live_account import (
     verify_original_live_credential,
 )
@@ -733,7 +734,9 @@ async def advance_managed_live_retry(
                 raise IntegrityError(
                     "This saved run has no managed live retry authority."
                 )
-            if run.state == "cancelled" and (automatic or action == "resume"):
+            if (run.state == "cancelled" or stopped(repository, run_id)) and (
+                automatic or action == "resume"
+            ):
                 return latest_live_operation(repository, run_id)
             adapter.validate_new_run(spec)
         if action == "resume":
@@ -764,7 +767,9 @@ async def advance_managed_live_retry(
                 raise IntegrityError(
                     "Managed live retry is held by another registered selection."
                 )
-            if repository.get_run(run_id).state == "cancelled":
+            if repository.get_run(run_id).state == "cancelled" or stopped(
+                repository, run_id
+            ):
                 return operation
             if any(
                 item.service_tier is not None and item.service_tier.requires_tier_review

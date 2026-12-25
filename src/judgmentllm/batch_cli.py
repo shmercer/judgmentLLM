@@ -1084,7 +1084,7 @@ def register_commands(app: typer.Typer) -> None:
             str | None,
             typer.Option(
                 "--expected-seal",
-                help="Original managed Batch seal for provider cancellation.",
+                help="Original managed Batch seal for local stop or provider cancellation.",
             ),
         ] = None,
         publish_settled_cut: Annotated[
@@ -1365,11 +1365,25 @@ def _batch_status_summary(status: BatchRunStatusV1) -> tuple[str, ...]:
         lines.append(
             "A rate-limit response was recorded for an unresolved provider operation. Acceptance remains uncertain."
         )
+    if status.batch.local_stop:
+        lines.append(
+            "Local scheduling stopped. Collect the original jobs to recover available results."
+        )
+        if status.executor_active:
+            lines.append(
+                "The active executor may still settle work admitted before local stop."
+            )
+    cancellation = status.batch.managed_cancellation
+    if cancellation is not None:
+        lines.append(
+            f"Provider cancel acknowledged for {cancellation.acknowledged} job(s). "
+            f"{cancellation.unresolved} request(s) remain unresolved."
+        )
     if jobs.uncertain:
         lines.append(
             "Keep this original. Collect accepted jobs and reconcile the uncertain operation before submitting replacement work."
         )
-    elif jobs.unsubmitted:
+    elif jobs.unsubmitted and not status.batch.local_stop:
         lines.append(
             "Use batch collect --wait --advance-waves on this run when capacity is available. Collect-only leaves unsubmitted jobs queued."
         )

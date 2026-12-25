@@ -500,6 +500,8 @@ def inspect_run(
         and (decisions is not None or generative_run is not None)
         else None
     )
+    from judgmentllm.persistence.native_batch import stopped
+
     return RunStatus(
         storage_estimate=storage_estimate,
         run_id=run_id,
@@ -528,6 +530,8 @@ def inspect_run(
         retry_operations=summary.retry_operations,
         submission_certainty=SubmissionCounts(**certainties),
         executor_active=active,
+        local_scheduling_stopped=generative_run is not None
+        and stopped(repository, run_id),
         recovery_required=not preparation_only
         and bool(
             summary.unresolved_submissions

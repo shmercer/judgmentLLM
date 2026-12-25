@@ -24,7 +24,7 @@ from judgmentllm.gemini_batch_models import GeminiStudyBatchJobV1
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import SHA256, IntegrityError
-from judgmentllm.persistence.native_batch import fact, latest
+from judgmentllm.persistence.native_batch import checked_local_no_forward, fact, latest
 
 if TYPE_CHECKING:
     from judgmentllm.persistence.authority_execution import ManagedExecutor
@@ -158,6 +158,8 @@ def reserve_gemini_upload(
             raise IntegrityError(
                 "Gemini File reservation differs from its original upload"
             )
+        if checked_local_no_forward(repository, sibling, reservation.upload_id):
+            continue
         receipt = latest(
             repository,
             sibling,
@@ -384,6 +386,8 @@ def _processing_usage(
             != (scope, entity)
         ):
             raise IntegrityError("Batch processing reservation differs from its intent")
+        if checked_local_no_forward(repository, sibling, reservation.intent_id):
+            continue
         status = latest(
             repository,
             sibling,

@@ -491,6 +491,9 @@ class RunStatus(ExecutionModel):
     submission_certainty: SubmissionCounts
     executor_active: bool | None
     recovery_required: bool
+    local_scheduling_stopped: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
     usage: UsageSummary = Field(default_factory=UsageSummary)
     gemini_cache_usage: GeminiCacheUsageV1 | None = Field(
         default=None, exclude_if=lambda value: value is None

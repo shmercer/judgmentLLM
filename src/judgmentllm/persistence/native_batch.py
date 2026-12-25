@@ -321,6 +321,21 @@ def stopped(repository: Repository, run_id: str, kind: str = "stop") -> bool:
     )
 
 
+def checked_local_no_forward(
+    repository: Repository, run_id: str, operation_id: str
+) -> bool:
+    """Find the owner's committed refusal at the managed Batch forward guard."""
+    return (
+        repository.managed_authority
+        and repository.connection.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND entity_kind='submission' AND entity_id=? "
+            "AND kind='transition' AND new_state='local_forward_not_started' LIMIT 1",
+            (run_id, operation_id),
+        ).fetchone()
+        is not None
+    )
+
+
 def rows(
     repository: Repository,
     table: str,
@@ -408,11 +423,17 @@ def record_stop(
             artifact = put(repository, run_id, command, reference=reference)
         register(repository, run_id, artifact)
         if token is None:
-            repository.connection.execute(
-                "INSERT INTO batch_facts(run_id,kind,entity_id,receipt_sha256,record_json) "
-                "VALUES (?,'stop',?,?,?) ON CONFLICT DO NOTHING",
-                (run_id, run_id, artifact.sha256, canonical_bytes(command).decode()),
-            )
+            if not stopped(repository, run_id):
+                repository.connection.execute(
+                    "INSERT INTO batch_facts(run_id,kind,entity_id,receipt_sha256,record_json) "
+                    "VALUES (?,'stop',?,?,?)",
+                    (
+                        run_id,
+                        run_id,
+                        artifact.sha256,
+                        canonical_bytes(command).decode(),
+                    ),
+                )
         else:
             if remote:
                 fact(repository, run_id, token, "cancel_all", run_id, command)
