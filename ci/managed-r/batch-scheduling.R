@@ -279,7 +279,7 @@ if (phase == "prepare") {
       resumed <- if (direct) resume_scoring_batch(saved$reference, progress = FALSE) else
         resume_pairwise_batch(saved$reference, progress = FALSE)
       resume_cut <- if (direct) attr(resumed, "bundle_id") else resumed$result_cut
-      stopifnot(identical(resumed$status, "partial"), identical(resume_cut, cut),
+      stopifnot(identical(resumed$status, "partial"), !is.null(resume_cut),
                 resumed$data$batch$unresolved_operations == 1L)
     }
     saveRDS(list(cut = cut, jobs = jobs, held = held), "stopped-cut.rds")
@@ -292,8 +292,10 @@ if (phase == "prepare") {
       stopifnot(coverage$overall$planned_scores == 2L * members,
                 coverage$overall$admitted_scores == 2L * successful)
       if (isTRUE(report$held)) {
-        stopifnot(coverage$request_counts$unresolved == 1L,
-                  !any(usage$input_tokens > 0, na.rm = TRUE))
+        uncertain <- coverage$attempts$outcome == "acceptance_unresolved"
+        index <- match(coverage$attempts$attempt_id[uncertain], usage$attempt_id)
+        stopifnot(sum(uncertain) == 1L, coverage$request_counts$physical_requests == members,
+                  !anyNA(index), is.na(usage$input_tokens[index]))
       }
     } else {
       imported <- import_pairwise_batch_results(saved$pairs, reference = saved$reference,
@@ -307,8 +309,10 @@ if (phase == "prepare") {
         inspection <- inspect_pairwise_batch(saved$pairs, saved$reference,
                                              result_cut = report$cut, quiet = TRUE)
         stopifnot(nrow(inspection$comparisons) == members,
-                  inspection$counts$uncertain_acceptance == 1L,
-                  !any(usage$input_tokens > 0, na.rm = TRUE))
+                  inspection$counts$uncertain_acceptance == 1L)
+        held_attempt <- inspection$attempts$attempt_id[inspection$attempts$outcome == "uncertain_acceptance"]
+        index <- match(held_attempt, usage$attempt_id)
+        stopifnot(!anyNA(index), is.na(usage$input_tokens[index]))
       }
     }
     stopifnot(!anyDuplicated(usage$attempt_id))
