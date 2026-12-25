@@ -61,6 +61,7 @@ from judgmentllm.persistence.hashing import (
 from judgmentllm.persistence.models import (
     AttemptRecord,
     IntegrityError,
+    ManagedSchedulingStopped,
     SubmissionRecord,
 )
 from judgmentllm.persistence.original_live_account import (
@@ -135,11 +136,11 @@ def _claim(
     executor.require_dispatch_scope()
     run_id, wire = executor.run_id, work.prepared
     with executor.repository() as repository:
+        repository.require_scheduling(run_id)
         attempt = repository.get_attempt(run_id, work.attempt_id)
         if (
             not isinstance(wire, LiveWire)
             or repository.get_manifest(run_id).artifact.sha256 != seal
-            or repository.get_run(run_id).state == "cancelled"
             or attempt.attempt_number != (1 if retry is None else 2)
             or attempt.authorization_id
             != (None if retry is None else retry[0].operation_id)
@@ -318,16 +319,42 @@ async def _send(
     cache_gate: asyncio.Lock,
     retry: tuple[LiveRetryOperation, LiveRetryMember] | None = None,
 ) -> bool:
+    try:
+        return await _send_original_or_retry(
+            executor, adapter, spec, seal, work, bulk, cache_gate, retry
+        )
+    except ManagedSchedulingStopped:
+        return True
+
+
+async def _send_original_or_retry(
+    executor: ManagedExecutor,
+    adapter: LiveAdapter,
+    spec: RunSpecV3,
+    seal: str,
+    work: ExecutionWork,
+    bulk: BulkDispatch | None,
+    cache_gate: asyncio.Lock,
+    retry: tuple[LiveRetryOperation, LiveRetryMember] | None,
+) -> bool:
     while bulk is not None:
+        with executor.snapshot_repository() as repository:
+            repository.require_scheduling(executor.run_id)
         changed = bulk.changed
         try:
             bulk.require_capacity(0)
             break
         except BulkQuotaDeferred as deferred:
-            await bulk.wait(deferred.wait, changed)
+            try:
+                await asyncio.wait_for(bulk.wait(deferred.wait, changed), timeout=1)
+            except TimeoutError:
+                pass
     if retry is not None and retry[1].basis.next_eligible_at is not None:
         instant = datetime.fromisoformat(retry[1].basis.next_eligible_at)
-        await asyncio.sleep(max(0.0, (instant - datetime.now(UTC)).total_seconds()))
+        while (remaining := (instant - datetime.now(UTC)).total_seconds()) > 0:
+            with executor.snapshot_repository() as repository:
+                repository.require_scheduling(executor.run_id)
+            await asyncio.sleep(min(remaining, 1.0))
     submission, binding = _claim(executor, adapter, spec, seal, work, retry)
     cached = None
     if isinstance(adapter, GeminiAdapter):
@@ -346,12 +373,17 @@ async def _send(
             method="request_v1",
         )
         while True:
+            with executor.snapshot_repository() as repository:
+                repository.require_scheduling(executor.run_id)
             changed = bulk.changed
             try:
                 bulk.require_capacity(0)
                 break
             except BulkQuotaDeferred as deferred:
-                await bulk.wait(deferred.wait, changed)
+                try:
+                    await asyncio.wait_for(bulk.wait(deferred.wait, changed), timeout=1)
+                except TimeoutError:
+                    pass
     if cached is not None:
         wire = work.prepared
         assert isinstance(wire, PreparedRequestV6)
@@ -363,7 +395,7 @@ async def _send(
             raise GeminiCacheLifetime(
                 "The bound Gemini cache expires inside the dispatch window."
             )
-    permit = executor.commit_scoring_intent(
+    permit = executor.commit_generative_intent(
         submission,
         reservation,
         evidence_bytes=16 * 8_388_608 + 128 * 1024 * (len(work.prepared.task_ids) + 1),
@@ -406,10 +438,12 @@ async def _send(
             retain_live_rejection(executor, spec, work, rejection)
             return False
         except (SubmissionUncertain, RetrievalUnavailable):
-            _hold(executor, work)
+            if forwarded:
+                _hold(executor, work)
             return True
         except (ProviderInvocationCancelled, asyncio.CancelledError):
-            _hold(executor, work)
+            if forwarded:
+                _hold(executor, work)
             raise
         if not forwarded:
             raise IntegrityError(

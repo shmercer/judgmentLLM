@@ -809,13 +809,18 @@ def prepare_decisions_run(
             single = spec.execution.request_grouping.mode == "single"
             gemini = route == GEMINI_DECISIONS_ROUTE
             jev = route == TYPESAFE_ROUTE
+            luna_comparative = (
+                route == ("openai", "decisions")
+                and spec.task_kind == "pairwise"
+                and _managed_scope is not None
+            )
+            independent_production = gemini or jev or luna_comparative
             mock_comparative = spec.task_kind == "pairwise" and route == (
                 "mock",
                 "synthetic",
             )
             explicit_single = (
-                gemini
-                or jev
+                independent_production
                 or mock_comparative
                 or spec.task_kind == "rubric"
                 and route == ("openai", "decisions")
@@ -846,7 +851,7 @@ def prepare_decisions_run(
                             "live execution and a prepared pairs source"
                         )
                 elif (
-                    (single and not (gemini or jev))
+                    (single and not independent_production)
                     or (
                         not single
                         and not (gemini or jev or route == ("openai", "decisions"))
@@ -854,12 +859,19 @@ def prepare_decisions_run(
                     or spec.pair_presentations is None
                     or (
                         spec.execution.mode != "live"
-                        and not (single and (gemini or jev))
+                        and not (single and independent_production)
                     )
                 ):
                     raise PreparationError(
                         "bound comparative start requires explicit pair presentations and "
                         "a supported Decisions grouping and execution mode"
+                    )
+                if luna_comparative and single and preparation_identity is None:
+                    from judgmentllm.lifecycle_models import LifecycleError
+
+                    raise LifecycleError(
+                        "validation",
+                        "Independent OpenAI Choice requires its saved identity.",
                     )
                 if route != ("openai", "decisions") and preparation_identity is None:
                     raise PreparationError(

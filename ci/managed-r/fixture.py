@@ -432,10 +432,21 @@ def main() -> None:
         decisions(scratch, interrupt=mode == "interrupt")
     elif mode == "generative" and args[:2] in (["runs", "start"], ["runs", "resume"]):
         generative(scratch)
+    elif mode == "luna-choice" and args[:2] == ["runs", "start"]:
+        fixture = Path(source) / "tests" / "fixtures" / "decisions_parity"
+        os.environ["DECISIONS_PARITY_PROVIDER"] = "openai"
+        os.environ["DECISIONS_FIXTURE_ROOT"] = str(scratch)
+        sys.argv = [
+            str(fixture / "run_offline.py"),
+            str(fixture / "bootstrap.py"),
+            console,
+            *args,
+        ]
+        runpy.run_path(sys.argv[0], run_name="__main__")
     elif (
         mode == "batch-scheduling"
         and args[:1] == ["batch"]
-        and args[1:2] in (["submit"], ["collect"], ["resume"], ["retry"])
+        and args[1:2] in (["submit"], ["collect"], ["resume"], ["retry"], ["cancel"])
     ):
         batch_scheduling(Path(source), scratch)
     elif (

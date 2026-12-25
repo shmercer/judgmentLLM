@@ -43,6 +43,7 @@ from judgmentllm.persistence.models import (
     utc_now,
 )
 from judgmentllm.persistence.namespace import sync_directory_path
+from judgmentllm.persistence.native_batch import record_stop
 from judgmentllm.persistence.repository import run_directory_path
 from judgmentllm.persistence.runtime_provenance import record_managed_runtime_provenance
 from judgmentllm.storage import StorageWriteError, storage_write
@@ -83,7 +84,10 @@ class _DispatchPermit:
         lease: ManagedExecutor,
         submission_id: str,
         approval: ManagedBatchApprovalV1 | None = None,
+        *,
+        stop_checked: bool = False,
     ) -> None:
+        self._stop_checked = stop_checked
         self._lease = lease
         self._submission_id = submission_id
         self._spent = False
@@ -101,6 +105,54 @@ class _DispatchPermit:
         self._lease.require_live()
         if self._approval is not None:
             require_current_batch_approval(self._approval)
+        if self._stop_checked:
+            with self._lease.repository() as repository:
+                repository.admit_managed_forward(
+                    self._lease.run_id,
+                    submission_id,
+                    self._lease.owner.token,
+                    batch=self._approval is not None,
+                )
+
+
+def stop_managed_scheduling(root: Path, run_id: str, seal: str) -> None:
+    """Commit a local stop without taking ownership of the active executor."""
+    from judgmentllm.lifecycle_models import LifecycleError
+    from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
+    from judgmentllm.preparation.manifest import (
+        ExecutableRunManifestV13,
+        ExecutableRunManifestV14,
+        ExecutableRunManifestV20,
+    )
+
+    with (
+        storage_write("recording the local scheduling stop", root),
+        authority_repository(ManagedCatalog(root, wait_for_scope=True)) as repository,
+    ):
+        run = repository.get_run(run_id)
+        if run.manifest_sha256 != seal:
+            raise LifecycleError(
+                "validation", "Local stop requires the original saved run seal."
+            )
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        if isinstance(
+            manifest,
+            (
+                ExecutableRunManifestV13,
+                ExecutableRunManifestV14,
+                ExecutableRunManifestV20,
+            ),
+        ):
+            record_stop(repository, run_id, None, remote=False)
+        elif manifest.managed_live_retry is not None:
+            with repository.transaction():
+                if run.state not in {"cancelled", "completed"}:
+                    repository.transition("run", run_id, run_id, "cancelled")
+        else:
+            raise LifecycleError(
+                "unsupported_capability",
+                "Active local stop requires a managed generative run.",
+            )
 
 
 class ManagedExecutor:
@@ -170,6 +222,43 @@ class ManagedExecutor:
         evidence_bytes: int,
         admission_limit: int,
     ) -> _DispatchPermit:
+        return self._commit_scoring(
+            prepared,
+            bulk_reservation,
+            check_budget,
+            evidence_bytes=evidence_bytes,
+            admission_limit=admission_limit,
+            stop_checked=False,
+        )
+
+    def commit_generative_intent(
+        self,
+        prepared: SubmissionRecord,
+        bulk_reservation: BulkReservation | None,
+        *,
+        evidence_bytes: int,
+        admission_limit: int,
+    ) -> _DispatchPermit:
+        return self._commit_scoring(
+            prepared,
+            bulk_reservation,
+            None,
+            evidence_bytes=evidence_bytes,
+            admission_limit=admission_limit,
+            stop_checked=True,
+        )
+
+    def _commit_scoring(
+        self,
+        prepared: SubmissionRecord,
+        bulk_reservation: BulkReservation | None = None,
+        check_budget: Callable[[], None] | None = None,
+        /,
+        *,
+        evidence_bytes: int,
+        admission_limit: int,
+        stop_checked: bool = False,
+    ) -> _DispatchPermit:
         """Issue a live permit only after reserving capacity and checking commit."""
         self.require_dispatch_scope()
         if prepared.run_id != self.run_id:
@@ -185,9 +274,10 @@ class ManagedExecutor:
                 admission_limit=admission_limit,
                 bulk_reservation=bulk_reservation,
                 check_budget=check_budget,
+                stop_checked=stop_checked,
             )
         self.require_live()
-        return _DispatchPermit(self, prepared.submission_id)
+        return _DispatchPermit(self, prepared.submission_id, stop_checked=stop_checked)
 
     def rearm_interrupted_scoring(
         self, prepared: SubmissionRecord, check_budget: Callable[[], None]
@@ -239,7 +329,10 @@ class ManagedExecutor:
             )
         self.require_live()
         return _DispatchPermit(
-            self, intent.instance_id, dispatch.approval if dispatch else None
+            self,
+            intent.instance_id,
+            dispatch.approval if dispatch else None,
+            stop_checked=dispatch is not None and dispatch.action != "cancel",
         )
 
     def require_dispatch_scope(self) -> None:

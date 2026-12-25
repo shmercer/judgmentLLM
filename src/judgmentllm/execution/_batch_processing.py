@@ -497,7 +497,10 @@ def original_processing_progress(
         "SELECT count(DISTINCT p.shard_id) FROM batch_preparations p JOIN batch_operations o "
         "ON o.run_id=p.run_id AND o.shard_id=p.shard_id WHERE p.run_id=? AND p.ordinal<? "
         "AND o.kind IN ('upload','create') AND NOT EXISTS(SELECT 1 FROM batch_facts f "
-        "WHERE f.run_id=o.run_id AND f.kind='operation' AND f.entity_id=o.instance_id)",
+        "WHERE f.run_id=o.run_id AND f.kind='operation' AND f.entity_id=o.instance_id) "
+        "AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run_id=o.run_id "
+        "AND e.entity_kind='submission' AND e.entity_id=o.instance_id "
+        "AND e.new_state='local_forward_not_started')",
         (run_id, prepared),
     ).fetchone()
     deferred = sum(

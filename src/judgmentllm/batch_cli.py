@@ -64,6 +64,7 @@ from judgmentllm.native_batch import (
     retry_anthropic_batch,
     retry_gemini_batch,
     retry_openai_batch,
+    stop_batch,
     submit_batch,
 )
 from judgmentllm.persistence.artifacts import open_regular_file
@@ -1079,6 +1080,13 @@ def register_commands(app: typer.Typer) -> None:
             str | None,
             typer.Option(help="Bind collection to the saved original create proof."),
         ] = None,
+        expected_cancel_seal: Annotated[
+            str | None,
+            typer.Option(
+                "--expected-seal",
+                help="Original managed Batch seal for provider cancellation.",
+            ),
+        ] = None,
         publish_settled_cut: Annotated[
             bool,
             typer.Option(
@@ -1090,6 +1098,31 @@ def register_commands(app: typer.Typer) -> None:
         name = ctx.command.name
 
         def retry_selection() -> RetrySelection | None:
+            if expected_cancel_seal is not None and name not in ("cancel", "stop"):
+                raise LifecycleError(
+                    "validation", "--expected-seal requires batch stop or cancel"
+                )
+            if name == "stop" and (
+                expected_cancel_seal is None
+                or config is not None
+                or _mock_supplied(ctx)
+                or use_frozen_snapshot
+                or any(
+                    value is not None
+                    for value in (
+                        gemini_keyring_seal,
+                        gemini_developer_seal,
+                        gemini_vertex_seal,
+                        anthropic_study_seal,
+                        openai_study_seal,
+                        openai_keyring_seal,
+                    )
+                )
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Batch stop requires the original managed store and seal",
+                )
             if original_job_offset is not None and (name != "status" or refresh):
                 raise LifecycleError(
                     "validation", "--original-job-offset requires local batch status"
@@ -1212,6 +1245,8 @@ def register_commands(app: typer.Typer) -> None:
 
         def run_control() -> BatchRunStatusV1:
             retry = retry_selection()
+            if name == "stop":
+                return stop_batch(run, store=store, expected_seal=expected_cancel_seal)
             controls: dict[str, int | float] = {
                 "poll_interval_seconds": poll_interval_seconds,
             }
@@ -1274,11 +1309,14 @@ def register_commands(app: typer.Typer) -> None:
                     else None,
                     **arguments,
                 )
+            if name == "cancel":
+                return cancel_batch(
+                    run, expected_cancel_seal=expected_cancel_seal, **arguments
+                )
             function = {
                 "submit": submit_batch,
                 "status": poll_batch,
                 "resume": resume_batch,
-                "cancel": cancel_batch,
             }[str(name)]
             return function(run, **arguments)
 
@@ -1290,7 +1328,7 @@ def register_commands(app: typer.Typer) -> None:
             and not original_only,
         )
 
-    for name in ("submit", "status", "collect", "resume", "cancel"):
+    for name in ("submit", "status", "collect", "resume", "cancel", "stop"):
         group.command(name)(control)
 
 

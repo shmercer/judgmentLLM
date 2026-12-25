@@ -8,7 +8,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from test_anthropic_lifecycle import production_spec as anthropic_spec
@@ -391,3 +391,56 @@ def test_installed_managed_gemini_prebind_successor(
     )
     eligibility = run("runs", "live-retry", "--inspect")["data"]
     assert not {"eligible_pacing", "eligible_terminal"} & set(eligibility["counts"])
+
+
+@pytest.mark.parametrize("mode", ["live", "bulk_live"])
+@pytest.mark.parametrize("order", ["before", "after"])
+def test_other_console_stops_managed_comparative_sends(
+    home_store: Path, mode: Literal["live", "bulk_live"], order: str
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic, sleep
+
+    inputs = home_store / "input"
+    inputs.mkdir()
+    spec = production_spec(inputs, pairwise=True, explanations=False)
+    spec = spec.model_copy(
+        update={
+            "execution": spec.execution.model_copy(
+                update={"mode": mode, "concurrency": 1}
+            )
+        }
+    )
+    run, config, ledger = case_console(home_store, spec, case="stop-" + order)
+    prepared = run("runs", "prepare", "--config", str(config))["data"]
+    seal = prepared["generative_run"]["source_manifest_sha256"]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            run,
+            "runs",
+            "start",
+            "--preparation-seal",
+            seal,
+            provider=True,
+            codes=(0, 3),
+        )
+        deadline = monotonic() + 15
+        try:
+            while not (home_store / "stop-ready").is_file():
+                assert not future.done(), future.result()
+                assert monotonic() < deadline
+                sleep(0.02)
+            rejected = run("runs", "cancel", "--expected-seal", "0" * 64, codes=(2,))
+            assert rejected["error"]["category"] == "validation"
+            stopped = run("runs", "cancel", "--expected-seal", seal)
+            assert stopped["run_status"] == "cancelled"
+            assert stopped["data"]["executor_active"] is True
+        finally:
+            (home_store / "stop-recorded").touch()
+        future.result(timeout=25)
+    final = run("runs", "status")["data"]
+    assert final["unresolved_submissions"] == 0
+    assert final["successful_results"] == int(order == "after")
+    run("runs", "resume", "--expected-seal", seal, codes=(3,))
+    lines = ledger.read_text().splitlines() if ledger.is_file() else []
+    assert len(lines) == int(order == "after")

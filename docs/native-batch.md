@@ -430,6 +430,30 @@ it is never redelivered without authoritative nonacceptance plus the old sender'
 fence. Known terminal jobs need no new cancel. Results remain collectible after
 either stop or cancellation.
 
+For a saved managed research run, use `batch stop --run ID --store STORE
+--expected-seal SHA256` for a permanent local stop. The same checked stop is
+available for managed generative live and bulk-live through `runs cancel`
+with the saved seal. The command works in a second session while the original
+executor holds the run. The checked stop and final send guard are ordered in
+the catalog. The executor can retain late responses from earlier sends.
+Gemini Developer can finish the exact upload already admitted before the stop.
+Starting another upload, creating a Batch job and sending new cache or retry
+work require their own forward admission. A failed stop write requires a new
+status check before drawing conclusions. Ctrl+C interrupts the invocation.
+
+Use `batch cancel --run ID --store STORE --expected-seal SHA256` for explicit
+remote cancellation of an ordinary managed OpenAI Responses or Anthropic
+Messages run with its original credential. A valid cancel stops local
+scheduling and takes a checked snapshot of up to 128 exact accepted jobs.
+It only sends to verified targets from that snapshot. A busy executor
+leaves the remote action unqueued. Stop locally and request cancel after
+the executor drains. A lost acknowledgment remains held and collect-only
+can still retrieve the same original jobs. Run cancel again explicitly
+for verified jobs discovered later or untouched jobs beyond the snapshot.
+Acknowledgment and terminal provider status are distinct. Keep late results
+and reopen named partial cuts using the saved run. Gemini Developer supports
+local stop and same-job collection.
+
 Each control invocation has a shared finite deadline and counters. Defaults are
 30 seconds, one status poll, 1,024 I/O steps and 128 returned rows. All adapter
 operations, reconciliation, reads, payload chunks and stream advances consume

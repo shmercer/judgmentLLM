@@ -42,7 +42,7 @@ coverage and generic configuration support have wider scope.
 
 | Route | Ordinary rubric | Bound rubric | Existing ordinary Choice | Bound Choice | Accepted exact provider cases |
 | --- | --- | --- | --- | --- | --- |
-| OpenAI `gpt-6-luna` | Single/grouped live and bulk-live | Single/grouped live and bulk-live | Single and grouped live and managed bulk-live have offline coverage | Grouped live with explicit presentations | Grouped live rubric, independent bulk-live rubric, grouped live Choice |
+| OpenAI `gpt-6-luna` | Single/grouped live and bulk-live | Single/grouped live and bulk-live | Single and grouped live and managed bulk-live have offline coverage | Grouped live, independent live and independent managed bulk-live with explicit presentations | Grouped live rubric, independent bulk-live rubric, grouped live Choice |
 | Gemini Developer `gemini-decision-1` | Single/grouped live and bulk-live | Single/grouped live and bulk-live | Single and grouped live and managed bulk-live have offline coverage | Grouped live and single live/bulk-live with explicit presentations | Grouped live rubric and Choice |
 | TypeSafe Jev `jev-1.14.0` | Single/grouped live and bulk-live | Single/grouped live and bulk-live | Single and grouped live and managed bulk-live have offline coverage | Grouped live and single live/bulk-live with explicit presentations | Grouped live rubric. Exact Choice confidence remains unverified. |
 

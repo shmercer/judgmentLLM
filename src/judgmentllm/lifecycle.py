@@ -3087,8 +3087,13 @@ def retry_decisions(
         return _run_with_live_progress(execute_selection, None, decisions_progress)
 
 
-def cancel_run(run_id: str | Path, *, store: str | Path | None = None) -> RunStatus:
-    """Cancel local scheduling for an idle run."""
+def cancel_run(
+    run_id: str | Path,
+    *,
+    store: str | Path | None = None,
+    expected_seal: str | None = None,
+) -> RunStatus:
+    """Stop local scheduling. An exact managed seal also permits active stop."""
     from judgmentllm.execution.cancellation import cancel_run as cancel_idle
     from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
 
@@ -3098,6 +3103,13 @@ def cancel_run(run_id: str | Path, *, store: str | Path | None = None) -> RunSta
 
         identifier = str(run_id)
         with _errors(identifier, selected):
+            if expected_seal is not None:
+                from judgmentllm.persistence.authority_execution import (
+                    stop_managed_scheduling,
+                )
+
+                stop_managed_scheduling(selected, identifier, expected_seal)
+                return get_run(identifier, store=selected)
             status = get_run(identifier, store=selected)
             if status.batch is not None:
                 from judgmentllm.native_batch import stop_batch
@@ -3113,6 +3125,10 @@ def cancel_run(run_id: str | Path, *, store: str | Path | None = None) -> RunSta
             else:
                 cancel_managed_decisions(selected, identifier)
             return get_run(identifier, store=selected)
+    if expected_seal is not None:
+        raise LifecycleError(
+            "unsupported_capability", "Sealed active stop requires a managed store."
+        )
     with _errors():
         identifier, root = resolve_run(run_id, store)
     with _errors(identifier, root):

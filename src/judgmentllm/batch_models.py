@@ -289,9 +289,23 @@ class BatchMemberReceiptV1(EvidenceModel):
         return self
 
 
+class ManagedBatchCancellationV1(EvidenceModel):
+    schema_version: Literal[1] = 1
+    requested: int = Field(ge=0)
+    acknowledged: int = Field(ge=0)
+    unresolved: int = Field(ge=0)
+    observed_terminal_jobs: int = Field(ge=0)
+
+
 class BatchDetailV1(EvidenceModel):
     local_stop: bool
     cancel_all: bool
+    stopped_before_forward: int = Field(
+        default=0, ge=0, exclude_if=lambda value: not value
+    )
+    managed_cancellation: ManagedBatchCancellationV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     jobs: int = Field(ge=0)
     accepted_jobs: int = Field(ge=0)
     fenced_retry_jobs: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
@@ -506,6 +520,9 @@ class BatchRunStatusV1(EvidenceModel):
     run_status: RunState
     outcome: Literal["ok", "partial", "error"]
     batch: BatchDetailV1
+    executor_active: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     artifacts: dict[str, str | None]
     source_manifest_sha256: SHA256 | None = Field(
         default=None, exclude_if=lambda value: value is None

@@ -896,3 +896,74 @@ def test_openai_essay_retry_waits_for_named_source_eof(
             (run,),
         ).fetchone()
         assert empty_operations == 1
+
+
+@pytest.mark.parametrize("lost_ack", [False, True])
+def test_managed_responses_cancel_exact_original_and_hold_lost_ack(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, lost_ack: bool
+) -> None:
+    from judgmentllm.native_batch import cancel_batch, get_batch_status
+
+    root = private_directory
+    catalog = ManagedCatalog(root / "active")
+    catalog.bootstrap()
+    config = specification(root, responses=1).model_dump(mode="json")
+    config["prompt"].update(
+        structured_output="native", native_mechanism="openai.responses.text.format"
+    )
+    config["generation"] = {"max_output_tokens": 1024}
+    path = root / "spec.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    service = Service(root / "synthetic.sqlite")
+    service.set("initial_status", "validating")
+    service.set("stream_uploads", True)
+    install(monkeypatch, service)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-batch-key")
+    prepared = prepare_batch(path, store=catalog.root, run_id="control")
+    seal = prepared.source_manifest_sha256
+    assert seal is not None
+    trait = config["rubric"]["traits"][0]
+    answer = {
+        "scores": [
+            {
+                "trait_id": trait["trait_id"],
+                "category_label": trait["levels"][0]["label"],
+            }
+        ]
+    }
+    with (
+        authority_repository(catalog, read_only=True) as repository,
+        service.connect() as ledger,
+    ):
+        rows = repository.connection.execute(
+            "SELECT member_key FROM batch_prepared_members"
+        )
+        ledger.executemany(
+            "INSERT INTO outputs VALUES (?,?)",
+            [(row[0], json.dumps(answer)) for row in rows],
+        )
+    original = submit_batch("control", store=catalog.root)
+    assert original.batch.accepted_jobs == 1, service.events()
+    prior = service.events()
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-replacement")
+    with pytest.raises(LifecycleError, match="original OpenAI credential"):
+        cancel_batch("control", store=catalog.root, expected_cancel_seal=seal)
+    assert not get_batch_status("control", store=catalog.root).batch.local_stop
+    assert service.events() == prior
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-batch-key")
+    service.set("lose_cancel_ack", lost_ack)
+    stopped = cancel_batch("control", store=catalog.root, expected_cancel_seal=seal)
+    assert stopped.batch.local_stop and stopped.batch.accepted_jobs == 1
+    cancel = stopped.batch.managed_cancellation
+    assert cancel is not None
+    assert (cancel.requested, cancel.acknowledged, cancel.unresolved) == (
+        1,
+        int(not lost_ack),
+        int(lost_ack),
+    )
+    cancel_batch("control", store=catalog.root, expected_cancel_seal=seal)
+    collect_batch("control", store=catalog.root)
+    posts = [path for method, path in service.events() if method == "POST"]
+    assert posts[-1].endswith("/cancel")
+    assert len([path for path in posts if path.endswith("/cancel")]) == 1
+    assert posts.count("/v1/batches") == 1

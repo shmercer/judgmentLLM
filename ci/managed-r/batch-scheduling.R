@@ -229,7 +229,48 @@ if (phase == "prepare") {
   check_status(saved, 0L, members)
 } else {
   saved <- readRDS("saved-run.rds")
-  if (phase == "submit") {
+  if (phase == "stop-local") {
+    result <- if (direct) stop_scoring(saved$reference) else stop_pairwise_batch(saved$reference)
+    stopifnot(isTRUE(result$data$batch$local_stop))
+  } else if (phase %in% c("cancel-originals", "cancel-unavailable")) {
+    cancel <- function() {
+      if (direct) cancel_scoring(saved$reference, progress = FALSE)
+      else cancel_pairwise_batch(saved$reference, progress = FALSE)
+    }
+    if (phase == "cancel-unavailable") {
+      fault <- tryCatch(cancel(), error = identity)
+      stopifnot(inherits(fault, "error"))
+      status <- if (direct) scoring_status(saved$reference) else pairwise_batch_status(saved$reference)
+      stopifnot(!status$data$batch$local_stop)
+    } else {
+      result <- cancel()
+      cancel_status <- result$data$batch$managed_cancellation
+      stopifnot(isTRUE(result$data$batch$local_stop),
+                cancel_status$acknowledged == if (provider == "anthropic") 2L else 3L,
+                cancel_status$unresolved == 0L)
+    }
+  } else if (phase == "collect-stopped") {
+    status <- if (direct) scoring_status(saved$reference) else pairwise_batch_status(saved$reference)
+    cut <- collect(saved)
+    stopifnot(!is.null(cut), status$data$batch$local_stop)
+    saveRDS(list(cut = cut, jobs = status$data$batch$accepted_jobs), "stopped-cut.rds")
+  } else if (phase == "reopen-stopped") {
+    report <- readRDS("stopped-cut.rds")
+    if (direct) {
+      coverage <- scoring_batch_coverage(saved$reference, report$cut)
+      usage <- coverage$usage
+      stopifnot(coverage$overall$planned_scores == 2L * members,
+                (nrow(coverage$results) == 0L) == (report$jobs == 0L))
+    } else {
+      imported <- import_pairwise_batch_results(saved$pairs, reference = saved$reference,
+                                               result_cut = report$cut, research_dir = "stopped-archive")
+      replay <- replay_pairwise_batch_results("stopped-archive", imported$research_export$manifest_sha256)
+      usage <- pairwise_request_usage(replay)
+      stopifnot(identical(replay$scientific, imported$scientific),
+                (sum(replay$scientific$status == "accepted") == 0L) == (report$jobs == 0L))
+    }
+    stopifnot(!anyDuplicated(usage$attempt_id))
+  } else if (phase == "submit") {
     check_status(saved, 0L, members)
     if (direct) submit_scoring_batch(saved$reference)
     else submit_pairwise_batch(saved$reference, progress = FALSE)
