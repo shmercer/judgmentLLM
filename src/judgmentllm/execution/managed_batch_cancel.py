@@ -98,6 +98,7 @@ from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 if TYPE_CHECKING:
     from judgmentllm.persistence.authority_execution import ManagedExecutor
     from judgmentllm.persistence.authority_repository import AuthorityRepository
+    from judgmentllm.persistence.repository import Repository
 
 # pyright: reportPrivateUsage=false
 
@@ -140,6 +141,42 @@ def managed_cancel_evidence_model(
         if entity_id.startswith(prefix):
             return model
     return None
+
+
+def checked_cancel_diagnostic_intent(
+    repository: Repository, run_id: str, submission_id: str, before: int
+) -> BatchOperationIntentV1 | None:
+    """Bind a managed HTTP diagnostic to the preceding private cancel intent."""
+    row = repository.connection.execute(
+        "SELECT fact_seq,receipt_sha256 FROM batch_facts "
+        "WHERE run_id=? AND kind='cursor' AND entity_id=? AND fact_seq<?",
+        (run_id, _INTENT + submission_id, before),
+    ).fetchone()
+    if row is None:
+        return None
+    checked = CancelIntent.model_validate_json(
+        read_registered_metadata(repository, run_id, row[1])
+    )
+    operation = checked.operation
+    snapshot_exists = repository.connection.execute(
+        "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' "
+        "AND entity_id=? AND receipt_sha256=? AND fact_seq<?",
+        (run_id, _SNAPSHOT + operation.owner_token, checked.snapshot_sha256, row[0]),
+    ).fetchone()
+    if snapshot_exists is None:
+        raise IntegrityError("Managed Batch cancel diagnostic lacks its snapshot.")
+    snapshot = CancelSnapshot.model_validate_json(
+        read_registered_metadata(repository, run_id, checked.snapshot_sha256)
+    )
+    if snapshot.owner_token != operation.owner_token or not any(
+        target.create.instance_id == submission_id
+        and target.create.shard_id == operation.shard_id
+        and target.receipt_sha256 == checked.create_receipt_sha256
+        and target.receipt.remote_id == operation.remote_id
+        for target in snapshot.targets
+    ):
+        raise IntegrityError("Managed Batch cancel diagnostic target differs.")
+    return operation
 
 
 def _verify_seal(repository: AuthorityRepository, run_id: str, seal: str) -> None:
