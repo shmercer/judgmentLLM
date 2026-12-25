@@ -275,6 +275,13 @@ if (phase == "prepare") {
     stopifnot(!is.null(cut), jobs == 0L || latest$data$batch$missing_members == 0L)
     held <- status$data$batch$unresolved_operations > 0L
     stopifnot(held == file.exists("lost-first-create"))
+    if (held) {
+      resumed <- if (direct) resume_scoring_batch(saved$reference, progress = FALSE) else
+        resume_pairwise_batch(saved$reference, progress = FALSE)
+      resume_cut <- if (direct) attr(resumed, "bundle_id") else resumed$result_cut
+      stopifnot(identical(resumed$status, "partial"), identical(resume_cut, cut),
+                resumed$data$batch$unresolved_operations == 1L)
+    }
     saveRDS(list(cut = cut, jobs = jobs, held = held), "stopped-cut.rds")
   } else if (phase == "reopen-stopped") {
     report <- readRDS("stopped-cut.rds")
@@ -296,7 +303,13 @@ if (phase == "prepare") {
       stopifnot(identical(replay$scientific, imported$scientific),
                 nrow(replay$scientific) == members,
                 sum(replay$scientific$status == "accepted") == successful)
-      if (isTRUE(report$held)) stopifnot(!any(usage$input_tokens > 0, na.rm = TRUE))
+      if (isTRUE(report$held)) {
+        inspection <- inspect_pairwise_batch(saved$pairs, saved$reference,
+                                             result_cut = report$cut, quiet = TRUE)
+        stopifnot(nrow(inspection$comparisons) == members,
+                  inspection$counts$uncertain_acceptance == 1L,
+                  !any(usage$input_tokens > 0, na.rm = TRUE))
+      }
     }
     stopifnot(!anyDuplicated(usage$attempt_id))
   } else if (phase == "submit") {

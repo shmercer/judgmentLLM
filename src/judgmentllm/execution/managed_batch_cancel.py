@@ -444,6 +444,7 @@ async def _cancel_target(
     assert job_id is not None
     submission_id = create.instance_id
     job = None
+    initial_steps = budget.steps
     try:
         if isinstance(adapter, AnthropicBatchAdapter):
             assert isinstance(target.receipt, AnthropicBatchCreateReceiptV1)
@@ -470,9 +471,12 @@ async def _cancel_target(
                 "failed",
                 "expired",
             )
-    except BudgetExhausted:
-        return "unattempted", True
-    except (OSError, BatchEvidenceWithheld):
+    except (BudgetExhausted, OSError, BatchEvidenceWithheld) as failure:
+        exhausted = isinstance(failure, BudgetExhausted) or budget.closed
+        if exhausted and budget.steps == initial_steps:
+            return "unattempted", True
+        # A status read that consumes the invocation budget also yields to
+        # untouched targets on the next explicit pass.
         with owner.repository() as repository:
             fact(
                 repository,
@@ -484,7 +488,7 @@ async def _cancel_target(
                     remote_id=job_id, snapshot_owner=snapshot.owner_token
                 ),
             )
-        return "read_failed", False
+        return "read_failed", exhausted
     if status.submission_id != submission_id or status.remote_id != job_id:
         raise IntegrityError(
             "Current Batch status differs from the verified cancellation target."

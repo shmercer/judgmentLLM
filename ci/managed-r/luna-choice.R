@@ -11,6 +11,14 @@ reference <- "prepared.json"
 example <- new.env(parent = baseenv())
 sys.source(system.file("examples", "study-handoff", "ordinary-decisions.R", package = "pairwiseLLM"),
            envir = example)
+save_expected_occurrences <- function(prepared) {
+  expected <- as.list(prepared$pairs[c("pair_uid", "trait_id")])
+  expected$backend_pair_uid <- vapply(prepared$occurrences, function(row) row$pair$pair_uid, "")
+  for (key in c("task_id", "question_key", "presentation_id")) {
+    expected[[key]] <- vapply(prepared$occurrences, `[[`, "", key)
+  }
+  saveRDS(expected, "planned.rds")
+}
 if (phase == "prepare") {
   for (provider in c("openai", "gemini", "typesafe")) {
     route <- switch(provider, openai = c("decisions", "gpt-6-luna"),
@@ -32,13 +40,13 @@ if (phase == "prepare") {
               file.exists("prepared.json.prepare.json"), !file.exists(reference))
   } else {
     stopifnot(prepared$status$run_status == "submitted", prepared$status$data$planned_requests == 8L)
-    saveRDS(prepared$pairs[c("pair_uid", "trait_id", "backend_pair_uid")], "planned.rds")
+    save_expected_occurrences(prepared)
   }
 } else if (phase == "recover") {
   prepared <- recover_pairwise_decisions_preparation(reference)
   stopifnot(file.exists(reference), prepared$status$run_status == "submitted",
             prepared$status$data$planned_requests == 8L, !file.exists("wire.jsonl"))
-  saveRDS(prepared$pairs[c("pair_uid", "trait_id", "backend_pair_uid")], "planned.rds")
+  save_expected_occurrences(prepared)
 } else if (phase == "run") {
   losing <- file.exists("lose-luna-transport")
   start <- tryCatch(start_pairwise_decisions_run(reference, progress = FALSE), error = identity)

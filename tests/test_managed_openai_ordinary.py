@@ -977,12 +977,20 @@ def test_managed_responses_cancel_exact_original_and_hold_lost_ack(
         assert not get_batch_status("control", store=catalog.root).batch.local_stop
         assert service.events() == prior
 
-        partial = cancel_batch(
-            "control",
-            store=catalog.root,
-            expected_cancel_seal=seal,
-            options=BatchControlOptionsV1(max_io_steps=1),
-        )
+        preflight = OpenAIBatchAdapter.status
+
+        async def finish_at_deadline(
+            self: OpenAIBatchAdapter, *args: Any, **kwargs: Any
+        ) -> Any:
+            status = await preflight(self, *args, **kwargs)
+            self.budget.deadline = 0
+            return status
+
+        with monkeypatch.context() as deadline:
+            deadline.setattr(OpenAIBatchAdapter, "status", finish_at_deadline)
+            partial = cancel_batch(
+                "control", store=catalog.root, expected_cancel_seal=seal
+            )
         limited = partial.cancel_pass
         assert partial.outcome == "partial" and partial.batch.local_stop
         assert limited is not None and limited.budget_exhausted
@@ -1182,12 +1190,16 @@ def test_cancel_target_cap_is_exact_and_failed_read_yields_to_overflow(
     )
     status = OpenAIBatchAdapter.status
     reads: list[str] = []
+    repeat = False
 
     async def read(
         self: OpenAIBatchAdapter, submission_id: str, remote_id: str, **kwargs: Any
     ) -> Any:
         reads.append(remote_id)
         if jobs == 129 and remote_id == "batch_1":
+            if repeat:
+                self.budget.deadline = 0
+                self.budget.read_ready()
             raise OSError("synthetic status read unavailable")
         return await status(self, submission_id, remote_id, **kwargs)
 
@@ -1205,6 +1217,7 @@ def test_cancel_target_cap_is_exact_and_failed_read_yields_to_overflow(
     assert report.acknowledged == 128 - int(jobs == 129)
     assert result.outcome == ("ok" if jobs == 128 else "partial")
     reads.clear()
+    repeat = True
     result = cancel_batch(
         "cap",
         store=catalog.root,
@@ -1216,6 +1229,7 @@ def test_cancel_target_cap_is_exact_and_failed_read_yields_to_overflow(
         assert report is not None
         assert (report.selected, report.read_failed, report.acknowledged) == (2, 1, 1)
         assert reads == ["batch_129", "batch_1"]
+        assert report.budget_exhausted
     else:
         assert not reads
     posts = [
