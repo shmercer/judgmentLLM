@@ -7,6 +7,7 @@ import os
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any
 
 import httpx2
@@ -21,6 +22,16 @@ def offline(event: str, args: tuple[Any, ...]) -> None:
         "socket.gethostname",
     }:
         raise AssertionError("Provider network is disabled in this synthetic test")
+
+
+def wait_for_stop() -> None:
+    root = Path(os.environ["HOME"])
+    (root / "stop-ready").touch()
+    deadline = monotonic() + 20
+    while not (root / "stop-recorded").is_file():
+        if monotonic() >= deadline:
+            raise AssertionError("Fixture did not receive the local stop")
+        sleep(0.02)
 
 
 def respond(request: httpx2.Request) -> httpx2.Response:
@@ -62,7 +73,11 @@ def respond(request: httpx2.Request) -> httpx2.Response:
             },
             request=request,
         )
-    if not attempts or (case == "pacing_each_request" and forwarded not in attempts):
+    if case == "stop-after" and not attempts:
+        wait_for_stop()
+    if (not attempts and case != "stop-after") or (
+        case == "pacing_each_request" and forwarded not in attempts
+    ):
         if case == "uncertain":
             raise httpx2.ReadError("Synthetic response loss", request=request)
         if case == "terminal_conflict":
@@ -141,3 +156,14 @@ def respond(request: httpx2.Request) -> httpx2.Response:
 
 sys.addaudithook(offline)
 httpx2.AsyncHTTPTransport = lambda **_options: httpx2.MockTransport(respond)  # type: ignore[assignment]
+
+if os.environ.get("G4_SYNTHETIC_CASE") == "stop-before":
+    from judgmentllm.persistence.authority_execution import _DispatchPermit  # pyright: ignore[reportPrivateUsage]
+
+    _consume = _DispatchPermit.consume
+
+    def _pause_before_forward(self: _DispatchPermit, submission_id: str) -> None:
+        wait_for_stop()
+        _consume(self, submission_id)
+
+    _DispatchPermit.consume = _pause_before_forward  # type: ignore[method-assign]

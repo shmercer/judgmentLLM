@@ -289,9 +289,55 @@ class BatchMemberReceiptV1(EvidenceModel):
         return self
 
 
+class ManagedBatchCancellationV1(EvidenceModel):
+    schema_version: Literal[1] = 1
+    requested: int = Field(ge=0)
+    acknowledged: int = Field(ge=0)
+    unresolved: int = Field(ge=0)
+    observed_terminal_jobs: int = Field(ge=0)
+
+
+class ManagedBatchCancelPassV1(EvidenceModel):
+    """Disposition of targets in this explicit cancellation invocation."""
+
+    schema_version: Literal[1] = 1
+    selected: int = Field(ge=0, le=128)
+    additional_eligible: bool
+    unattempted: int = Field(ge=0)
+    read_failed: int = Field(ge=0)
+    skipped_terminal: int = Field(ge=0)
+    skipped_cancel_pending: int = Field(ge=0)
+    acknowledged: int = Field(ge=0)
+    unknown: int = Field(ge=0)
+    refused_before_forward: int = Field(ge=0)
+    budget_exhausted: bool
+
+    @model_validator(mode="after")
+    def verify_total(self) -> Self:
+        if self.selected != (
+            self.unattempted
+            + self.read_failed
+            + self.skipped_terminal
+            + self.skipped_cancel_pending
+            + self.acknowledged
+            + self.unknown
+            + self.refused_before_forward
+        ):
+            raise ValueError(
+                "Batch cancellation target dispositions differ from the snapshot"
+            )
+        return self
+
+
 class BatchDetailV1(EvidenceModel):
     local_stop: bool
     cancel_all: bool
+    stopped_before_forward: int = Field(
+        default=0, ge=0, exclude_if=lambda value: not value
+    )
+    managed_cancellation: ManagedBatchCancellationV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     jobs: int = Field(ge=0)
     accepted_jobs: int = Field(ge=0)
     fenced_retry_jobs: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
@@ -493,6 +539,9 @@ class BatchRetryOutcomeV1(EvidenceModel):
 
 
 class BatchRunStatusV1(EvidenceModel):
+    cancel_pass: ManagedBatchCancelPassV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     retry_operation: BatchRetryOutcomeV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -506,6 +555,9 @@ class BatchRunStatusV1(EvidenceModel):
     run_status: RunState
     outcome: Literal["ok", "partial", "error"]
     batch: BatchDetailV1
+    executor_active: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     artifacts: dict[str, str | None]
     source_manifest_sha256: SHA256 | None = Field(
         default=None, exclude_if=lambda value: value is None

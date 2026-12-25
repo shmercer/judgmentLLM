@@ -143,6 +143,10 @@ def main(
                 "anthropic-messages-original-audit-v1",
                 "batch-retry-request-uid-file-v1",
                 "managed-native-batch-retry-v1",
+                "managed-execution-controls-v1",
+                "managed-native-batch-openai-cancel-v1",
+                "managed-native-batch-anthropic-cancel-v1",
+                "bound-openai-independent-choice-v1",
                 "decisions-saved-run-v1",
                 "decisions-verified-delivery-v1",
                 "decisions-retry-selection-v1",
@@ -1032,10 +1036,18 @@ def runs_status(
 
 @runs_app.command("cancel")
 def runs_cancel(
-    run: RunOption, store: StoreOption = None, json_output: JsonOption = False
+    run: RunOption,
+    store: StoreOption = None,
+    expected_seal: Annotated[
+        str | None,
+        typer.Option(
+            "--expected-seal", help="Original managed run seal for active stop."
+        ),
+    ] = None,
+    json_output: JsonOption = False,
 ) -> None:
-    """Stop an idle run under exclusive ownership."""
-    perform(lambda: cancel_run(run, store=store))
+    """Stop local scheduling for the saved run."""
+    perform(lambda: cancel_run(run, store=store, expected_seal=expected_seal))
 
 
 @runs_app.command("init")

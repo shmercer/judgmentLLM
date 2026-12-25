@@ -86,7 +86,7 @@ def setup(
 
 
 @pytest.mark.parametrize("capture", ["full", "minimal"])
-def test_lost_create_ack_stop_late_discovery_single_cancel_and_two_rows(
+def test_historical_sticky_cancel_does_not_expand_on_late_discovery(
     tmp_path: Path, capture: str
 ) -> None:
     _, mock = setup(
@@ -112,8 +112,11 @@ def test_lost_create_ack_stop_late_discovery_single_cancel_and_two_rows(
     assert recovered.returncode == 0, recovered.stderr
     status = get_batch_status("001", store=root)
     assert status.batch.accepted_jobs == 1 and status.batch.missing_members == 0
-    assert service_counts(root) == {"forwards": 3, "jobs": 1, "cancelled": 1}
+    assert status.batch.local_stop and status.batch.cancel_all
+    assert service_counts(root) == {"forwards": 2, "jobs": 1, "cancelled": 0}
+    assert child(tmp_path, "collect").returncode == 0
     assert child(tmp_path, "resume").returncode == 0
+    assert service_counts(root) == {"forwards": 2, "jobs": 1, "cancelled": 0}
     with ReadOnlyRepository(root) as repository:
         assert repository.summary("001").attempts == 2
         records = tuple(repository.iter_results("001"))

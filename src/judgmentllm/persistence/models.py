@@ -108,6 +108,10 @@ class OwnershipError(PersistenceError):
     """A run is owned, or its ownership token no longer matches."""
 
 
+class ManagedSchedulingStopped(PersistenceError):
+    """Checked local stop won the ordering against new provider work."""
+
+
 class RetryAuthorizationError(IntegrityError):
     """Explicit retry selection, permission, identity or budget is incompatible."""
 

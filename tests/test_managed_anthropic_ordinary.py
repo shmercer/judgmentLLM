@@ -1124,3 +1124,67 @@ def test_anthropic_saved_retry_partitions_can_run_together(
     assert isinstance(completed, BatchRunStatusV1)
     assert completed.retry_operation is not None
     assert completed.retry_operation.settled_requests == 2
+
+
+@pytest.mark.parametrize("comparative", [False, True])
+def test_managed_messages_cancel_exact_job_and_collect_late_rows(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, comparative: bool
+) -> None:
+    from judgmentllm.native_batch import cancel_batch
+
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    inputs = private_directory / "inputs"
+    config = write_case(inputs, capture="full", pairwise=comparative, count=2)
+    spec = json.loads(config.read_bytes())
+    spec["model"] = "claude-haiku-5-5"
+    spec["generation"] = {"max_output_tokens": 1024}
+    spec["prompt"].update(
+        structured_output="native",
+        native_mechanism="anthropic.messages.output_config.format",
+    )
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    ledger = Service(inputs / "synthetic.sqlite")
+    ledger.set("pairwise", comparative)
+    ledger.set("status", "in_progress")
+    original_init = AnthropicBatchAdapter.__init__
+
+    def initialize(
+        self: AnthropicBatchAdapter, context: AnthropicBatchContextV1, **kwargs: Any
+    ) -> None:
+        kwargs["fixture_transport"] = httpx2.MockTransport(ledger.request)
+        original_init(self, context, **kwargs)
+
+    monkeypatch.setattr(AnthropicBatchAdapter, "__init__", initialize)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
+    with installed(ledger, admit_legacy=False):
+        prepared = prepare_batch(config, store=catalog.root, run_id="control")
+        seal = prepared.source_manifest_sha256
+        assert seal is not None
+        assert submit_batch("control", store=catalog.root).batch.accepted_jobs == 1
+        with managed_executor(catalog, "control"):
+            with pytest.raises(LifecycleError, match="run is active"):
+                cancel_batch("control", store=catalog.root, expected_cancel_seal=seal)
+        status = cancel_batch("control", store=catalog.root, expected_cancel_seal=seal)
+        assert status.batch.local_stop and status.batch.accepted_jobs == 1
+        assert status.batch.managed_cancellation is not None
+        assert status.batch.managed_cancellation.acknowledged == 1
+        cancel_batch("control", store=catalog.root, expected_cancel_seal=seal)
+        before = export_batch_provenance("control", store=catalog.root)
+        ledger.set("status", "ended")
+        collect_batch("control", store=catalog.root)
+        after = export_batch_provenance("control", store=catalog.root)
+        assert before.manifest.bundle_id != after.manifest.bundle_id
+        reopened = export_batch_provenance(
+            "control", store=catalog.root, bundle_id=before.manifest.bundle_id
+        )
+        assert reopened.manifest == before.manifest
+        posts = [path for method, path in ledger.events() if method == "POST"]
+        assert posts == [
+            "/v1/messages/batches",
+            "/v1/messages/batches/msgbatch_1/cancel",
+        ]
+        with authority_repository(catalog, read_only=True) as repository:
+            assert any(
+                x.status == "complete" for x in repository.iter_results("control")
+            )

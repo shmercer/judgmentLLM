@@ -23,6 +23,7 @@ from typing import Any, cast
 from judgmentllm._auth import _resolve_credentials
 from judgmentllm.batch_models import (
     OPENAI_BATCH_ROLES,
+    BatchOperationIntentV1,
     BatchOperationReceiptV1,
     OpenAIBatchContextV1,
     OpenAIBatchStatusV1,
@@ -711,6 +712,28 @@ class OpenAIBatchAdapter:
             call.pending_ack = None
             self._receipt_diagnostic = call
             return receipt
+
+    async def cancel_accepted(
+        self, intent: BatchOperationIntentV1, guard: Callable[[], None]
+    ) -> bytes:
+        """Run the guarded cancel and require positive acknowledgment for this job."""
+        job_id = self.provider_id(intent.remote_id, "batch_")
+        if intent.kind != "cancel" or intent.payload_sha256 != bytes_digest(b""):
+            raise ProviderIntegrityError(
+                "Managed Batch cancel request differs from its intent"
+            )
+        body = await self._json(
+            "POST",
+            "/v1/batches/" + job_id + "/cancel",
+            lambda client: client.batches.with_raw_response.cancel(job_id),
+            guard=guard,
+        )
+        if body.get("id") != job_id or body.get("status") not in (
+            "cancelling",
+            "cancelled",
+        ):
+            raise BatchEvidenceWithheld("Batch cancel acknowledgment is unavailable")
+        return self._receipt(intent, job_id)
 
     async def invoke_file_upload(
         self, intent: Any, payload: BatchUpload, guard: Callable[[], None]

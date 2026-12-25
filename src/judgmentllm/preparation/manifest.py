@@ -941,8 +941,10 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
                 )
                 gemini = type(self) is ExecutableRunManifestV11
                 jev = self.bound_jev_choice
+                luna = self.bound_luna_choice
+                independent_production = gemini or jev or luna
                 if not mock_pairs and (
-                    (single and not (gemini or jev))
+                    (single and not independent_production)
                     or (
                         not single
                         and not (gemini or jev or type(self) is ExecutableRunManifestV9)
@@ -950,12 +952,16 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
                     or self.pair_presentations is None
                     or (
                         self.execution.mode != "live"
-                        and not (single and (gemini or jev))
+                        and not (single and independent_production)
                     )
                 ):
                     raise ValueError(
                         "bound comparative start requires explicit pair presentations and "
                         "a supported Decisions grouping and execution mode"
+                    )
+                if luna and self.initial_transport_count != self.logical_task_count:
+                    raise ValueError(
+                        "bound independent Choice requires one transport per task"
                     )
                 if self.requires_bound_seal and self.preparation_identity is None:
                     raise ValueError(
@@ -988,9 +994,19 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
         )
 
     @property
+    def bound_luna_choice(self) -> bool:
+        return (
+            type(self) is ExecutableRunManifestV9
+            and self.bound_start_identity_sha256 is not None
+            and self.task_kind == "pairwise"
+            and self.execution.request_grouping.mode == "single"
+        )
+
+    @property
     def requires_bound_seal(self) -> bool:
         return self.bound_start_identity_sha256 is not None and (
-            type(self) in (ExecutableRunManifestV10, ExecutableRunManifestV11)
+            self.bound_luna_choice
+            or type(self) in (ExecutableRunManifestV10, ExecutableRunManifestV11)
             or (type(self) is ExecutableRunManifestV8 and self.task_kind == "pairwise")
         )
 

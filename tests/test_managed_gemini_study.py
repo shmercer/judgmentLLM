@@ -1736,3 +1736,51 @@ def test_gemini_collect_publishes_original_cut_without_member_receipts(
         == original
     )
     assert service.calls() == before_retry
+
+
+@pytest.mark.parametrize("stage", ["start", "finalize"])
+def test_gemini_stop_only_drains_the_upload_that_crossed_start(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    from collections.abc import Awaitable, Callable
+
+    from judgmentllm.native_batch import stop_batch
+    from judgmentllm.providers.gemini_batch import (
+        GeminiBatchAdapter,
+        _Exchange,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    service, catalog, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True
+    )
+    original = GeminiBatchAdapter._exchange  # pyright: ignore[reportPrivateUsage]
+    stopped = False
+
+    async def exchange(
+        self: GeminiBatchAdapter,
+        exchange: _Exchange,
+        call: Callable[[], Awaitable[object]],
+    ) -> bytes:
+        nonlocal stopped
+        if exchange.stage == stage and not stopped:
+            status = stop_batch(
+                "001", store=catalog.root, expected_seal=kwargs["gemini_developer_seal"]
+            )
+            assert status.executor_active and status.batch.local_stop
+            stopped = True
+        return await original(self, exchange, call)
+
+    monkeypatch.setattr(GeminiBatchAdapter, "_exchange", exchange)
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch("001", **kwargs)
+        before = service.calls()
+        resume_batch("001", **kwargs)
+        assert service.calls() == before
+    status = get_batch_status("001", store=catalog.root)
+    assert (
+        stopped
+        and status.batch.accepted_jobs == status.batch.unresolved_operations == 0
+    )
+    assert status.batch.stopped_before_forward == int(stage == "start")
+    assert "create" not in before
+    assert before.count("start") == before.count("finalize") == int(stage == "finalize")

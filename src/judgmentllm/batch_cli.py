@@ -64,6 +64,7 @@ from judgmentllm.native_batch import (
     retry_anthropic_batch,
     retry_gemini_batch,
     retry_openai_batch,
+    stop_batch,
     submit_batch,
 )
 from judgmentllm.persistence.artifacts import open_regular_file
@@ -1079,6 +1080,13 @@ def register_commands(app: typer.Typer) -> None:
             str | None,
             typer.Option(help="Bind collection to the saved original create proof."),
         ] = None,
+        expected_cancel_seal: Annotated[
+            str | None,
+            typer.Option(
+                "--expected-seal",
+                help="Original managed Batch seal for local stop or provider cancellation.",
+            ),
+        ] = None,
         publish_settled_cut: Annotated[
             bool,
             typer.Option(
@@ -1090,6 +1098,24 @@ def register_commands(app: typer.Typer) -> None:
         name = ctx.command.name
 
         def retry_selection() -> RetrySelection | None:
+            if expected_cancel_seal is not None and name not in ("cancel", "stop"):
+                raise LifecycleError(
+                    "validation", "--expected-seal requires batch stop or cancel"
+                )
+            if name == "stop" and (
+                expected_cancel_seal is None
+                or any(
+                    (source := ctx.get_parameter_source(parameter)) is not None
+                    and source.name == "COMMANDLINE"
+                    for parameter in ctx.params
+                    if parameter
+                    not in {"run", "store", "expected_cancel_seal", "json_output"}
+                )
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Batch stop accepts only the saved run, store, expected seal and JSON output option",
+                )
             if original_job_offset is not None and (name != "status" or refresh):
                 raise LifecycleError(
                     "validation", "--original-job-offset requires local batch status"
@@ -1212,6 +1238,8 @@ def register_commands(app: typer.Typer) -> None:
 
         def run_control() -> BatchRunStatusV1:
             retry = retry_selection()
+            if name == "stop":
+                return stop_batch(run, store=store, expected_seal=expected_cancel_seal)
             controls: dict[str, int | float] = {
                 "poll_interval_seconds": poll_interval_seconds,
             }
@@ -1274,39 +1302,44 @@ def register_commands(app: typer.Typer) -> None:
                     else None,
                     **arguments,
                 )
+            if name == "cancel":
+                return cancel_batch(
+                    run, expected_cancel_seal=expected_cancel_seal, **arguments
+                )
             function = {
                 "submit": submit_batch,
                 "status": poll_batch,
                 "resume": resume_batch,
-                "cancel": cancel_batch,
             }[str(name)]
             return function(run, **arguments)
 
         perform(
             run_control,
             processing=True,
+            human_summary=_batch_status_summary if name in ("cancel", "stop") else None,
             inspect_on_error=expected_create_proof_sha256 is None
             and not publish_settled_cut
             and not original_only,
         )
 
-    for name in ("submit", "status", "collect", "resume", "cancel"):
+    for name in ("submit", "status", "collect", "resume", "cancel", "stop"):
         group.command(name)(control)
 
 
 def _batch_status_summary(status: BatchRunStatusV1) -> tuple[str, ...]:
     jobs = status.original_progress
-    if jobs is None:
-        return ()
-    lines = [
-        f"Run {status.run_id}: {status.run_status}",
-        f"Original jobs: {jobs.prepared} prepared, {jobs.accepted} accepted, "
-        f"{jobs.unsubmitted} unsubmitted, {jobs.uncertain} uncertain.",
-        f"Accepted jobs: {jobs.observed_processing} observed processing, "
-        f"{jobs.observed_terminal} observed terminal, "
-        f"{jobs.accepted_without_status} awaiting provider status.",
-        f"Physical attempts without a local result: {status.batch.missing_members}.",
-    ]
+    lines = [f"Run {status.run_id}: {status.run_status}"]
+    if jobs is not None:
+        lines.extend(
+            (
+                f"Original jobs: {jobs.prepared} prepared, {jobs.accepted} accepted, "
+                f"{jobs.unsubmitted} unsubmitted, {jobs.uncertain} uncertain.",
+                f"Accepted jobs: {jobs.observed_processing} observed processing, "
+                f"{jobs.observed_terminal} observed terminal, "
+                f"{jobs.accepted_without_status} awaiting provider status.",
+                f"Physical attempts without a local result: {status.batch.missing_members}.",
+            )
+        )
     capacity = status.processing_capacity
     if capacity is not None:
         lines.append(
@@ -1317,7 +1350,7 @@ def _batch_status_summary(status: BatchRunStatusV1) -> tuple[str, ...]:
             if capacity.known_reserved is not None
             else "The local credential scope has no verified reservation yet."
         )
-    if jobs.previously_capacity_deferred:
+    if jobs is not None and jobs.previously_capacity_deferred:
         lines.append(
             f"Still unsubmitted after a recorded local capacity deferral: {jobs.previously_capacity_deferred}."
         )
@@ -1327,11 +1360,41 @@ def _batch_status_summary(status: BatchRunStatusV1) -> tuple[str, ...]:
         lines.append(
             "A rate-limit response was recorded for an unresolved provider operation. Acceptance remains uncertain."
         )
-    if jobs.uncertain:
+    if status.batch.local_stop:
+        lines.append(
+            "Local scheduling stopped. Collect the original jobs to recover available results."
+        )
+        if status.executor_active:
+            lines.append(
+                "The active executor may still settle work admitted before local stop."
+            )
+    cancellation = status.batch.managed_cancellation
+    if cancellation is not None:
+        lines.append(
+            f"Provider cancel acknowledged for {cancellation.acknowledged} job(s). "
+            f"{cancellation.unresolved} request(s) remain unresolved."
+        )
+    if (report := status.cancel_pass) is not None:
+        lines.append(
+            f"Selected {report.selected} job(s). Acknowledged {report.acknowledged}, "
+            f"unknown {report.unknown}, terminal {report.skipped_terminal}, "
+            f"already cancelling {report.skipped_cancel_pending}, "
+            f"status read failed {report.read_failed}, refused before sending "
+            f"{report.refused_before_forward}, unattempted {report.unattempted}."
+        )
+        if report.additional_eligible:
+            lines.append(
+                "Additional jobs were outside this snapshot. Request cancellation explicitly again."
+            )
+        if report.budget_exhausted:
+            lines.append(
+                "Cancellation reached the invocation limit. Inspect the original saved run."
+            )
+    if jobs is not None and jobs.uncertain:
         lines.append(
             "Keep this original. Collect accepted jobs and reconcile the uncertain operation before submitting replacement work."
         )
-    elif jobs.unsubmitted:
+    elif jobs is not None and jobs.unsubmitted and not status.batch.local_stop:
         lines.append(
             "Use batch collect --wait --advance-waves on this run when capacity is available. Collect-only leaves unsubmitted jobs queued."
         )

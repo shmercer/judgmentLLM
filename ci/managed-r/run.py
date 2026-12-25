@@ -154,6 +154,7 @@ def generative_witnesses(
     env: dict[str, str],
     *,
     require_current_workflows: bool = False,
+    execution_controls: bool = False,
 ) -> None:
     driver = scratch / "generative-witness.R"
     driver.write_bytes((HERE / "generative.R").read_bytes())
@@ -168,8 +169,10 @@ def generative_witnesses(
         ("gemini", "live", "resume"),
         ("openai", "live", "lose-response"),
     ]
-    if package == "rubricLLM":
+    if package == "rubricLLM" or execution_controls:
         cases.append(("openai", "live", "stop"))
+    if package == "pairwiseLLM" and execution_controls:
+        cases.append(("anthropic", "bulk_live", "stop"))
 
     def run_case(provider: str, mode: str, exercise: str) -> None:
         work = scratch / f"generative-{provider}-{exercise}"
@@ -376,6 +379,7 @@ def batch_scheduling_witnesses(
     study_scale: str | None = None,
     benchmark_requests: int | None = None,
     benchmark_capture: str = "full",
+    execution_controls: bool = False,
 ) -> None:
     driver = scratch / "batch-scheduling.R"
     driver.write_bytes((HERE / "batch-scheduling.R").read_bytes())
@@ -399,7 +403,9 @@ def batch_scheduling_witnesses(
         "gemini": ("GOOGLE_API_KEY", "synthetic-gemini-developer-original", "create"),
     }
 
-    def run_case(provider: str, *, limited: bool = False) -> None:
+    def run_case(
+        provider: str, *, limited: bool = False, control: str | None = None
+    ) -> None:
         if benchmark_requests is None:
             expected_sizes = [5000, 5000, 1] if study_scale else [1, 1, 1]
         else:
@@ -409,7 +415,10 @@ def batch_scheduling_witnesses(
                 expected_sizes.append(remaining)
         job_count = len(expected_sizes)
         key_variable, key, create = providers[provider]
-        work = scratch / f"batch-scheduling-{provider}{'-capacity' if limited else ''}"
+        suffix = (
+            "-" + control if control is not None else "-capacity" if limited else ""
+        )
+        work = scratch / f"batch-scheduling-{provider}{suffix}"
         work.mkdir()
         if limited:
             (work / "explicit-capacity").touch()
@@ -482,7 +491,55 @@ def batch_scheduling_witnesses(
 
         phase("prepare")
         assert not events()
+        if control == "local-stop":
+            phase("stop-local")
+            phase("stop-local")
+            phase("collect-stopped")
+            phase("reopen-stopped")
+            assert not events()
+            return
+        if control == "uncertain-stop":
+            (work / "lose-first-create").touch()
+            phase("submit-uncertain", with_key=True)
+            writes = events()
+            assert (work / "lost-first-create").is_file() and writes.count(create) == 1
+            phase("stop-local")
+            phase("collect-stopped")
+            phase("reopen-stopped")
+            assert writes == events()
+            return
         phase("submit", with_key=True)
+        if control == "provider-cancel":
+            assert events().count(create) == job_count
+            if provider == "gemini":
+                before = events()
+                phase("cancel-unavailable")
+                phase("stop-local")
+                assert events() == before
+                for slot in range(job_count):
+                    service.set("hold_job", False, slot)
+            else:
+                if provider == "anthropic":
+                    service.set("status_by_job", {"3": "ended"})
+                phase("cancel-originals", with_key=True)
+                phase("cancel-originals", with_key=True)
+                cancels = [
+                    path
+                    for method, path in events()
+                    if method == "POST" and path.endswith("/cancel")
+                ]
+                assert (
+                    len(cancels)
+                    == len(set(cancels))
+                    == (job_count - 1 if provider == "anthropic" else job_count)
+                )
+                if provider == "anthropic":
+                    service.set("status", "ended")
+            phase("collect-stopped", with_key=True)
+            before = events()
+            phase("reopen-stopped")
+            assert events() == before and events().count(create) == job_count
+            return
         expected_outstanding = 2 if limited else job_count
         assert events().count(create) == expected_outstanding
         if benchmark_requests is None:
@@ -686,9 +743,55 @@ def batch_scheduling_witnesses(
     if study_scale:
         run_case(study_scale)
         return
+    if execution_controls:
+        for provider in providers:
+            run_case(provider, control="local-stop")
+            run_case(provider, control="provider-cancel")
+        run_case("openai", control="uncertain-stop")
+        run_case("anthropic", control="uncertain-stop")
+        return
     for provider in providers:
         run_case(provider)
     run_case("anthropic", limited=True)
+
+
+def luna_choice_witnesses(
+    stage: Path, source: Path, scratch: Path, rscript: str, env: dict[str, str]
+) -> None:
+    driver = HERE / "luna-choice.R"
+    for mode, lost in (("live", False), ("bulk_live", False), ("live", True)):
+        work = scratch / ("luna-choice-" + mode + ("-lost" if lost else ""))
+        work.mkdir()
+        console = launcher(stage, source, "luna-choice", work)
+        local = {**env, "MANAGED_R_CONSOLE": str(console)}
+        if lost:
+            (work / "lose-luna-preparation").touch()
+            (work / "lose-luna-transport").touch()
+        phases = (
+            ("prepare", "recover", "run", "continue", "publish", "reopen")
+            if lost
+            else ("prepare", "run", "publish", "reopen")
+        )
+        for phase in phases:
+            environment = (
+                local
+                if phase not in ("run", "continue")
+                else {
+                    **local,
+                    "OPENAI_API_KEY": "synthetic-decisions-key",
+                }
+            )
+            execute(
+                rscript, "--vanilla", driver, phase, mode, cwd=work, env=environment
+            )
+        rows = [
+            json.loads(line) for line in (work / "wire.jsonl").read_text().splitlines()
+        ]
+        assert len(rows) == 8 and all(
+            row["url"].endswith("/v1/decisions") and len(row["keys"]) == 1
+            for row in rows
+        )
+        assert len({row["keys"][0] for row in rows}) == 8
 
 
 def g2_ordinary_witness(
@@ -981,6 +1084,15 @@ def main() -> None:
             [str(console), "--capabilities"], cwd=scratch, env=env, timeout=30
         )
     )
+    if "managed-execution-controls-v1" in capabilities:
+        batch_scheduling_witnesses(
+            package, stage, source, scratch, rscript, env, execution_controls=True
+        )
+    if (
+        package == "pairwiseLLM"
+        and "bound-openai-independent-choice-v1" in capabilities
+    ):
+        luna_choice_witnesses(stage, source, scratch, rscript, env)
     if "managed-native-batch-retry-v1" in capabilities:
         for provider in ("openai", "anthropic", "gemini"):
             native_batch_retry_witness(
@@ -998,6 +1110,7 @@ def main() -> None:
             rscript,
             env,
             require_current_workflows=options.require_public_generative,
+            execution_controls="managed-execution-controls-v1" in capabilities,
         )
     elif options.require_public_generative:
         raise RuntimeError(

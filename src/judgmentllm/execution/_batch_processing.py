@@ -24,7 +24,7 @@ from judgmentllm.gemini_batch_models import GeminiStudyBatchJobV1
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import SHA256, IntegrityError
-from judgmentllm.persistence.native_batch import fact, latest
+from judgmentllm.persistence.native_batch import checked_local_no_forward, fact, latest
 
 if TYPE_CHECKING:
     from judgmentllm.persistence.authority_execution import ManagedExecutor
@@ -158,6 +158,8 @@ def reserve_gemini_upload(
             raise IntegrityError(
                 "Gemini File reservation differs from its original upload"
             )
+        if checked_local_no_forward(repository, sibling, reservation.upload_id):
+            continue
         receipt = latest(
             repository,
             sibling,
@@ -384,6 +386,8 @@ def _processing_usage(
             != (scope, entity)
         ):
             raise IntegrityError("Batch processing reservation differs from its intent")
+        if checked_local_no_forward(repository, sibling, reservation.intent_id):
+            continue
         status = latest(
             repository,
             sibling,
@@ -497,7 +501,10 @@ def original_processing_progress(
         "SELECT count(DISTINCT p.shard_id) FROM batch_preparations p JOIN batch_operations o "
         "ON o.run_id=p.run_id AND o.shard_id=p.shard_id WHERE p.run_id=? AND p.ordinal<? "
         "AND o.kind IN ('upload','create') AND NOT EXISTS(SELECT 1 FROM batch_facts f "
-        "WHERE f.run_id=o.run_id AND f.kind='operation' AND f.entity_id=o.instance_id)",
+        "WHERE f.run_id=o.run_id AND f.kind='operation' AND f.entity_id=o.instance_id) "
+        "AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run_id=o.run_id "
+        "AND e.entity_kind='submission' AND e.entity_id=o.instance_id "
+        "AND e.new_state='local_forward_not_started')",
         (run_id, prepared),
     ).fetchone()
     deferred = sum(

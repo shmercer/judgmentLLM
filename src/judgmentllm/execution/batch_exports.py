@@ -1734,6 +1734,19 @@ def _render_audit(
                     if openai and kind == "cursor"
                     else None
                 )
+                if (
+                    repository.managed_authority
+                    and (openai or anthropic)
+                    and kind == "cursor"
+                ):
+                    from judgmentllm.execution.managed_batch_cancel import (
+                        managed_cancel_evidence_model,
+                    )
+
+                    private = (
+                        managed_cancel_evidence_model(entity, anthropic=anthropic)
+                        or private
+                    )
                 if kind == "cursor" and entity.startswith(PROCESSING):
                     private = BatchProcessingReservationV1
                 if kind == "cursor" and entity.startswith(DEFERRAL):
@@ -1957,11 +1970,26 @@ def _verify_http_diagnostic(
             "SELECT intent_sha256 FROM batch_operations WHERE run_id=? AND instance_id=?",
             (run_id, record.intent_id),
         ).fetchone()
-        if row is None:
+        if row is not None:
+            intent = BatchOperationIntentV1.model_validate_json(
+                _read_audit_metadata(repository, store, run_id, row[0])
+            )
+        elif (
+            repository.managed_authority
+            and record.stage == "cancel"
+            and record.submission_id is not None
+        ):
+            from judgmentllm.execution.managed_batch_cancel import (
+                checked_cancel_diagnostic_intent,
+            )
+
+            intent = checked_cancel_diagnostic_intent(
+                repository, run_id, record.submission_id, fact_seq
+            )
+        else:
+            intent = None
+        if intent is None:
             raise IntegrityError("Anthropic Batch HTTP diagnostic lacks its intent")
-        intent = BatchOperationIntentV1.model_validate_json(
-            _read_audit_metadata(repository, store, run_id, row[0])
-        )
         if (
             intent.run_id != run_id
             or intent.instance_id != record.intent_id

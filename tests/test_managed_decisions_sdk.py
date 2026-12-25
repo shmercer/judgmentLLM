@@ -777,3 +777,63 @@ def test_managed_provider_admits_its_exact_typed_response(
         with pytest.raises(IntegrityError, match="lacks its original preparation"):
             claim_managed_decisions_work(reopened, adapter, spec, work)
     assert wire_calls == [request.payload]
+
+
+@pytest.mark.parametrize("mode", ["live", "bulk_live"])
+def test_managed_bound_luna_independent_choice(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["live", "bulk_live"],
+) -> None:
+    from test_decisions_contracts import pair_spec
+
+    spec = pair_spec(private_directory / "inputs", criteria=2)
+    config = private_directory / "config.json"
+    document = spec.model_dump(mode="json")
+    document.update(provider="openai", endpoint="decisions", model="gpt-6-luna")
+    document["execution"]["mode"] = mode
+    document["execution"]["request_grouping"] = {
+        "mode": "single",
+        "max_questions_per_request": 1,
+    }
+    config.write_text(json.dumps(document), encoding="utf-8")
+    store = private_directory / "active"
+    ManagedCatalog(store).bootstrap()
+    forwarded: list[dict[str, Any]] = []
+
+    def service(request: httpx2.Request) -> httpx2.Response:
+        assert (request.method, request.url.path) == ("POST", "/v1/decisions")
+        body = json.loads(request.content)
+        assert body["model"] == "gpt-6-luna"
+        assert len(body["questions"]) == 1 and body["questions"][0]["type"] == "choice"
+        forwarded.append(body)
+        return httpx2.Response(200, json=envelope(body))
+
+    def adapter(*_args: object, **_kwargs: object) -> OpenAIDecisionsAdapter:
+        return OpenAIDecisionsAdapter(
+            "gpt-6-luna", http_transport=httpx2.MockTransport(service)
+        )
+
+    monkeypatch.setattr("judgmentllm.lifecycle._execution_adapter", adapter)
+    runner = CliRunner()
+    args = ["--run", "001", "--store", str(store), "--json"]
+    issued = runner.invoke(app, ["runs", "prepare-identity", *args])
+    assert issued.exit_code == 0, issued.stdout
+    identity = json.loads(issued.stdout)["data"]["preparation_identity"]
+    base = ["runs", "prepare", "--config", str(config), *args]
+    missing = runner.invoke(app, base)
+    assert missing.exit_code != 0, missing.stdout
+    assert "saved identity" in missing.stdout, missing.stdout
+    prepared = runner.invoke(app, [*base, "--preparation-identity", identity])
+    assert prepared.exit_code == 0, prepared.stdout
+    seal = json.loads(prepared.stdout)["data"]["preparation"]["source_manifest_sha256"]
+    assert runner.invoke(app, ["runs", "start", *args]).exit_code == 2
+    assert runner.invoke(app, ["runs", "resume", *args]).exit_code == 2
+    assert not forwarded
+    start = ["runs", "start", *args, "--preparation-seal", seal]
+    completed = runner.invoke(app, start)
+    assert completed.exit_code == 0, completed.stdout
+    assert json.loads(completed.stdout)["data"]["planned_tasks"] == 8
+    assert len(forwarded) == 8
+    assert runner.invoke(app, start).exit_code == 0
+    assert len(forwarded) == 8

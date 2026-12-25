@@ -328,7 +328,16 @@ def batch_scheduling(source: Path, root: Path) -> None:
             if active > peak:
                 peak = active
                 peak_file.write_text(f"{peak}\n", encoding="ascii")
-            return await handle(transport, request)
+            reply = await handle(transport, request)
+            lost = root / "lose-first-create"
+            if (
+                lost.is_file()
+                and request.method == "POST"
+                and request.url.path in ("/v1/batches", "/v1/messages/batches")
+            ):
+                lost.rename(root / "lost-first-create")
+                os._exit(77)
+            return reply
         finally:
             active -= 1
 
@@ -433,9 +442,31 @@ def main() -> None:
     elif mode == "generative" and args[:2] in (["runs", "start"], ["runs", "resume"]):
         generative(scratch)
     elif (
+        mode == "luna-choice"
+        and args[:2] == ["runs", "prepare"]
+        and (scratch / "lose-luna-preparation").is_file()
+    ):
+        import subprocess
+
+        prepared = subprocess.run([console, *args], capture_output=True, check=True)
+        assert json.loads(prepared.stdout)["run_status"] == "submitted"
+        (scratch / "lose-luna-preparation").rename(scratch / "lost-luna-preparation")
+        raise SystemExit(77)
+    elif mode == "luna-choice" and args[:2] in (["runs", "start"], ["runs", "resume"]):
+        fixture = Path(source) / "tests" / "fixtures" / "decisions_parity"
+        os.environ["DECISIONS_PARITY_PROVIDER"] = "openai"
+        os.environ["DECISIONS_FIXTURE_ROOT"] = str(scratch)
+        sys.argv = [
+            str(fixture / "run_offline.py"),
+            str(fixture / "bootstrap.py"),
+            console,
+            *args,
+        ]
+        runpy.run_path(sys.argv[0], run_name="__main__")
+    elif (
         mode == "batch-scheduling"
         and args[:1] == ["batch"]
-        and args[1:2] in (["submit"], ["collect"], ["resume"], ["retry"])
+        and args[1:2] in (["submit"], ["collect"], ["resume"], ["retry"], ["cancel"])
     ):
         batch_scheduling(Path(source), scratch)
     elif (

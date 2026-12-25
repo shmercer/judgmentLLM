@@ -26,6 +26,7 @@ from judgmentllm.persistence.models import (
     SHA256,
     ArtifactIdentity,
     IntegrityError,
+    ManagedSchedulingStopped,
     OwnershipError,
 )
 from judgmentllm.persistence.receipt_store import ReceiptReader, ReceiptWriter
@@ -793,6 +794,13 @@ class RunOwnedGeminiCache:
         """Commit the one-use forwarding permit before the SDK sends exact bytes."""
         cohort = intent.cohort
         with self._local(cohort) as (repository, store):
+            if (
+                repository.managed_authority
+                and repository.get_run(cohort.run_id).state == "cancelled"
+            ):
+                raise ManagedSchedulingStopped(
+                    "Local scheduling stopped before cache creation."
+                )
             self._require_intent(store, intent)
             if (
                 not _registered(repository, intent)

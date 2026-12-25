@@ -17,7 +17,7 @@ from judgmentllm import (
     get_batch_status,
     submit_batch,
 )
-from judgmentllm.batch_models import BatchCursorV1
+from judgmentllm.batch_models import BatchCursorV1, BatchOperationReceiptV1
 from judgmentllm.persistence.native_batch import fact, latest
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
@@ -81,7 +81,12 @@ if mode == 'trailing-error':
             assert raw is not None
             yield raw
     MockBatchAdapter.results = trailing
-function = (cancel_batch if mode == 'orphan-cancel' else submit_batch) if mode.startswith('orphan-') else resume_batch
+if mode in ('orphan-cancel', 'cancel'):
+    function = cancel_batch
+elif mode.startswith('orphan-'):
+    function = submit_batch
+else:
+    function = resume_batch
 result = function('001', store=directory/'store', spec=load_run_spec(directory/'run.json'),
     mock=BatchMockOptions(fixture_path=directory/'batch-fixture.json'))
 print(result.model_dump_json())
@@ -128,7 +133,9 @@ def member_evidence(root: Path) -> list[str]:
 def test_death_before_intent_registration_does_not_charge_or_poison_instance(
     tmp_path: Path, kind: str
 ) -> None:
-    spec, mock = setup(tmp_path)
+    # A temporary status failure keeps the original job eligible for the
+    # subsequent explicit cancel when ordinary resume checks its status.
+    spec, mock = setup(tmp_path, status_failures=int(kind == "cancel"))
     root = tmp_path / "store"
     if kind == "cancel":
         submit_batch("001", store=root, spec=spec, mock=mock)
@@ -145,12 +152,38 @@ def test_death_before_intent_registration_does_not_charge_or_poison_instance(
     assert before == {"upload": 0, "create": 1, "cancel": 2}[kind]
     recovered = process(tmp_path, "resume")
     assert recovered.returncode == 0, recovered.stderr
+    if kind == "cancel":
+        assert service_counts(root) == {"forwards": 2, "jobs": 1, "cancelled": 0}
+        with ReadOnlyRepository(root) as repository:
+            assert (
+                repository.connection.execute(
+                    "SELECT 1 FROM batch_operations WHERE kind='cancel'"
+                ).fetchone()
+                is None
+            )
+        cancelled = process(tmp_path, "cancel")
+        assert cancelled.returncode == 0, cancelled.stderr
+        assert service_counts(root) == {"forwards": 3, "jobs": 1, "cancelled": 1}
+        cancelled = process(tmp_path, "cancel")
+        assert cancelled.returncode == 0, cancelled.stderr
     with ReadOnlyRepository(root) as repository:
         operations = repository.connection.execute(
-            "SELECT sequence FROM batch_operations WHERE kind=?", (kind,)
+            "SELECT sequence,instance_id,shard_id FROM batch_operations WHERE kind=?",
+            (kind,),
         ).fetchall()
         assert [row[0] for row in operations] == [1]
         assert repository.summary("001").attempts == 2
+        if kind == "cancel":
+            _, instance_id, shard_id = operations[0]
+            receipt = latest(
+                repository, "001", "operation", instance_id, BatchOperationReceiptV1
+            )
+            (original_id,) = repository.connection.execute(
+                "SELECT remote_id FROM submissions WHERE batch_uid=? AND certainty='accepted'",
+                (shard_id,),
+            ).fetchone()
+            assert receipt is not None and receipt.outcome == "accepted"
+            assert receipt.remote_id == original_id
     assert service_counts(root)["forwards"] == (3 if kind == "cancel" else 2)
     assert process(tmp_path, "resume").returncode == 0
     assert service_counts(root)["forwards"] == (3 if kind == "cancel" else 2)

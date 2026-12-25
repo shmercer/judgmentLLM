@@ -60,6 +60,10 @@ class ExecutionCapabilitiesV1(StrictModel):
     features: tuple[str, ...] = (
         "ordinary-native-live",
         "ordinary-native-batch",
+        "managed-execution-controls-v1",
+        "managed-native-batch-openai-cancel-v1",
+        "managed-native-batch-anthropic-cancel-v1",
+        "bound-openai-independent-choice-v1",
         "openai-explicit-cache-live",
         "anthropic-explicit-cache-live",
         "openai-explicit-cache-batch",

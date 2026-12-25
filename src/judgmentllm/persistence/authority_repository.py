@@ -54,12 +54,14 @@ from judgmentllm.persistence.hashing import (
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
     IntegrityError,
+    ManagedSchedulingStopped,
     NotFoundError,
     OwnerInfo,
+    OwnershipError,
     PersistenceError,
     SubmissionRecord,
 )
-from judgmentllm.persistence.native_batch import put, record_operation_intent
+from judgmentllm.persistence.native_batch import put, record_operation_intent, stopped
 from judgmentllm.persistence.receipts import (
     AcknowledgmentReceipt,
     apply_acknowledgment,
@@ -114,6 +116,7 @@ class AuthorityRepository(Repository):
         admission_limit: int,
         bulk_reservation: BulkReservation | None = None,
         check_budget: Callable[[], None] | None = None,
+        stop_checked: bool = False,
     ) -> None:
         """Reserve and persist before the live owner may cross its send boundary.
 
@@ -126,6 +129,8 @@ class AuthorityRepository(Repository):
                 "Managed dispatch requires its own checked outer transaction."
             )
         with self.execution_transaction(prepared.run_id, owner_token):
+            if stop_checked:
+                self.require_scheduling(prepared.run_id)
             current = self.get_submission(prepared.run_id, prepared.submission_id)
             if (
                 current != prepared
@@ -167,6 +172,55 @@ class AuthorityRepository(Repository):
             )
             if check_budget is not None:
                 check_budget()
+
+    def require_scheduling(self, run_id: str) -> None:
+        """Use the checked catalog scope shared by stop and forward admission."""
+        if self.get_run(run_id).state == "cancelled" or stopped(self, run_id):
+            raise ManagedSchedulingStopped("Local scheduling has stopped.")
+
+    def admit_managed_forward(
+        self, run_id: str, operation_id: str, owner_token: str, *, batch: bool
+    ) -> None:
+        """Check durable stop and persist the forward decision in one checked write."""
+        denied = False
+        evidence = ReservedEvidence(
+            run_id,
+            operation_id,
+            semantic_digest("managed-forward-boundary-v1", [run_id, operation_id]),
+            16 * 1024,
+        )
+
+        def record() -> None:
+            nonlocal denied
+            try:
+                self.require_scheduling(run_id)
+            except ManagedSchedulingStopped:
+                denied = True
+            if denied and not batch:
+                if not self.record_local_forwarding(run_id, operation_id, rearm=False):
+                    raise IntegrityError(
+                        "Managed live stop cannot prove the unsent intent."
+                    )
+            else:
+                self._event(
+                    run_id,
+                    "transition",
+                    "submission",
+                    operation_id,
+                    "submitting",
+                    "local_forward_not_started" if denied else "local_forward_crossed",
+                )
+            if denied:
+                self.release_operation_capacity(run_id, operation_id)
+
+        if not self.record_reserved_fact(evidence, owner_token, record):
+            raise OwnershipError(
+                "The checked forward decision has already been recorded."
+            )
+        if denied:
+            raise ManagedSchedulingStopped(
+                "Local scheduling stopped before forwarding."
+            )
 
     def record_reserved_fact(
         self,
@@ -241,6 +295,8 @@ class AuthorityRepository(Repository):
                 raise IntegrityError(
                     "Managed production Batch requires checked dispatch approval."
                 )
+            if dispatch is not None and dispatch.action != "cancel":
+                self.require_scheduling(intent.run_id)
             reserve_evidence_capacity(
                 self.connection,
                 intent.run_id,

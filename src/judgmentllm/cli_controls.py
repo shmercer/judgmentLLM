@@ -172,6 +172,7 @@ def _command_name(args: Sequence[str]) -> str:
             "collect",
             "resume",
             "cancel",
+            "stop",
         }
     ):
         return " ".join(args[:2])

@@ -105,6 +105,7 @@ from judgmentllm.persistence.authority import directory_uses_authority
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
     IntegrityError,
+    ManagedSchedulingStopped,
     NotFoundError,
 )
 from judgmentllm.persistence.native_batch import (
@@ -1460,6 +1461,7 @@ def _batch_status(
     original_job_offset: int = 0,
     include_storage: bool = False,
 ) -> BatchRunStatusV1:
+    from judgmentllm.persistence.authority_execution import managed_executor_is_active
     from judgmentllm.persistence.authority_repository import AuthorityRepository
 
     with (
@@ -1502,6 +1504,11 @@ def _batch_status(
                     if isinstance(manifest, ExecutableRunManifestV16)
                     else 1
                 ),
+            )
+            executor_active = (
+                managed_executor_is_active(repository, identifier)
+                if isinstance(repository, AuthorityRepository)
+                else None
             )
             if (
                 isinstance(repository, AuthorityRepository)
@@ -1784,6 +1791,7 @@ def _batch_status(
             and any(code.startswith("row_") for code in collection.codes)
             else "ok",
             batch=batch_detail,
+            executor_active=executor_active,
             artifacts={
                 "store": str(root),
                 "run_directory": str(directory),
@@ -1921,7 +1929,12 @@ async def _control_managed_batch(
                     collect=action in ("collect", "resume"),
                     fault=fault,
                 )
-        except (BudgetExhausted, OSError, BatchEvidenceWithheld):
+        except (
+            BudgetExhausted,
+            OSError,
+            BatchEvidenceWithheld,
+            ManagedSchedulingStopped,
+        ):
             interrupted = True
         if (progress := managed_collection_progress()) is not None:
             progress.verifying()
@@ -2045,20 +2058,23 @@ async def _control_managed_gemini_batch(
     from judgmentllm.execution._managed_gemini import run_managed_gemini
 
     with _errors(identifier, root):
-        pending, failed = await run_managed_gemini(
-            action,
-            root,
-            identifier,
-            seal,
-            entered,
-            spec=spec,
-            options=options,
-            scheduled=scheduled,
-            fault=fault,
-            retry=retry,
-            require_first=require_first,
-            essay_scope=essay_scope,
-        )
+        try:
+            pending, failed = await run_managed_gemini(
+                action,
+                root,
+                identifier,
+                seal,
+                entered,
+                spec=spec,
+                options=options,
+                scheduled=scheduled,
+                fault=fault,
+                retry=retry,
+                require_first=require_first,
+                essay_scope=essay_scope,
+            )
+        except ManagedSchedulingStopped:
+            pending, failed = True, False
         if (progress := managed_collection_progress()) is not None:
             progress.verifying()
         status = _batch_status(identifier, root)
@@ -2958,7 +2974,7 @@ async def _control(
                         prepare_batch_retry(session, retry)
                     if action in ("submit", "resume"):
                         await session.submit()
-                    if action in ("cancel", "resume"):
+                    if action == "cancel":
                         await session.cancel_known()
                     if action in ("poll", "resume"):
                         await session.poll()
@@ -3963,9 +3979,63 @@ async def aresume_batch(
 
 
 async def acancel_batch(
-    run_id: str | Path, **kwargs: Unpack[BatchContinuationV1]
+    run_id: str | Path,
+    *,
+    expected_cancel_seal: str | None = None,
+    **kwargs: Unpack[BatchContinuationV1],
 ) -> BatchRunStatusV1:
-    return await _control("cancel", run_id, **kwargs)
+    if expected_cancel_seal is None:
+        return await _control("cancel", run_id, **kwargs)
+
+    from judgmentllm.execution.managed_batch_cancel import cancel_managed_batch
+
+    with _errors():
+        root = discover_store(kwargs.get("store"))
+        _require_sha256(expected_cancel_seal, "original Batch cancellation seal")
+        if (
+            kwargs.get("store") is None
+            or not directory_uses_authority(root)
+            or any(
+                value
+                for key, value in kwargs.items()
+                if key not in {"store", "options"}
+            )
+        ):
+            raise LifecycleError(
+                "validation",
+                "Provider cancellation requires the original managed Batch store and seal.",
+            )
+    identifier = str(run_id)
+    with _errors(identifier, root):
+        budget = InvocationBudget(kwargs.get("options") or BatchControlOptionsV1())
+        try:
+            report = await cancel_managed_batch(
+                root, identifier, expected_cancel_seal, budget
+            )
+        except BudgetExhausted:
+            raise LifecycleError(
+                "execution",
+                "The cancellation deadline ended. Inspect the original saved run.",
+            ) from None
+        status = _batch_status(identifier, root)
+        cancellation = status.batch.managed_cancellation
+        partial_pass = (
+            report.additional_eligible
+            or report.unattempted
+            or report.read_failed
+            or report.unknown
+            or report.refused_before_forward
+            or cancellation is not None
+            and cancellation.unresolved
+        )
+        return status.model_copy(
+            update={
+                "outcome": "partial"
+                if status.outcome == "ok" and partial_pass
+                else status.outcome,
+                "cancel_pass": report,
+            }
+        )
 
 
 def _retry_scope(
@@ -4973,16 +5043,37 @@ def resume_batch(
 
 
 def cancel_batch(
-    run_id: str | Path, **kwargs: Unpack[BatchContinuationV1]
+    run_id: str | Path,
+    *,
+    expected_cancel_seal: str | None = None,
+    **kwargs: Unpack[BatchContinuationV1],
 ) -> BatchRunStatusV1:
     _no_event_loop("cancel_batch")
-    return asyncio.run(acancel_batch(run_id, **kwargs))
+    return asyncio.run(
+        acancel_batch(run_id, expected_cancel_seal=expected_cancel_seal, **kwargs)
+    )
 
 
 def stop_batch(
-    run_id: str | Path, *, store: str | Path | None = None
+    run_id: str | Path,
+    *,
+    store: str | Path | None = None,
+    expected_seal: str | None = None,
 ) -> BatchRunStatusV1:
     selected = discover_store(store)
+    if expected_seal is not None:
+        from judgmentllm.persistence.authority_execution import stop_managed_scheduling
+
+        identifier = str(run_id)
+        with _errors(identifier, selected):
+            _require_sha256(expected_seal, "original Batch stop seal")
+            if store is None or not directory_uses_authority(selected):
+                raise LifecycleError(
+                    "validation",
+                    "Batch stop requires the original managed store and seal.",
+                )
+            stop_managed_scheduling(selected, identifier, expected_seal)
+            return _batch_status(identifier, selected)
     if directory_uses_authority(selected):
         from judgmentllm.persistence.authority_execution import managed_executor
 

@@ -13,6 +13,7 @@ from judgmentllm.batch_models import (
     BatchOperationIntentV1,
     BatchShardV1,
     BatchStopV1,
+    ManagedBatchCancellationV1,
 )
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
@@ -320,6 +321,21 @@ def stopped(repository: Repository, run_id: str, kind: str = "stop") -> bool:
     )
 
 
+def checked_local_no_forward(
+    repository: Repository, run_id: str, operation_id: str
+) -> bool:
+    """Find the owner's committed refusal at the managed Batch forward guard."""
+    return (
+        repository.managed_authority
+        and repository.connection.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND entity_kind='submission' AND entity_id=? "
+            "AND kind='transition' AND new_state='local_forward_not_started' LIMIT 1",
+            (run_id, operation_id),
+        ).fetchone()
+        is not None
+    )
+
+
 def rows(
     repository: Repository,
     table: str,
@@ -385,9 +401,11 @@ def rows(
 
 
 def record_stop(
-    repository: Repository, run_id: str, token: str, *, remote: bool
+    repository: Repository, run_id: str, token: str | None, *, remote: bool
 ) -> None:
-    """Recoverable command reference, then atomic independent scheduling facts."""
+    """Record the checked stop in the original authority scope."""
+    if token is None and (not repository.managed_authority or remote):
+        raise IntegrityError("External stop requires managed local authority.")
     command = BatchStopV1(run_id=run_id, kind="cancel_all" if remote else "stop")
     reference = f"batch/{command.kind}.json"
     artifact = (
@@ -395,20 +413,38 @@ def record_stop(
         if repository.managed_authority
         else put(repository, run_id, command, reference=reference)
     )
-    with repository.execution_transaction(run_id, token):
+    scope = (
+        repository.transaction()
+        if token is None
+        else repository.execution_transaction(run_id, token)
+    )
+    with scope:
         if artifact is None:
             artifact = put(repository, run_id, command, reference=reference)
         register(repository, run_id, artifact)
-        if remote:
-            fact(repository, run_id, token, "cancel_all", run_id, command)
-        fact(
-            repository,
-            run_id,
-            token,
-            "stop",
-            run_id,
-            BatchStopV1(run_id=run_id, kind="stop"),
-        )
+        if token is None:
+            if not stopped(repository, run_id):
+                repository.connection.execute(
+                    "INSERT INTO batch_facts(run_id,kind,entity_id,receipt_sha256,record_json) "
+                    "VALUES (?,'stop',?,?,?)",
+                    (
+                        run_id,
+                        run_id,
+                        artifact.sha256,
+                        canonical_bytes(command).decode(),
+                    ),
+                )
+        else:
+            if remote:
+                fact(repository, run_id, token, "cancel_all", run_id, command)
+            fact(
+                repository,
+                run_id,
+                token,
+                "stop",
+                run_id,
+                BatchStopV1(run_id=run_id, kind="stop"),
+            )
         if repository.get_run(run_id).state not in ("completed", "cancelled"):
             repository.transition("run", run_id, run_id, "cancelled")
 
@@ -514,8 +550,49 @@ def detail(
 
         collection = collection_summary(repository, run_id)
         unread_sources = bool(collection.pending_sources or collection.failed_sources)
+    local_stop = stopped(repository, run_id)
+    stopped_before_forward = 0
+    if local_stop and repository.managed_authority:
+        stopped_before_forward = int(
+            connection.execute(
+                "SELECT count(*) FROM batch_operations o WHERE o.run_id=? AND EXISTS "
+                "(SELECT 1 FROM events e WHERE e.run_id=o.run_id AND e.entity_kind='submission' "
+                "AND e.entity_id=o.instance_id AND e.new_state='local_forward_not_started')",
+                (run_id,),
+            ).fetchone()[0]
+        )
+        unresolved -= stopped_before_forward
+    cancellation = None
+    if (
+        repository.managed_authority
+        and connection.execute(
+            "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' "
+            "AND entity_id LIKE 'managed-cancel-snapshot:%' LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        is not None
+    ):
+        requested, acknowledged, terminal = connection.execute(
+            """
+            SELECT
+                count(DISTINCT CASE WHEN entity_id LIKE 'managed-cancel-intent:%' THEN entity_id END),
+                count(DISTINCT CASE WHEN entity_id LIKE 'managed-cancel-receipt:%' THEN entity_id END),
+                count(DISTINCT CASE WHEN entity_id LIKE 'managed-cancel-terminal:%'
+                    AND json_extract(record_json, '$.state') != 'running' THEN entity_id END)
+            FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id LIKE 'managed-cancel-%'
+            """,
+            (run_id,),
+        ).fetchone()
+        cancellation = ManagedBatchCancellationV1(
+            requested=requested,
+            acknowledged=acknowledged,
+            unresolved=requested - acknowledged,
+            observed_terminal_jobs=terminal,
+        )
     return BatchDetailV1(
-        local_stop=stopped(repository, run_id),
+        local_stop=local_stop,
+        stopped_before_forward=stopped_before_forward,
+        managed_cancellation=cancellation,
         cancel_all=stopped(repository, run_id, "cancel_all"),
         jobs=shard_count,
         accepted_jobs=accepted,
