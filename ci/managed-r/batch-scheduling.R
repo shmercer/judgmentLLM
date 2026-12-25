@@ -251,23 +251,35 @@ if (phase == "prepare") {
     }
   } else if (phase == "collect-stopped") {
     status <- if (direct) scoring_status(saved$reference) else pairwise_batch_status(saved$reference)
-    cut <- collect(saved)
-    stopifnot(!is.null(cut), status$data$batch$local_stop)
-    saveRDS(list(cut = cut, jobs = status$data$batch$accepted_jobs), "stopped-cut.rds")
+    jobs <- status$data$batch$accepted_jobs
+    stopifnot(status$data$batch$local_stop)
+    # A short collection pass can publish a cut before every terminal job
+    # has downloaded, especially when the other provider fixtures are busy.
+    passes <- if (jobs == 0L) 1L else 3L
+    for (i in seq_len(passes)) {
+      cut <- collect(saved, advance = TRUE, seconds = if (jobs == 0L) 2 else 18)
+      latest <- if (direct) scoring_status(saved$reference) else pairwise_batch_status(saved$reference)
+      stopifnot(latest$data$batch$accepted_jobs == jobs)
+      if (jobs == 0L || (latest$data$batch$missing_members == 0L &&
+          !latest$data$batch$accepted_collection_pending)) break
+    }
+    stopifnot(!is.null(cut), jobs == 0L || latest$data$batch$missing_members == 0L)
+    saveRDS(list(cut = cut, jobs = jobs), "stopped-cut.rds")
   } else if (phase == "reopen-stopped") {
     report <- readRDS("stopped-cut.rds")
+    successful <- if (report$jobs == 0L) 0L else if (provider == "anthropic") 1L else members
     if (direct) {
       coverage <- scoring_batch_coverage(saved$reference, report$cut)
       usage <- coverage$usage
       stopifnot(coverage$overall$planned_scores == 2L * members,
-                (nrow(coverage$results) == 0L) == (report$jobs == 0L))
+                coverage$overall$admitted_scores == 2L * successful)
     } else {
       imported <- import_pairwise_batch_results(saved$pairs, reference = saved$reference,
                                                result_cut = report$cut, research_dir = "stopped-archive")
       replay <- replay_pairwise_batch_results("stopped-archive", imported$research_export$manifest_sha256)
       usage <- pairwise_request_usage(replay)
       stopifnot(identical(replay$scientific, imported$scientific),
-                (sum(replay$scientific$status == "accepted") == 0L) == (report$jobs == 0L))
+                sum(replay$scientific$status == "accepted") == successful)
     }
     stopifnot(!anyDuplicated(usage$attempt_id))
   } else if (phase == "submit") {
