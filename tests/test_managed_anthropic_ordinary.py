@@ -1170,8 +1170,15 @@ def test_managed_messages_cancel_exact_job_and_collect_late_rows(
         assert status.batch.managed_cancellation is not None
         assert status.batch.managed_cancellation.acknowledged == 1
         cancel_batch("control", store=catalog.root, expected_cancel_seal=seal)
+        before = export_batch_provenance("control", store=catalog.root)
         ledger.set("status", "ended")
         collect_batch("control", store=catalog.root)
+        after = export_batch_provenance("control", store=catalog.root)
+        assert before.manifest.bundle_id != after.manifest.bundle_id
+        reopened = export_batch_provenance(
+            "control", store=catalog.root, bundle_id=before.manifest.bundle_id
+        )
+        assert reopened.manifest == before.manifest
         posts = [path for method, path in ledger.events() if method == "POST"]
         assert posts == [
             "/v1/messages/batches",

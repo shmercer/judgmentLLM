@@ -1734,6 +1734,19 @@ def _render_audit(
                     if openai and kind == "cursor"
                     else None
                 )
+                if (
+                    repository.managed_authority
+                    and (openai or anthropic)
+                    and kind == "cursor"
+                ):
+                    from judgmentllm.execution.managed_batch_cancel import (
+                        managed_cancel_evidence_model,
+                    )
+
+                    private = (
+                        managed_cancel_evidence_model(entity, anthropic=anthropic)
+                        or private
+                    )
                 if kind == "cursor" and entity.startswith(PROCESSING):
                     private = BatchProcessingReservationV1
                 if kind == "cursor" and entity.startswith(DEFERRAL):

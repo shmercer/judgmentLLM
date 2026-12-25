@@ -14,9 +14,11 @@ from judgmentllm._auth import _resolve_credentials
 from judgmentllm.batch_models import (
     AnthropicBatchCreateReceiptV1,
     AnthropicBatchShardV1,
+    AnthropicBatchStatusV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
     OpenAIBatchShardV1,
+    OpenAIBatchStatusV1,
 )
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._anthropic_original_waves import (
@@ -125,6 +127,21 @@ class CancelIntent(EvidenceModel):
     operation: BatchOperationIntentV1
 
 
+def managed_cancel_evidence_model(
+    entity_id: str, *, anthropic: bool
+) -> type[EvidenceModel] | None:
+    """Identify private cancel records verified at the audit cut."""
+    for prefix, model in (
+        (_SNAPSHOT, CancelSnapshot),
+        (_INTENT, CancelIntent),
+        (_RECEIPT, BatchOperationReceiptV1),
+        (_TERMINAL, AnthropicBatchStatusV1 if anthropic else OpenAIBatchStatusV1),
+    ):
+        if entity_id.startswith(prefix):
+            return model
+    return None
+
+
 def _verify_seal(repository: AuthorityRepository, run_id: str, seal: str) -> None:
     if repository.get_run(run_id).manifest_sha256 != seal:
         raise LifecycleError(
@@ -207,16 +224,19 @@ def _anthropic_adapter(
             "validation",
             "No original Anthropic Batch credential is bound. Use local stop.",
         )
-    [(shard, _)] = list(
-        iter_verified_batch_shards(repository, manifest, through=0, bounded_reads=True)
+    # The credential is anchored to the first sealed shard, also for waves.
+    # Snapshot verification checks each admitted target and its original dispatch.
+    first = next(
+        iter_verified_batch_shards(repository, manifest, through=0, bounded_reads=True),
+        None,
     )
-    if not isinstance(shard, AnthropicBatchShardV1):
+    if first is None or not isinstance(first[0], AnthropicBatchShardV1):
         raise IntegrityError("The original Messages Batch shard differs.")
     adapter, _ = _authenticate_ordinary_batch(
         scope,
         budget,
         seal,
-        shard,
+        first[0],
         account.nonce,
         account,
         None,
