@@ -62,4 +62,36 @@ if (phase %in% c("matching", "conflict")) {
             identical(recovered$scientific, a$scientific), identical(
               pairwiseLLM::pairwise_request_usage(recovered), pairwiseLLM::pairwise_request_usage(a)
             ))
-} else stop("Use matching, conflict, or recover.")
+} else if (phase == "cache") {
+  resources <- 1L
+  check_cut <- function() {
+    pairwiseLLM::read_pairwise_live_run("gemini-original", pairs = data.frame(),
+                                        bundle_id = strrep("b", 64))
+  }
+  result <- testthat::with_mocked_bindings({
+      first <- check_cut()
+      resources <- 2L
+      second <- check_cut()
+      list(first = first, second = second)
+    },
+    pairwise_read_original_live = function(...) list(run_id = "gemini-original", managed_live_retry = TRUE),
+    pairwise_original_live_backend = function(...) list(),
+    pairwise_original_live_seal = function(...) strrep("a", 64),
+    pairwise_original_live_status = function(...) list(data = list(gemini_cache_usage =
+      list(confirmed_resources = resources))),
+    pairwise_import_live_results = function(..., bundle_id) list(
+      provenance = list(bundle_id = bundle_id), scientific = data.frame(item_id = "001"),
+      audit = list(attempts = data.frame(attempt_id = "original"))),
+    .package = "pairwiseLLM")
+  stopifnot(identical(result$first, result$second), is.null(result$first$provenance$gemini_cache_usage))
+
+  scoring <- rubricLLM::scoring_spec("gemini", "models.generate_content", "gemini-3.8-flash",
+    direct$input, direct$rubric, prompt = rubricLLM::prompt_spec(structured_output = "native"),
+    execution = rubricLLM::execution_spec("batch_native"))
+  input <- pairwiseLLM::write_pairwise_responses(compare$responses, "gemini-responses.jsonl")
+  pairs <- pairwiseLLM::write_pairwise_pairs(compare$schedule, "gemini-pairs.jsonl")
+  comparative <- pairwiseLLM::pairwise_spec("gemini", "models.generate_content", "gemini-3.5-flash-lite",
+    input, compare$criteria, pairs = pairs, prompt = pairwiseLLM::pairwise_prompt(structured_output = "native"),
+    execution = pairwiseLLM::pairwise_execution("batch_native"))
+  stopifnot(inherits(scoring, "scoring_spec"), inherits(comparative, "pairwise_spec"))
+} else stop("Use matching, conflict, recover, or cache.")
