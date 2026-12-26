@@ -36,7 +36,12 @@ from judgmentllm.decisions.provenance import (
 )
 from judgmentllm.io import write_results_jsonl
 from judgmentllm.lifecycle_models import LifecycleError
-from judgmentllm.persistence._authority_io import require_separate_output
+from judgmentllm.persistence._authority_io import (
+    identity,
+    named_identity,
+    require_separate_output,
+    verify_trusted_directory,
+)
 from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_content import ManagedContent, copy_verified
@@ -62,7 +67,7 @@ from judgmentllm.persistence.models import (
     PersistenceError,
 )
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
-from judgmentllm.preparation.freezing import FileSignature
+from judgmentllm.preparation.freezing import FileSignature, signature
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV8,
     parse_executable_manifest,
@@ -76,6 +81,7 @@ _RECEIPT_LIMIT = 16_384
 _BLOCK = 65_536
 _CUT_ID = TypeAdapter(SHA256)
 _PUBLICATION_PHASE = "publishing a managed Decisions cut"
+_WINDOWS = os.name == "nt"
 
 
 class FrozenDecisionsCut(DecisionsModel):
@@ -541,6 +547,27 @@ def _portable_bytes(directory: Path, artifact: ArtifactIdentity, limit: int) -> 
     )
 
 
+def _portable_signature(
+    path: Path, stream: BufferedReader | None = None
+) -> FileSignature:
+    if not _WINDOWS:
+        info = path.lstat() if stream is None else os.fstat(stream.fileno())
+        return FileSignature.from_stat(info)
+
+    # Windows path stat and fstat may give ctime different meanings. Compare
+    # native handle change times while checking the original no-reparse name.
+    verify_trusted_directory(path.parent)
+    expected = named_identity(path)
+    current = signature(path, stream)
+    if (
+        (current.device, current.inode) != expected
+        or (stream is not None and identity(os.fstat(stream.fileno())) != expected)
+        or named_identity(path) != expected
+    ):
+        raise IntegrityError("Decisions snapshot object changed while opening.")
+    return current
+
+
 @contextmanager
 def _checked_portable_stream(
     directory: Path, artifact: ArtifactIdentity
@@ -551,19 +578,16 @@ def _checked_portable_stream(
     store = ArtifactStore(directory, create=False, bounded_reads=True)
     path = store.reference_path(name)
     digest = hashlib.sha256()
-    original = FileSignature.from_stat(path.lstat())
+    original = _portable_signature(path)
     with open_regular_file(path, byte_length=artifact.byte_length) as stream:
-        if (
-            not original.inode
-            or FileSignature.from_stat(os.fstat(stream.fileno())) != original
-        ):
+        if not original.inode or _portable_signature(path, stream) != original:
             raise IntegrityError("Decisions snapshot object changed while opening.")
         yield stream, digest.update
         if (
             stream.tell() != artifact.byte_length
             or stream.read(1)
-            or FileSignature.from_stat(os.fstat(stream.fileno())) != original
-            or FileSignature.from_stat(store.reference_path(name).lstat()) != original
+            or _portable_signature(store.reference_path(name), stream) != original
+            or (not _WINDOWS and _portable_signature(path) != original)
             or digest.hexdigest() != artifact.sha256
         ):
             raise IntegrityError("Decisions snapshot differs from its byte commitment.")

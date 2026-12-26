@@ -228,6 +228,8 @@ freeing space nor repeating a recovery command authorizes resubmission.
   original store and an appropriate destination. A separate process can
   reopen a successful research export using `results open-decisions
   --destination <directory> --run <id> --handoff-sha256 <digest>`.
+  On Windows, verification compares native file identity and metadata change
+  time through open handles, then checks the retained bytes against the cut.
   Projects and input files can stay in their ordinary locations. When a
   destination does not support publishing the export's retained objects,
   publish locally and copy the completed export directory, then verify it at
