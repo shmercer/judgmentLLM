@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import json
 import os
 import runpy
@@ -95,24 +94,9 @@ def main() -> None:
         phase("retry", simulated_provider=True)
     before = events()
     if case.endswith("terminal"):
-        study = "footbridge-comparison-study" if case == "comparative-terminal" else "footbridge-rubric-study"
-        with (root / study / "prepared-runs.csv").open(newline="", encoding="utf-8") as stream:
-            (entry,) = csv.DictReader(stream)
-        named = subprocess.check_output(
-            [
-                str(console), "results", "provenance", "--run", entry["run_id"],
-                "--store", entry["reference"], "--json",
-            ],
-            cwd=root,
-            env=env,
-            text=True,
-            timeout=90,
-        )
-        bundle = json.loads(named)["data"]["manifest"]["bundle_id"]
-        (root / "terminal-cut.txt").write_text(bundle + "\n", encoding="ascii")
         phase("select-terminal")
     phase("reopen")
-    assert events() == before, "Exact reopening contacted the simulated provider"
+    assert events() == before, "Local cut selection or reopening contacted the simulated provider"
     print("PASS verified Batch lesson", case, flush=True)
 
 

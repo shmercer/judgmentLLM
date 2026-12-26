@@ -91,15 +91,24 @@ project and inputs elsewhere. Keep the original run reference and directory
 for status and continuation. Save the result receipt or reference with its
 detached export so you can open the same result in fresh R without credentials.
 
-Open the installed researcher tutorials for a complete assessment:
+Open your study folder in RStudio and run these lines with that folder as the
+working directory. The scripts are included in the installed packages, including
+when installing from GitHub without building vignettes.
 
 ```r
-vignette("researcher-scoring", package = "rubricLLM")
-vignette("researcher-comparison", package = "pairwiseLLM")
+scoring_example <- system.file("examples", "researcher-scoring.R",
+                               package = "rubricLLM", mustWork = TRUE)
+comparison_example <- system.file("examples", "researcher-comparison.R",
+                                  package = "pairwiseLLM", mustWork = TRUE)
+file.copy(c(scoring_example, comparison_example), to = getwd(), overwrite = FALSE)
+file.edit("researcher-scoring.R")
+# For the comparative lesson, use file.edit("researcher-comparison.R").
 ```
 
-Copy the editable example linked in each vignette and start with the invented
-responses. Select a named study folder for your original runs and cut index.
+Start with the invented responses in your editable copy. The copy command
+preserves files you have already edited. The package's researcher vignette is
+supplementary reading when the installed build includes vignettes. Select a
+named study folder for your original runs and cut index.
 An explicit execution or submission command uses your configured account and
 may incur charges. Apply your study's data permissions before sending data to
 a provider.

@@ -57,7 +57,7 @@ if (phase == "prepare") {
   } else pairwiseLLM::submit_pairwise_batch(reference)
 } else if (phase == "collect" && case %in% c("terminal", "comparative-terminal")) {
   # This backend reports the synthetic terminal Job as a collection error.
-  # Verify the observed state locally, then the driver publishes a named cut.
+  # Verify the observed state locally before selecting a named cut in fresh R.
   failed <- tryCatch(
     if (direct) rubricLLM::collect_scoring_batch(reference, wait_seconds = 4)
     else pairwiseLLM::collect_pairwise_batch(reference, wait_seconds = 4),
@@ -67,18 +67,30 @@ if (phase == "prepare") {
   states <- vapply(status$data$original_jobs, `[[`, "", "state")
   stopifnot(inherits(failed, "error"), identical(states, c("failed", "pending")))
 } else if (phase == "select-terminal") {
-  id <- readLines("terminal-cut.txt")
-  stopifnot(has_choice(id))
   entry <- selected()
+  stopifnot(identical(entry$reference, reference), !has_choice(entry$cut_id))
+  status <- if (direct) rubricLLM::scoring_status(entry$reference) else
+    pairwiseLLM::pairwise_batch_status(entry$reference)
+  status_run <- if (direct) status$run_id else status$reference$run_id
+  stopifnot(identical(status_run, entry$run_id),
+            identical(vapply(status$data$original_jobs, `[[`, "", "state"), c("failed", "pending")))
   if (direct) {
-    cut <- rubricLLM::scoring_batch_coverage(reference, bundle_id = id)
-    stopifnot(identical(cut$cut$cut_kind, "original"))
+    cut <- rubricLLM::publish_scoring_batch_result_cut(entry$reference)
+    stopifnot(has_choice(cut$bundle_id), identical(cut$run_id, entry$run_id),
+              identical(cut$cut_kind, "original"))
     lesson$remember_scoring_run(entry$prompt_id, entry$mode, entry$run_id, entry$reference,
-                                id, cut_kind = cut$cut$cut_kind)
+                                cut$bundle_id, cut_kind = cut$cut_kind)
   } else {
-    cut <- pairwiseLLM::verify_pairwise_batch_result_cut(reference, bundle_id = id)
-    stopifnot(identical(cut$scope, "original"))
-    lesson$remember_comparison_run(entry$prompt_id, entry$mode, entry$run_id, entry$reference, id)
+    unchanged <- tryCatch(pairwiseLLM::import_pairwise_batch_results(reference = entry$reference),
+                          error = identity)
+    stopifnot(inherits(unchanged, "error"),
+              grepl("before selecting a verified result cut", conditionMessage(unchanged), fixed = TRUE))
+    cut <- pairwiseLLM::import_pairwise_batch_results(
+      reference = entry$reference, publish_current = TRUE)$result_cut
+    stopifnot(has_choice(cut$bundle_id), identical(cut$run_id, entry$run_id),
+              identical(cut$scope, "original"))
+    lesson$remember_comparison_run(entry$prompt_id, entry$mode, entry$run_id,
+                                   entry$reference, cut$bundle_id)
   }
 } else if (phase %in% c("collect", "retry")) {
   entry <- selected()
