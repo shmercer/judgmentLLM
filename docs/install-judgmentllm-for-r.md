@@ -1,36 +1,43 @@
 # Install JudgmentLLM for R
 
-## Set up R or RStudio
+## Install the coordinated study packages
 
-Install your R package and its dependencies from your project's package
-source using RStudio's **Packages** pane or your usual R installation
-command. You can run the package's offline examples immediately.
-
-Before preparing a backend run, check the installation and optionally check
-whether your selected provider's credential is present in the R session.
-
-```r
-rubricLLM::check_setup(provider = "openai", quiet = FALSE)
-pairwiseLLM::check_setup(provider = "openai", quiet = FALSE)
-```
-
-Use the line for your package and replace `"openai"` with your provider.
-Both packages automatically look for a compatible installed JudgmentLLM.
-The check reports what R can find locally. Provider authentication and model
-access are checked when you explicitly run the selected provider workflow.
-
-If the check cannot find a usable backend, obtain the compatible setup bundle
-for your computer. Open its folder in RStudio and explicitly install the
-shared fallback once. Then run `check_setup()` again in your project. The
-package check and normal package loading leave your installation unchanged.
+In an ordinary R or RStudio session, use the release's installation commands
+for your R version and architecture. Use the paired native R binaries on
+Windows and macOS when listed. First install the required R dependencies with
+the release's `pak` command, then pass the two versioned binary URLs to
+`install.packages(..., repos = NULL, type = .Platform$pkgType)`. On Linux or
+when the release lacks an applicable binary, use the two exact GitHub commits
+from the release notes with `remotes::install_github(..., upgrade = "never")`.
+Both R packages require R 4.4 or newer. Source installs can require an R
+compiler toolchain and system libraries. The shared backend comes with its
+own runtime.
 
 ```r
-source("setup.R")
-install_judgmentllm()
+rubricLLM::install_backend()
+rubricLLM::check_setup(provider = "openai")
+pairwiseLLM::check_setup(provider = "openai")
 ```
 
-If setup fails, share `backend-setup.log` with the maintainer. You can keep
-using the R packages' offline examples while resolving setup.
+Call `install_backend()` once from either package. It installs in your
+per-user data directory and automatically uses the compatible asset for your
+native platform. If setup reports a missing or damaged installation, run the
+installer again. It leaves older complete installs available for saved runs.
+When updating a study, install both coordinated R package versions, restart R,
+then run the backend installer and the two checks again. For a verified local
+asset, pass its filename as `bundle` to `install_backend()`.
+
+To configure a key, open `file.edit("~/.Renviron")` and add only the relevant
+variable, such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY`.
+Keep that file private, finish editing, and restart R. Skip the edit if the
+key is already present. The check reports key presence only. Network
+reachability, account authentication, and access to a model are separate.
+Routine install and setup send no provider requests. Use `details = TRUE`
+for the selected installation path and runtime evidence when troubleshooting.
+
+Use the maintained researcher tutorials to design and preview a first
+assessment. If the default run directory is unsuitable for managed work,
+supply a private location on the qualified local filesystem described below.
 
 ### Open a prepared study bundle
 
