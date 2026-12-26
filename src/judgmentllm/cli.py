@@ -76,6 +76,7 @@ from judgmentllm.native_batch import export_batch_provenance
 from judgmentllm.native_capabilities import ExecutionCapabilitiesV1
 from judgmentllm.planning import validate_run
 from judgmentllm.prepared_preview import (
+    preview_original_batch_request,
     preview_original_live_request,
     preview_prepared_request,
 )
@@ -996,8 +997,20 @@ def runs_preview(
 
     def operation():
         status = _get_run_status(run, store=store, control_preflight=True)
+        if status.mode == "batch_native" and expected_seal is not None:
+            return preview_original_batch_request(
+                run,
+                store=store,
+                seal=expected_seal,
+                item_id=item_id,
+                trait_id=trait_id,
+                pair_uid=pair_uid,
+            )
         if status.generative_run is None:
-            raise LifecycleError("validation", "Select a prepared generative run.")
+            raise LifecycleError(
+                "validation",
+                "Select a prepared live run or provide the original Batch seal.",
+            )
         return preview_original_live_request(
             run,
             store=store,

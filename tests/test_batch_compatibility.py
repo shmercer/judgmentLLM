@@ -1201,7 +1201,7 @@ def test_cli_reopens_historical_v12_named_audit_without_writer(
     )
     assert reply.exit_code == 0, reply.stdout
     response = json.loads(reply.stdout)
-    assert response["data"]["bundle_id"] == metadata["bundle_id"]
+    assert response["data"]["manifest"]["bundle_id"] == metadata["bundle_id"]
     assert writes == []
     assert _durable_v12_bytes(root) == before
 
