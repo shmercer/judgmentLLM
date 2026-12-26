@@ -87,9 +87,12 @@ if (phase %in% c("direct-live", "comparison-live", "comparison-partial")) {
   rubricLLM::stop_scoring(d$run)
   cut <- rubricLLM::collect_scoring_batch(r$reference, save_reference = TRUE, advance_waves = FALSE)
   if (length(attr(cut, "bundle_id"))) {
-    d$remember_scoring_run(r$prompt_id, r$mode, r$run_id, r$reference, attr(cut, "bundle_id"))
+    stopifnot(identical(attr(cut, "cut_kind"), "original"))
+    d$remember_scoring_run(r$prompt_id, r$mode, r$run_id, r$reference, attr(cut, "bundle_id"),
+                           cut_kind = attr(cut, "cut_kind"))
     r <- select(d$read_scoring_index(), "batch_native")
-    stopifnot(all(d$export_scoring_cut(d$open_scoring_cut(r), r)$status == "missing"))
+    coverage <- d$export_scoring_cut(d$open_scoring_cut(r), r)
+    stopifnot(all(coverage$status == "not_submitted"), all(is.na(coverage$result_status)))
   } else stopifnot(is.na(r$cut_id))
   c <- compare("local", "batch_native")
   r <- select(c$read_comparison_index(), "batch_native")
