@@ -997,7 +997,7 @@ def runs_preview(
 
     def operation():
         status = _get_run_status(run, store=store, control_preflight=True)
-        if status.mode == "batch_native" and expected_seal is not None:
+        if status.generative_run is None and expected_seal is not None:
             return preview_original_batch_request(
                 run,
                 store=store,
