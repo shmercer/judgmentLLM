@@ -60,7 +60,9 @@ if (identical(phase, "decisions")) {
       },
       pairwise_run_backend_operation = function(ref, executable, args, execution_deadline, ...) {
         observe(execution_deadline)
-        stopifnot(identical("--wait-seconds=19" %in% args, !inspect))
+        polling <- grep("^--wait-seconds=", args, value = TRUE)
+        if (inspect) stopifnot(length(polling) == 0L)
+        else stopifnot(identical(as.numeric(sub("^--wait-seconds=", "", polling)), 19))
         stop("Reached the simulated subprocess with one second remaining")
       },
       .package = "pairwiseLLM"), error = identity)
