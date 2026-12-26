@@ -7,12 +7,15 @@ import errno
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from pathlib import Path
+from time import sleep
+from typing import Any
 
 import pytest
 from test_decisions_lifecycle import native_spec
@@ -50,6 +53,7 @@ from judgmentllm.lifecycle import (
     resume_run,
 )
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence._authority_io import qualify_volume
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_backup import (
@@ -87,27 +91,34 @@ from judgmentllm.providers.protocol import TransportNotSubmitted
 from judgmentllm.transport import physical_identity
 
 
-def _model_windows_cut_timestamps(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+class _StatWithCreationTime:
+    def __init__(self, info: os.stat_result) -> None:
+        self._info = info
+        self.st_ctime_ns = info.st_ctime_ns - 100
+
+    def __getattr__(self, name: str) -> Any:
+        # Forward native platform fields, including Windows reparse attributes.
+        return getattr(self._info, name)
+
+
+def _model_windows_cut_timestamps(
+    path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    change_time_offset: Callable[[], int] = lambda: 0,
+) -> None:
     lstat = Path.lstat
 
-    def named(value: Path) -> os.stat_result:
+    def named(value: Path) -> os.stat_result | _StatWithCreationTime:
         info = lstat(value)
-        if value == path:
-            return os.stat_result(
-                info,
-                {
-                    "st_mtime_ns": info.st_mtime_ns,
-                    "st_ctime_ns": info.st_ctime_ns - 100,
-                },
-            )
-        return info
+        return _StatWithCreationTime(info) if value == path else info
 
     monkeypatch.setattr(Path, "lstat", named)
     monkeypatch.setattr(managed_cuts, "_WINDOWS", True, raising=False)
     monkeypatch.setattr(freezing, "_WINDOWS", True)
 
     def change_time(fd: int) -> int:
-        return os.fstat(fd).st_ctime_ns
+        return os.fstat(fd).st_ctime_ns + change_time_offset()
 
     monkeypatch.setattr(freezing, "_windows_change_time_reader", lambda: change_time)
 
@@ -127,6 +138,76 @@ def test_portable_stream_accepts_distinct_windows_timestamp_meanings(
         actual = stream.read()
         digest(actual)
         assert actual == payload
+
+
+def test_portable_stream_rejects_modeled_windows_change_time_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ArtifactStore(tmp_path / "portable", bounded_reads=True)
+    payload = b"original\n"
+    artifact = store.put(payload)
+    path = store.verify(artifact)
+    assert path is not None
+    before = path.stat()
+    change_time_offset = 0
+    _model_windows_cut_timestamps(
+        path, monkeypatch, change_time_offset=lambda: change_time_offset
+    )
+
+    checked = managed_cuts._checked_portable_stream  # pyright: ignore[reportPrivateUsage]
+    with (
+        pytest.raises(
+            IntegrityError, match="snapshot differs from its byte commitment"
+        ),
+        checked(store.root, artifact) as (stream, digest),
+    ):
+        digest(stream.read())
+        change_time_offset = 100
+
+    after = path.stat()
+    assert after.st_mtime_ns == before.st_mtime_ns
+    assert after.st_ctime_ns == before.st_ctime_ns
+    assert path.read_bytes() == payload
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires Windows NTFS metadata")
+def test_portable_stream_checks_native_windows_metadata(
+    private_directory: Path,
+) -> None:
+    qualify_volume(private_directory)
+    store = ArtifactStore(private_directory / "portable", bounded_reads=True)
+    payload = b"original\n"
+    artifact = store.put(payload)
+    path = store.verify(artifact)
+    assert path is not None
+
+    checked = managed_cuts._checked_portable_stream  # pyright: ignore[reportPrivateUsage]
+    with checked(store.root, artifact) as (stream, digest):
+        actual = stream.read()
+        assert actual == payload
+        digest(actual)
+        original = freezing.signature(path, stream)
+        assert original.inode != 0
+        assert os.path.samestat(path.lstat(), os.fstat(stream.fileno()))
+
+    try:
+        with (
+            pytest.raises(
+                IntegrityError, match="snapshot differs from its byte commitment"
+            ),
+            checked(store.root, artifact) as (stream, digest),
+        ):
+            digest(stream.read())
+            before = freezing.signature(path, stream)
+            # Let the native clock advance, then change only the read-only flag.
+            sleep(0.025)
+            path.chmod(stat.S_IREAD)
+            after = freezing.signature(path, stream)
+            assert after.ctime_ns != before.ctime_ns
+            assert after == before.model_copy(update={"ctime_ns": after.ctime_ns})
+            assert path.read_bytes() == payload
+    finally:
+        path.chmod(stat.S_IREAD | stat.S_IWRITE)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Uses POSIX mutation and link fixtures")
