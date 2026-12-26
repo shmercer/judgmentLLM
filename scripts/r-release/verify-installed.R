@@ -32,9 +32,32 @@ if (phase == "install") {
       choice$pairs$backend_pair_uid[[1L]], prepared = TRUE)
     stopifnot(length(preview$data$requests) == 1L, nrow(choice$pairs) == 6L)
     writeLines(choice$saved_reference, "choice-location.txt")
+    scoring_batch <- spec
+    scoring_batch$execution <- rubricLLM::execution_spec(
+      "batch_native", grouping = "independent", explanations = TRUE, cache_policy = "off"
+    )
+    rubricLLM::prepare_scoring_batch(scoring_batch, "rubric-batch")
+    pairwise <- pairwise_tutorial
+    inputs <- pairwiseLLM::write_pairwise_responses(pairwise$responses, "responses.jsonl")
+    pairs <- pairwiseLLM::write_pairwise_pairs(pairwise$schedule, "pairs.jsonl")
+    comparative <- pairwiseLLM::pairwise_spec(
+      "anthropic", "messages", "claude-haiku-5-5", inputs, pairwise$criteria,
+      pairs = pairs, capture = "full", prompt = pairwiseLLM::pairwise_prompt(structured_output = "native"),
+      generation = pairwiseLLM::pairwise_generation(max_output_tokens = 2048L),
+      execution = pairwiseLLM::pairwise_execution("live", cache_policy = "off")
+    )
+    live <- pairwiseLLM::prepare_pairwise_live(comparative, store = "comparison-live")
+    stopifnot(pairwiseLLM::preview_pairwise_live(live$saved_reference,
+      pairwise$schedule$pair_uid[[1L]])$availability == "exact")
+    writeLines(live$saved_reference, "live-location.txt")
+    comparative$execution <- pairwiseLLM::pairwise_execution("batch_native", cache_policy = "off")
+    batch <- pairwiseLLM::prepare_pairwise_batch(comparative, pairwise$schedule, store = "comparison-batch")
+    stopifnot(batch$data$batch$accepted_jobs == 0L)
+    saveRDS(batch$reference, "batch-reference-expectation.rds")
+    stopifnot(file.rename("comparison-batch/pairwise-batch.json", "interrupted-batch-reference.json"))
   } else if (phase == "reopen") {
     choice <- readLines("choice-location.txt")
-    scoring <- rubricLLM::list_scoring_runs(path = getwd())
+    scoring <- rubricLLM::list_scoring_runs(path = "rubric-pilot")
     comparisons <- pairwiseLLM::list_pairwise_runs()
     stopifnot(nrow(scoring) >= 1L, nrow(comparisons) >= 1L)
     saved <- rubricLLM::read_scoring_run("rubric-pilot")
@@ -46,5 +69,14 @@ if (phase == "install") {
     stopifnot(identical(first$scientific, again$scientific),
               identical(pairwiseLLM::pairwise_request_usage(first),
                         pairwiseLLM::pairwise_request_usage(again)))
+    live_ref <- readLines("live-location.txt")
+    cut <- pairwiseLLM::read_pairwise_live_run(live_ref)
+    exact <- pairwiseLLM::read_pairwise_live_run(live_ref, bundle_id = cut$provenance$manifest$bundle_id)
+    stopifnot(identical(cut$scientific, exact$scientific),
+              identical(pairwiseLLM::pairwise_request_usage(cut), pairwiseLLM::pairwise_request_usage(exact)))
+    stopifnot(rubricLLM::scoring_status("rubric-batch")$data$batch$accepted_jobs == 0L)
+    batch <- pairwiseLLM::pairwise_batch_status("comparison-batch")
+    stopifnot(identical(batch$reference, readRDS("batch-reference-expectation.rds")),
+              batch$data$batch$accepted_jobs == 0L)
   } else stop("Use install, prepare, or reopen.")
 }
