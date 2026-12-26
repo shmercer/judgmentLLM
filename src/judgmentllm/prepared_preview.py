@@ -52,6 +52,7 @@ from judgmentllm.preparation.batch import (
     batch_wire,
     encode_row,
     initial_batch_member_ids,
+    iter_verified_batch_shards,
     render_batch_request,
     shard_framing,
 )
@@ -1497,7 +1498,12 @@ def preview_original_live_request(
 ) -> PreparedRequestPreviewV1:
     """Read selected original live payloads from a verified preparation."""
     from judgmentllm.config import load_run_spec
-    from judgmentllm.lifecycle import _errors, _production_context  # pyright: ignore[reportPrivateUsage]
+    from judgmentllm.lifecycle import (  # pyright: ignore[reportPrivateUsage]
+        _errors,
+        _managed_live_adapter,
+        _production_context,
+        _profile,
+    )
     from judgmentllm.preparation import (
         _load_manifest,  # pyright: ignore[reportPrivateUsage]
         _reopen_prepared_run,  # pyright: ignore[reportPrivateUsage]
@@ -1533,15 +1539,26 @@ def preview_original_live_request(
         if manifest.capture == "minimal":
             return PreparedRequestPreviewV1(availability="minimal_capture")
         spec = load_run_spec(manifest.configuration_location)
-        context = _production_context(spec)
+        if not isinstance(spec, RunSpecV3):
+            raise IntegrityError("Original live preview requires a V3 specification.")
         if repository.managed_authority:
+            adapter = _managed_live_adapter(spec)
             prepared = _reopen_prepared_run(
-                repository, run_id, scope=None, spec=spec, transport_context=context
+                repository,
+                run_id,
+                scope=None,
+                spec=spec,
+                capabilities=adapter.capabilities(spec),
+                transport_context=adapter.transport_context,
             )
         else:
             inspection.close()
             prepared = open_prepared_run(
-                run_id, store=store, spec=spec, transport_context=context
+                run_id,
+                store=store,
+                spec=spec,
+                capabilities=_profile(spec, None),
+                transport_context=_production_context(spec),
             )
         with prepared:
             if prepared.manifest_sha256 != seal:
@@ -1575,6 +1592,143 @@ def preview_original_live_request(
                 return _with_storage(selected_report, spec, store.resolve())
             except _Withheld:
                 return PreparedRequestPreviewV1(availability="withheld")
+
+
+def preview_original_batch_request(
+    run_id: str,
+    *,
+    store: Path,
+    seal: str,
+    item_id: str | None = None,
+    trait_id: str | None = None,
+    pair_uid: str | None = None,
+) -> PreparedRequestPreviewV1:
+    """Read the committed provider member from the original managed Batch."""
+    from judgmentllm.lifecycle import _errors  # pyright: ignore[reportPrivateUsage]
+    from judgmentllm.preparation import (  # pyright: ignore[reportPrivateUsage]
+        _load_manifest,
+        _reopen_prepared_run,
+    )
+    from judgmentllm.preparation.manifest import (
+        ExecutableRunManifestV13,
+        ExecutableRunManifestV14,
+        NativeBatchManifest,
+    )
+
+    with _errors(run_id, store), status_repository(store) as repository:
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        if (
+            not repository.managed_authority
+            or not isinstance(manifest, NativeBatchManifest)
+            or repository.get_manifest(run_id).artifact.sha256 != seal
+        ):
+            raise ValueError(
+                "preview requires the exact original managed Batch preparation seal"
+            )
+        if (
+            manifest.task_kind == "rubric"
+            and (item_id is None or pair_uid is not None)
+            or manifest.task_kind == "pairwise"
+            and (pair_uid is None or item_id is not None)
+        ):
+            raise ValueError(
+                "select item_id for rubric or an exact pair_uid for pairwise"
+            )
+        if manifest.capture == "minimal":
+            return PreparedRequestPreviewV1(availability="minimal_capture")
+        capability_resolver = None
+        if isinstance(manifest, ExecutableRunManifestV13):
+            from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+            capability_resolver = OpenAIBatchAdapter(
+                manifest.batch_context
+            ).capabilities
+        elif isinstance(manifest, ExecutableRunManifestV14):
+            from judgmentllm.anthropic_batch_transport import batch_capabilities
+
+            capability_resolver = batch_capabilities
+        with _reopen_prepared_run(
+            repository, run_id, scope=None, capability_resolver=capability_resolver
+        ) as prepared:
+            if prepared.manifest_sha256 != seal:
+                raise IntegrityError(
+                    "original Batch preparation changed before preview"
+                )
+            report = _report(prepared.spec, manifest.batch_context.protocol).model_copy(
+                update={"preparation_run_id": run_id}
+            )
+            chosen = {
+                d.request.request_uid: d
+                for d in _selected(prepared, item_id, trait_id, pair_uid)
+            }
+
+            def entries() -> Iterator[_SelectedArtifacts]:
+                for _, members in iter_verified_batch_shards(
+                    repository,
+                    manifest,
+                    through=manifest.batch_shard_count - 1,
+                    bounded_reads=True,
+                ):
+                    for member in members:
+                        dependency = chosen.pop(member.request_uid, None)
+                        if dependency is None:
+                            continue
+                        attempt = repository.get_attempt_for_request(
+                            run_id, member.request_uid, attempt_number=1
+                        )
+                        if attempt is None or (
+                            attempt.attempt_id,
+                            dependency.dependency_sha256,
+                            attempt.membership_sha256,
+                        ) != (
+                            member.attempt_id,
+                            member.dependency_sha256,
+                            member.membership_sha256,
+                        ):
+                            raise IntegrityError(
+                                "Batch preview differs from committed membership"
+                            )
+                        entry = _entry(
+                            dependency,
+                            attempt_id=member.attempt_id,
+                            membership_sha256=member.membership_sha256,
+                            prompt=ByteCommitment(
+                                sha256=member.prompt.sha256,
+                                byte_length=member.prompt.byte_length,
+                            ),
+                            payload=ByteCommitment(
+                                sha256=member.payload.sha256,
+                                byte_length=member.payload.byte_length,
+                            ),
+                            batch_member=BatchPreviewMember(
+                                shard_id=member.shard_id,
+                                member_key=member.member_key,
+                                position=member.position,
+                                row_sha256=member.row_sha256,
+                                row_bytes=member.row_bytes,
+                            ),
+                        )
+                        yield _SelectedArtifacts(entry, member.prompt, member.payload)
+
+            try:
+                artifacts = _bounded_artifacts(report, entries())
+                if not artifacts or chosen:
+                    raise LifecycleError(
+                        "not_found", "Selection is absent from prepared membership."
+                    )
+                if private_preview_content(report.model_dump()) or any(
+                    private_preview_content(a.entry.model_dump()) for a in artifacts
+                ):
+                    raise _Withheld
+                return report.model_copy(
+                    update={
+                        "requests": tuple(_read_entry(prepared, a) for a in artifacts)
+                    }
+                )
+            except _Withheld:
+                return PreparedRequestPreviewV1(availability="withheld")
+            except _PreviewLimitError as error:
+                raise LifecycleError("validation", str(error)) from None
 
 
 def _original_live_entries(

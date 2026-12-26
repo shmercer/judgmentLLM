@@ -15,8 +15,9 @@ from test_anthropic_lifecycle import production_spec as anthropic_spec
 from test_managed_live_preparation import home_store as home_store
 from test_openai_lifecycle import production_spec
 
-from judgmentllm.config import RunSpecV3
+from judgmentllm.config import GenerationSpec, RunSpecV3
 from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.reasoning import ReasoningSpec
 
 
 def case_console(
@@ -83,6 +84,24 @@ def case_console(
     return run, config, ledger
 
 
+def test_saved_preview_with_reasoning_needs_no_provider_key(home_store: Path) -> None:
+    inputs = home_store / "input"
+    inputs.mkdir()
+    spec = production_spec(inputs, explanations=True)
+    spec = spec.model_copy(
+        update={"generation": GenerationSpec(reasoning=ReasoningSpec(effort="low"))}
+    )
+    run, config, ledger = case_console(home_store, spec)
+    run("runs", "prepare", "--config", str(config))
+    preview = run("runs", "preview", "--item-id", "001")["data"]
+    assert preview["availability"] == "exact"
+    assert (
+        json.loads(preview["requests"][0]["payload_text"])["reasoning"]["effort"]
+        == "low"
+    )
+    assert not ledger.exists()
+
+
 @pytest.mark.parametrize("comparative", [False, True])
 def test_managed_live_console_saved_retry_and_result_views(
     home_store: Path, comparative: bool
@@ -147,6 +166,9 @@ def test_managed_live_console_saved_retry_and_result_views(
     for field in ("files", "result_high_water_mark", "usage_high_water_mark"):
         assert before[field] == after[field]
     reopened = run("results", "provenance", "--view", "original")["data"]["manifest"]
+    selected = run("results", "provenance", "--bundle-id", before["bundle_id"])
+    assert selected["data"]["manifest"] == before
+    assert selected["data"]["manifest"] != combined
     assert reopened == after
     assert combined["result_high_water_mark"] > before["result_high_water_mark"]
 

@@ -2586,6 +2586,7 @@ def export_run_provenance(
     store: str | Path | None = None,
     include_occurrences: bool = False,
     live_view: Literal["original", "cumulative"] | None = None,
+    bundle_id: str | None = None,
 ) -> (
     DecisionsProvenanceReportV1
     | BulkProvenanceReport
@@ -2600,6 +2601,12 @@ def export_run_provenance(
     with _errors():
         selected = discover_store(store)
         managed = directory_uses_authority(selected)
+        if bundle_id is not None and not managed:
+            # Historical named Batch cuts have their own read-only resolver,
+            # including archives whose producer paths cannot be opened here.
+            from judgmentllm.native_batch import export_batch_provenance
+
+            return export_batch_provenance(run_id, store=store, bundle_id=bundle_id)
         identifier, root = (
             (str(run_id), selected) if managed else resolve_run(run_id, store)
         )
@@ -2621,7 +2628,12 @@ def export_run_provenance(
                 identifier,
                 root=root,
                 view=live_view or "cumulative",
+                bundle_id=bundle_id,
             )
+        if bundle_id is not None:
+            from judgmentllm.native_batch import export_batch_provenance
+
+            return export_batch_provenance(identifier, store=root, bundle_id=bundle_id)
         if live_view == "cumulative" and manifest.original_live_store_sha256 is None:
             raise LifecycleError(
                 "validation", "This run has no generative live result view."
@@ -2650,6 +2662,7 @@ def publish_decisions_results(
     snapshot: bool = False,
     cut_id: str | None = None,
     scope: Literal["original", "cumulative"] | None = None,
+    recover: bool = False,
 ) -> DecisionsHandoffReport:
     """Publish a comparative V5 cut or a settled Decisions rubric cut."""
     with _errors(run_id, store):
@@ -2657,12 +2670,12 @@ def publish_decisions_results(
             if (
                 destination is None
                 or source_quiescent
-                or sum((snapshot, cut_id is not None, scope is not None)) != 1
+                or sum((snapshot, cut_id is not None, scope is not None, recover)) != 1
             ):
                 raise LifecycleError(
                     "validation",
                     "Managed Decisions publication requires --destination and "
-                    "--snapshot, --scope, or a saved --cut-id.",
+                    "--snapshot, --scope, --recover, or a saved --cut-id.",
                 )
             return publish_managed_decisions_handoff(
                 ManagedCatalog(store),
@@ -2670,10 +2683,12 @@ def publish_decisions_results(
                 destination,
                 cut_id=cut_id,
                 original=scope == "original",
+                recover=recover,
             )
-        if cut_id is not None or scope is not None:
+        if cut_id is not None or scope is not None or recover:
             raise LifecycleError(
-                "validation", "--cut-id or --scope requires a managed run store."
+                "validation",
+                "--cut-id, --scope or --recover requires a managed run store.",
             )
         return publish_decisions_handoff(
             run_id,

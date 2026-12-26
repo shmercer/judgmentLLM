@@ -2773,3 +2773,17 @@ after that intent and before an acknowledged create may leave the run without a
 recoverable job. Repeating approval is rejected, and repeating submit sends
 no new mutation. Remote cancel and task retry stay disabled.
 [V16 contract](native-batch.md#gemini-developer-batch-synthetic-lifecycle)
+
+### Recover a managed result publication
+
+Managed Decisions publication binds a sealed cut to the original run and
+destination before exporting. Repeat `results publish-decisions --snapshot`
+at the same destination to use that cut again. Use `--recover` to require an
+existing binding and fail if no cut was selected. Publish to a different
+destination to select a newer snapshot. An explicit `--cut-id` must agree
+with any existing binding for the destination.
+
+For managed generative live runs, `results provenance --bundle-id` verifies
+the exact previously published bundle in the original store. The bundle's
+result high-water mark keeps the normalized result export on the same cut.
+Both operations are local and use no provider credentials.

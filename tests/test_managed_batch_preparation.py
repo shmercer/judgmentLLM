@@ -127,6 +127,27 @@ def test_managed_gemini_developer_preparation_reuses_its_exact_seal(
     )
     assert managed.source_manifest_sha256 is not None
     assert historical.source_manifest_sha256 is not None
+    args = [
+        "runs",
+        "preview",
+        "--run",
+        "gemini",
+        "--store",
+        str(catalog.root),
+        "--expected-seal",
+        managed.source_manifest_sha256,
+        *(("--pair-uid", "01") if comparative else ("--item-id", "001")),
+        "--json",
+    ]
+    preview = CliRunner().invoke(app, args)
+    assert preview.exit_code == 0, preview.stdout
+    preview_data = json.loads(preview.stdout)["data"]
+    assert preview_data["availability"] == (
+        "minimal_capture" if capture == "minimal" else "exact"
+    )
+    wrong = list(args)
+    wrong[wrong.index("--expected-seal") + 1] = "0" * 64
+    assert CliRunner().invoke(app, wrong).exit_code != 0
     assert (
         get_batch_status("gemini", store=catalog.root).source_manifest_sha256
         == managed.source_manifest_sha256
