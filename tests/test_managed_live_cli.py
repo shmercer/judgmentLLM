@@ -15,7 +15,7 @@ from test_anthropic_lifecycle import production_spec as anthropic_spec
 from test_managed_live_preparation import home_store as home_store
 from test_openai_lifecycle import production_spec
 
-from judgmentllm.config import RunSpecV3
+from judgmentllm.config import GenerationSpec, RunSpecV3
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.reasoning import ReasoningSpec
 
@@ -89,17 +89,13 @@ def test_saved_preview_with_reasoning_needs_no_provider_key(home_store: Path) ->
     inputs.mkdir()
     spec = production_spec(inputs, explanations=True)
     spec = spec.model_copy(
-        update={
-            "generation": spec.generation.model_copy(
-                update={"reasoning": ReasoningSpec(effort="low")}
-            )
-        }
+        update={"generation": GenerationSpec(reasoning=ReasoningSpec(effort="low"))}
     )
     run, config, ledger = case_console(home_store, spec)
     run("runs", "prepare", "--config", str(config))
     preview = run("runs", "preview", "--item-id", "001")["data"]
     assert preview["availability"] == "exact"
-    assert preview["requests"][0]["body"]["reasoning"]["effort"] == "low"
+    assert json.loads(preview["requests"][0]["payload_text"])["reasoning"]["effort"] == "low"
     assert not ledger.exists()
 
 
