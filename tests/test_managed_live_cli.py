@@ -17,6 +17,7 @@ from test_openai_lifecycle import production_spec
 
 from judgmentllm.config import RunSpecV3
 from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.reasoning import ReasoningSpec
 
 
 def case_console(
@@ -81,6 +82,25 @@ def case_console(
         return json.loads(result.stdout)
 
     return run, config, ledger
+
+
+def test_saved_preview_with_reasoning_needs_no_provider_key(home_store: Path) -> None:
+    inputs = home_store / "input"
+    inputs.mkdir()
+    spec = production_spec(inputs, explanations=True)
+    spec = spec.model_copy(
+        update={
+            "generation": spec.generation.model_copy(
+                update={"reasoning": ReasoningSpec(effort="low")}
+            )
+        }
+    )
+    run, config, ledger = case_console(home_store, spec)
+    run("runs", "prepare", "--config", str(config))
+    preview = run("runs", "preview", "--item-id", "001")["data"]
+    assert preview["availability"] == "exact"
+    assert preview["requests"][0]["body"]["reasoning"]["effort"] == "low"
+    assert not ledger.exists()
 
 
 @pytest.mark.parametrize("comparative", [False, True])

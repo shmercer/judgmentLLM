@@ -1497,7 +1497,12 @@ def preview_original_live_request(
 ) -> PreparedRequestPreviewV1:
     """Read selected original live payloads from a verified preparation."""
     from judgmentllm.config import load_run_spec
-    from judgmentllm.lifecycle import _errors, _production_context  # pyright: ignore[reportPrivateUsage]
+    from judgmentllm.lifecycle import (  # pyright: ignore[reportPrivateUsage]
+        _errors,
+        _managed_live_adapter,
+        _production_context,
+        _profile,
+    )
     from judgmentllm.preparation import (
         _load_manifest,  # pyright: ignore[reportPrivateUsage]
         _reopen_prepared_run,  # pyright: ignore[reportPrivateUsage]
@@ -1533,15 +1538,26 @@ def preview_original_live_request(
         if manifest.capture == "minimal":
             return PreparedRequestPreviewV1(availability="minimal_capture")
         spec = load_run_spec(manifest.configuration_location)
-        context = _production_context(spec)
+        if not isinstance(spec, RunSpecV3):
+            raise IntegrityError("Original live preview requires a V3 specification.")
         if repository.managed_authority:
+            adapter = _managed_live_adapter(spec)
             prepared = _reopen_prepared_run(
-                repository, run_id, scope=None, spec=spec, transport_context=context
+                repository,
+                run_id,
+                scope=None,
+                spec=spec,
+                capabilities=adapter.capabilities(spec),
+                transport_context=adapter.transport_context,
             )
         else:
             inspection.close()
             prepared = open_prepared_run(
-                run_id, store=store, spec=spec, transport_context=context
+                run_id,
+                store=store,
+                spec=spec,
+                capabilities=_profile(spec, None),
+                transport_context=_production_context(spec),
             )
         with prepared:
             if prepared.manifest_sha256 != seal:
