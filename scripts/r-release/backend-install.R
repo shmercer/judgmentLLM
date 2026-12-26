@@ -77,7 +77,8 @@ judgment_windows_protect <- function(path) {
   if (result$status != 0L) stop("Could not secure the private JudgmentLLM folder.", call. = FALSE)
 }
 
-judgment_private_path <- function(path, private = path, final_file = FALSE) {
+judgment_private_path <- function(path, private = path, final_file = FALSE,
+                                  require_private = TRUE) {
   path <- as.character(fs::path_abs(path))
   private <- as.character(fs::path_abs(private))
   if (.Platform$OS.type == "windows") {
@@ -99,9 +100,11 @@ judgment_private_path <- function(path, private = path, final_file = FALSE) {
       "  if ($path.TrimEnd('\\').StartsWith($private.TrimEnd('\\') + '\\',",
       "      [StringComparison]::OrdinalIgnoreCase) -or $path -eq $private) {",
       "    $acl = Get-Acl -LiteralPath $path",
-      "    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $me) { exit 2 }",
+      "    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value",
+      "    if ($owner -notin $allowed -or ($env:JUDGMENT_CHECK_STRICT -eq 'yes' -and $owner -ne $me)) { exit 2 }",
       "    foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {",
-      "      if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $allowed) { exit 2 }",
+      "      if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $allowed -and",
+      "          ($env:JUDGMENT_CHECK_STRICT -eq 'yes' -or ($ace.FileSystemRights -band 'WriteData,AppendData,WriteExtendedAttributes,WriteAttributes,Delete,ChangePermissions,TakeOwnership'))) { exit 2 }",
       "    }",
       "  }",
       "  $leaf = $false",
@@ -113,6 +116,7 @@ judgment_private_path <- function(path, private = path, final_file = FALSE) {
       powershell, c("-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command),
       env = c(SystemRoot = Sys.getenv("SystemRoot"), JUDGMENT_CHECK_PATH = as.character(path),
               JUDGMENT_CHECK_PRIVATE = as.character(private),
+              JUDGMENT_CHECK_STRICT = if (require_private) "yes" else "no",
               JUDGMENT_CHECK_FILE = if (final_file) "yes" else "no"),
       timeout = 15, error_on_status = FALSE
     )
@@ -120,7 +124,7 @@ judgment_private_path <- function(path, private = path, final_file = FALSE) {
   }
   user <- unname(Sys.info()[["effective_user"]])
   expected <- if (final_file) "file" else "directory"
-  is_private <- TRUE
+  is_private <- require_private
   repeat {
     info <- fs::file_info(path, follow = FALSE, fail = FALSE)
     if (is.na(info$type) || info$type != expected || !info$user %in% c(user, "root")) return(FALSE)
@@ -134,6 +138,13 @@ judgment_private_path <- function(path, private = path, final_file = FALSE) {
     path <- parent
     expected <- "directory"
   }
+}
+
+judgment_trusted_legacy <- function(console) {
+  if (.Platform$OS.type == "windows") {
+    return(judgment_private_path(console, console, final_file = TRUE, require_private = FALSE))
+  }
+  judgment_private_path(console, final_file = TRUE, require_private = FALSE)
 }
 
 judgment_console <- function(generation) {
