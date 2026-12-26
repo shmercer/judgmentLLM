@@ -1609,7 +1609,11 @@ def preview_original_batch_request(
         _load_manifest,
         _reopen_prepared_run,
     )
-    from judgmentllm.preparation.manifest import NativeBatchManifest
+    from judgmentllm.preparation.manifest import (
+        ExecutableRunManifestV13,
+        ExecutableRunManifestV14,
+        NativeBatchManifest,
+    )
 
     with _errors(run_id, store), status_repository(store) as repository:
         manifest = _load_manifest(repository, run_id, unsealed=False)
@@ -1632,7 +1636,20 @@ def preview_original_batch_request(
             )
         if manifest.capture == "minimal":
             return PreparedRequestPreviewV1(availability="minimal_capture")
-        with _reopen_prepared_run(repository, run_id, scope=None) as prepared:
+        capability_resolver = None
+        if isinstance(manifest, ExecutableRunManifestV13):
+            from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+            capability_resolver = OpenAIBatchAdapter(
+                manifest.batch_context
+            ).capabilities
+        elif isinstance(manifest, ExecutableRunManifestV14):
+            from judgmentllm.anthropic_batch_transport import batch_capabilities
+
+            capability_resolver = batch_capabilities
+        with _reopen_prepared_run(
+            repository, run_id, scope=None, capability_resolver=capability_resolver
+        ) as prepared:
             if prepared.manifest_sha256 != seal:
                 raise IntegrityError(
                     "original Batch preparation changed before preview"
