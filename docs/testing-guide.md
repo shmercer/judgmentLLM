@@ -63,6 +63,9 @@ exit status before the final report.
   `sdk-set` set to `study-batch`. Older pins that lack the generative protocol
   still exercise their existing Batch and Decisions witnesses.
   Set `require-batch-scheduling` on the coordinated capacity-scheduling pin.
+  The researcher release lane takes the wheel build epoch from the
+  compatibility record keyed by the verified producer. Older managed lanes use
+  the producer's commit timestamp.
   These synthetic phases verify three independently keyed jobs per provider,
   remote acceptance before earlier jobs finish, collect-only calls, and
   advancement after an explicit Anthropic processing allowance is freed.
@@ -77,6 +80,10 @@ exit status before the final report.
   --workers 2 --shard 1`, `python-ordinary --workers 2 --shard 2` or
   `python-serial` in place of `python --workers 2`.
   Use a short temporary root on Windows for the deep case-directory paths.
+  For Windows R backend discovery, run `scripts/r-release/verify-installed.R`
+  with argument `windows-launch-chain` from a private directory with both R
+  packages installed. It exercises the real PowerShell verifier on inert
+  files, with an interpreter home inside and outside the managed generation.
 - Run changed resource tests with `-n 0 -m resource` in an isolated environment
   with the safeguards in [local verification](local-ci.md). Use the
   `ci/verify.py resources` lane for the full resource suite.

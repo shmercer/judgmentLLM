@@ -5,6 +5,29 @@ stopifnot(length(phase) == 1L)
 if (phase == "install") {
   installed <- rubricLLM::install_backend(bundle = Sys.getenv("PACKAGE_H_BUNDLE"))
   stopifnot(installed$status %in% c("reused", "installed"))
+} else if (phase == "windows-launch-chain") {
+  stopifnot(.Platform$OS.type == "windows")
+  verify_rubric <- getFromNamespace("judgment_windows_access", "rubricLLM")
+  verify_pairwise <- getFromNamespace("judgment_windows_access", "pairwiseLLM")
+  root <- tempfile("win-launch-", tmpdir = getwd())
+  external <- tempfile("win-external-", tmpdir = getwd())
+  stopifnot(verify_rubric(root, operation = "root"), verify_rubric(external, operation = "root"))
+  scripts <- file.path(root, "env", "Scripts")
+  runtime <- file.path(root, "python")
+  stopifnot(dir.create(scripts, recursive = TRUE), dir.create(runtime))
+  console <- file.path(scripts, "judgmentllm.exe")
+  stopifnot(all(file.create(console, file.path(runtime, "python.exe"), file.path(external, "python.exe"))))
+  config <- file.path(root, "env", "pyvenv.cfg")
+  writeLines(paste("home =", normalizePath(runtime, winslash = "\\")), config)
+  for (verify in list(verify_rubric, verify_pairwise)) {
+    stopifnot(verify(console, root, final_file = TRUE, chain = TRUE))
+  }
+  writeLines(paste("home =", normalizePath(external, winslash = "\\")), config)
+  for (verify in list(verify_rubric, verify_pairwise)) {
+    stopifnot(verify(console, final_file = TRUE, strict = FALSE, chain = TRUE),
+              !verify(console, root, final_file = TRUE, chain = TRUE))
+  }
+  cat("Native PowerShell verified the in-generation interpreter and refused an external managed home.\n")
 } else {
   direct <- rubricLLM::check_setup(quiet = FALSE, details = TRUE)
   compare <- pairwiseLLM::check_setup(quiet = FALSE, details = TRUE)
@@ -100,5 +123,5 @@ if (phase == "install") {
              finally = processx::run(icacls, c(file, "/remove:g", "*S-1-1-0")))
     stopifnot(verify_acl(file, root, final_file = TRUE))
     cat("Windows Owner Rights and independent write-grant controls passed.\n")
-  } else stop("Use install, prepare, reopen, or windows-trust.")
+  } else stop("Use install, prepare, reopen, windows-trust, or windows-launch-chain.")
 }
