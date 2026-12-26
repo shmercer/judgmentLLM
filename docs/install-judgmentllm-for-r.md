@@ -2,8 +2,12 @@
 
 ## Install the coordinated study packages
 
-In an ordinary R or RStudio session, use the release's installation commands
-for your R version and architecture. Use the paired native R binaries on
+In an ordinary R or RStudio session, use the qualified distribution
+inventory's installation commands for your R version and architecture.
+The maintainer guide shows the provisional command template. A candidate
+asset is available for installation only when listed by the coordinated R
+build. Setup reports the R and host architecture and asset availability
+separately from the installed backend and its verified runtime. Use the paired native R binaries on
 Windows and macOS when listed. First install the required R dependencies with
 the release's `pak` command, then pass the two versioned binary URLs to
 `install.packages(..., repos = NULL, type = .Platform$pkgType)`. On Linux or

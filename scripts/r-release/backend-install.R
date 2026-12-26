@@ -125,6 +125,7 @@ judgment_windows_access <- function(path, private = path, final_file = FALSE, st
     "  }",
     "}",
     "if ($operation -eq 'root') { VerifyPath $path $false $true; exit 0 }",
+    "if ($operation -eq 'tree') { VerifyTree $path; exit 0 }",
     "if ($operation -eq 'lock') {",
     "  VerifyPath ([IO.Path]::GetDirectoryName($path)) $false $false",
     "  try { [IO.File]::Open($path, 'CreateNew').Dispose() } catch [IO.IOException] {",
@@ -159,7 +160,7 @@ judgment_windows_access <- function(path, private = path, final_file = FALSE, st
             JUDGMENT_CHECK_PRIVATE = private, JUDGMENT_CHECK_STRICT = if (strict) "yes" else "no",
             JUDGMENT_CHECK_FILE = if (final_file) "yes" else "no",
             JUDGMENT_CHECK_OPERATION = operation, JUDGMENT_CHECK_CHAIN = if (chain) "yes" else "no"),
-    timeout = if (chain) 120 else 15, error_on_status = FALSE
+    timeout = if (chain || operation == "tree") 120 else 15, error_on_status = FALSE
   ), error = function(e) NULL)
   identical(result$status, 0L)
 }
@@ -230,6 +231,16 @@ judgment_trusted_console <- function(path, candidates) {
   path %in% attr(candidates, "registered", exact = TRUE) || judgment_trusted_legacy(path)
 }
 
+judgment_windows_launch_hash <- function(generation) {
+  files <- sort(list.files(file.path(generation, c("env", "python")), all.files = TRUE,
+                           recursive = TRUE, full.names = TRUE), method = "radix")
+  if (!length(files)) return(NULL)
+  hashes <- vapply(files, judgment_hash, "")
+  relative <- substring(files, nchar(generation) + 2L)
+  digest::digest(paste(relative, hashes, sep = "/", collapse = "\n"), algo = "sha256",
+                 serialize = FALSE)
+}
+
 judgment_registered_consoles <- function(root = judgment_install_root()) {
   if (!dir.exists(root) || !judgment_private_path(root)) return(character())
   candidates <- list.dirs(root, full.names = TRUE, recursive = FALSE)
@@ -242,10 +253,14 @@ judgment_registered_consoles <- function(root = judgment_install_root()) {
         !judgment_private_path(console, root, final_file = TRUE) ||
         file.info(record)$size > 8192) return(NULL)
     evidence <- tryCatch(jsonlite::fromJSON(record), error = function(e) NULL)
-    if (!identical(evidence$schema_version, 1L) ||
+    if (!isTRUE(evidence$schema_version %in% c(1L, 2L)) ||
         !identical(evidence$generation, basename(generation)) ||
         !identical(evidence$console_sha256, judgment_hash(console)) ||
         !judgment_managed_launch_trusted(console, generation)) return(NULL)
+    if (.Platform$OS.type == "windows" && identical(evidence$schema_version, 2L)) {
+      observed <- tryCatch(judgment_windows_launch_hash(generation), error = function(e) NULL)
+      if (is.null(observed) || !identical(observed, evidence$launch_sha256)) return(NULL)
+    }
     list(console = console, preferred = identical(evidence$payload_sha256, preferred))
   })
   verified <- Filter(Negate(is.null), verified)
@@ -360,7 +375,10 @@ install_backend <- function(bundle = NULL, release_url = NULL) {
       !kit$interpreter %in% names) stop("The backend archive has invalid contents.", call. = FALSE)
   utils::unzip(archive, exdir = generation)
   interpreter <- file.path(generation, kit$interpreter)
-  if (.Platform$OS.type != "windows") {
+  if (windows && !judgment_windows_access(generation, operation = "tree")) {
+    stop("The verified backend archive did not extract to a trusted Windows directory.", call. = FALSE)
+  }
+  if (!windows) {
     Sys.chmod(list.files(generation, recursive = TRUE, full.names = TRUE, all.files = TRUE), "0600")
     Sys.chmod(interpreter, "0700")
   }
@@ -384,9 +402,14 @@ install_backend <- function(bundle = NULL, release_url = NULL) {
   if (is.null(identity)) stop("Installed runtime or backend identity failed verification.", call. = FALSE)
   unlink(c(archive, file.path(generation, "wheels")), recursive = TRUE)
   temporary <- file.path(generation, "complete.tmp")
-  jsonlite::write_json(list(schema_version = 1L, generation = basename(generation),
+  evidence <- list(schema_version = if (windows) 2L else 1L, generation = basename(generation),
     console_sha256 = judgment_hash(console), payload_sha256 = release$payload_sha256,
-    asset_sha256 = kit$sha256, identity = identity), temporary, auto_unbox = TRUE)
+    asset_sha256 = kit$sha256, identity = identity)
+  if (windows) {
+    evidence$launch_sha256 <- judgment_windows_launch_hash(generation)
+    if (is.null(evidence$launch_sha256)) stop("Could not seal the Windows backend launch files.", call. = FALSE)
+  }
+  jsonlite::write_json(evidence, temporary, auto_unbox = TRUE)
   if (.Platform$OS.type != "windows") Sys.chmod(temporary, "0600")
   if (!file.rename(temporary, file.path(generation, "complete.json"))) {
     stop("Could not activate the verified backend. Run install_backend() again.", call. = FALSE)
