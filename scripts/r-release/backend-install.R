@@ -78,8 +78,8 @@ judgment_windows_protect <- function(path) {
 }
 
 judgment_private_path <- function(path, private = path, final_file = FALSE) {
-  path <- fs::path_abs(path)
-  private <- fs::path_abs(private)
+  path <- as.character(fs::path_abs(path))
+  private <- as.character(fs::path_abs(private))
   if (.Platform$OS.type == "windows") {
     powershell <- file.path(Sys.getenv("SystemRoot"), "System32", "WindowsPowerShell",
                             "v1.0", "powershell.exe")
@@ -129,7 +129,7 @@ judgment_private_path <- function(path, private = path, final_file = FALSE) {
     if (bitwAnd(mode, 18L) != 0L && !sticky_root) return(FALSE)
     if (is_private && (info$user != user || bitwAnd(mode, 63L) != 0L)) return(FALSE)
     if (identical(path, private)) is_private <- FALSE
-    parent <- fs::path_dir(path)
+    parent <- as.character(fs::path_dir(path))
     if (identical(path, parent)) return(!is_private)
     path <- parent
     expected <- "directory"
