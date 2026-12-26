@@ -34,6 +34,15 @@ TARGETS = {
 REQUIRED = {"openai", "anthropic", "google_genai", "typesafe_sdk"}
 
 
+# The Intel macOS portable distribution already qualified this native build
+# from the locked source. PyPI has no Intel wheel for this cryptography release.
+INTEL_CRYPTO_WHEEL = "cryptography-50.0.2-cp312-abi3-macosx_15_0_x86_64.whl"
+INTEL_CRYPTO_SHA256 = "4ef65d27456145d1a89de186186d4239a7a6debe4ef5dc697323e39a39b7c12f"
+INTEL_CRYPTO_SDIST = (
+    "sha256:7b46165bb56eb4704e2eaaf86f3c940d19154535d9b0ca7d6d590b04060e00d5"
+)
+
+
 def digest(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -99,6 +108,7 @@ def build_kit(
     version: str,
     payload: str,
     locked: dict[str, str],
+    locked_source: str | None,
     runtime_pin: str | None,
 ) -> dict[str, object]:
     platform, architecture, interpreter = TARGETS[target]
@@ -112,7 +122,15 @@ def build_kit(
     for path in inputs:
         distribution = path.name.split("-", 1)[0].lower()
         wheel_hash = digest(path)
-        if distribution in distributions or locked.get(path.name) != wheel_hash:
+        approved_intel = (
+            target == "macos-x86_64"
+            and path.name == INTEL_CRYPTO_WHEEL
+            and wheel_hash == INTEL_CRYPTO_SHA256
+            and locked_source == INTEL_CRYPTO_SDIST
+        )
+        if distribution in distributions or (
+            not approved_intel and locked.get(path.name) != wheel_hash
+        ):
             raise ValueError(f"{target}: duplicate or unlocked wheel: {path.name}")
         distributions.add(distribution)
         wheels[path.name] = wheel_hash
@@ -209,11 +227,20 @@ def main() -> None:
                 )
         payload = semantic_digest("judgmentllm-wheel-payload-v1", hashes)
     lock = ROOT / "uv.lock"
+    packages = tomllib.loads(lock.read_text())["package"]
     locked = {
         item["url"].rsplit("/", 1)[1]: item["hash"].removeprefix("sha256:")
-        for package in tomllib.loads(lock.read_text())["package"]
+        for package in packages
         for item in package.get("wheels", [])
     }
+    locked_source = next(
+        (
+            package["sdist"]["hash"]
+            for package in packages
+            if package["name"] == "cryptography" and package["version"] == "50.0.2"
+        ),
+        None,
+    )
     args.output.mkdir(parents=True, exist_ok=True)
     kits = {}
     for target, runtime, wheels in args.kit:
@@ -228,6 +255,7 @@ def main() -> None:
             version,
             payload,
             locked,
+            locked_source,
             args.macos_arm64_sha256,
         )
     with (args.output / "backend-release.json").open("x", encoding="utf-8") as stream:
