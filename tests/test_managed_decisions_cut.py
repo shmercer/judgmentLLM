@@ -430,6 +430,25 @@ freeze_decisions_cut(ManagedCatalog(sys.argv[1]), sys.argv[2],
                 == revised_usage
             )
 
+    recovered_from_binding = publish_decisions_results(
+        run_id, store=catalog.root, destination=failed_destination, recover=True
+    )
+    assert recovered_from_binding.coverage == earlier.coverage
+    assert recovered_from_binding.result_high_water_mark == 0
+    assert (
+        publish_decisions_results(
+            run_id, store=catalog.root, destination=failed_destination, snapshot=True
+        )
+        == recovered_from_binding
+    )
+    with pytest.raises(LifecycleError):
+        publish_decisions_results(
+            run_id,
+            store=catalog.root,
+            destination=failed_destination,
+            cut_id=before_revision.selection.cut_id,
+        )
+
     recovered_path = root / "recovered"
     child = subprocess.run(
         [

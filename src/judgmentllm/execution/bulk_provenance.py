@@ -653,13 +653,67 @@ def stage_managed_live_original(
     return canonical_bytes(bundle)
 
 
+def _open_managed_live_provenance(
+    run_id: str, root: Path, bundle_id: str
+) -> BulkProvenanceReport:
+    if len(bundle_id) != 64 or any(c not in "0123456789abcdef" for c in bundle_id):
+        raise IntegrityError("Supply an exact managed live bundle ID.")
+    with authority_repository(root, read_only=True) as repository:
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        if (
+            not isinstance(manifest, GenerativeTransportManifest)
+            or manifest.managed_live_retry is None
+        ):
+            raise IntegrityError("The saved run lacks managed generative provenance.")
+        bulk = manifest.execution.mode == "bulk_live"
+        directory = "bulk-provenance" if bulk else "live-provenance"
+        name = f"{directory}/{bundle_id}.json"
+        receipts = repository.receipt_store(run_id)
+        try:
+            raw = receipts.read_reference(name, max_bytes=1_048_576)
+        except FileNotFoundError:
+            raise NotFoundError(
+                "The selected managed live bundle was not found."
+            ) from None
+        bundle = BulkProvenanceManifest.model_validate_json(raw)
+        seal = repository.get_manifest(run_id).artifact.sha256
+        if (
+            raw != canonical_bytes(bundle)
+            or bundle.bundle_id != bundle_id
+            or bundle.run_id != run_id
+            or bundle.source_manifest_sha256 != seal
+            or bundle.kind != ("generative_bulk_live" if bulk else "generative_live")
+        ):
+            raise IntegrityError(
+                "The selected managed live bundle differs from its seal."
+            )
+        projection = ArtifactStore(
+            repository.run_directory(run_id), create=False, bounded_reads=True
+        )
+        for entry in bundle.files:
+            projection.verify(entry.artifact)
+        if projection.read_reference(name, max_bytes=1_048_576) != raw:
+            raise IntegrityError(
+                "The managed live bundle differs from its saved reference."
+            )
+        return BulkProvenanceReport(
+            run_id=run_id,
+            bundle_id=bundle_id,
+            manifest_path=str(projection.reference_path(name)),
+            manifest=bundle,
+        )
+
+
 def export_managed_live_provenance(
     run_id: str,
     *,
     root: Path,
     view: Literal["original", "cumulative"],
+    bundle_id: str | None = None,
 ) -> BulkProvenanceReport:
-    """Publish an immutable local projection using its checked catalog metadata."""
+    """Publish or reopen an immutable projection using checked catalog metadata."""
+    if bundle_id is not None:
+        return _open_managed_live_provenance(run_id, root, bundle_id)
     with authority_repository(root) as repository:
         projection, bundle = _managed_bundle(repository, run_id, view=view)
         raw = canonical_bytes(bundle)

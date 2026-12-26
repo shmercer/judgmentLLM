@@ -662,6 +662,66 @@ def _parse_source_seal(raw: bytes) -> ExecutableRunManifestV8:
     return manifest
 
 
+class DecisionsPublicationV1(DecisionsModel):
+    publication_version: Literal[1] = 1
+    destination: str
+    cut: LogicalCutV1
+
+
+def _publication_cut(
+    catalog: ManagedCatalog,
+    run_id: str,
+    destination: Path,
+    *,
+    candidate: SHA256 | None = None,
+) -> LogicalCutV1 | None:
+    location = str(destination)
+    key = semantic_digest(
+        "managed-decisions-publication-v1", os.path.normcase(location)
+    )
+    reference = f"decisions-publications/{key}.json"
+    with authority_repository(catalog, read_only=candidate is None) as repository:
+        receipts = repository.receipt_store(run_id)
+
+        def read() -> LogicalCutV1 | None:
+            try:
+                raw = receipts.read_reference(reference, max_bytes=_RECEIPT_LIMIT)
+            except FileNotFoundError:
+                return None
+            bound = DecisionsPublicationV1.model_validate_json(raw)
+            if (
+                canonical_bytes(bound) != raw
+                or os.path.normcase(bound.destination) != os.path.normcase(location)
+                or bound.cut.role != "decisions"
+                or _read_cut_seal(repository, bound.cut).selection != bound.cut
+            ):
+                raise IntegrityError(
+                    "The saved Decisions publication differs from its cut."
+                )
+            return bound.cut
+
+        if candidate is None:
+            return read()
+        with repository.transaction():
+            previous = read()
+            if previous is not None:
+                return previous
+            selected = read_result_cut(repository, run_id, candidate)
+            if selected.role != "decisions":
+                raise IntegrityError("The saved cut is not a Decisions cut.")
+            try:
+                _read_cut_seal(repository, selected)
+            except FileNotFoundError:
+                raise LifecycleError(
+                    "not_found",
+                    f"Decisions cut {candidate} has no committed projection seal.",
+                ) from None
+            binding = DecisionsPublicationV1(destination=location, cut=selected)
+            artifact = receipts.put(canonical_bytes(binding), "application/json")
+            receipts.publish_reference(artifact, reference)
+            return selected
+
+
 def publish_managed_decisions_handoff(
     catalog: ManagedCatalog,
     run_id: str,
@@ -669,9 +729,34 @@ def publish_managed_decisions_handoff(
     *,
     cut_id: SHA256 | None = None,
     original: bool = False,
+    recover: bool = False,
 ) -> DecisionsHandoffReportV5:
-    """Publish a verified research-only receipt after an immutable authority cut."""
+    """Publish or recover the immutable selection for this original and destination."""
     require_separate_output(catalog.root, destination)
+    destination = Path(os.path.abspath(destination))
+    existing = destination
+    while not existing.exists() and not existing.is_symlink():
+        existing = existing.parent
+    verify_trusted_directory(existing)
+    destination = destination.resolve()
+    bound = _publication_cut(catalog, run_id, destination)
+    if bound is not None:
+        if cut_id is not None and cut_id != bound.cut_id:
+            raise IntegrityError("This destination is bound to another Decisions cut.")
+        if original:
+            with authority_repository(catalog, read_only=True) as repository:
+                original_cut = decisions_original_cut(repository, run_id)
+            if original_cut is not None and original_cut != bound:
+                raise IntegrityError(
+                    "This destination is bound to another Decisions cut."
+                )
+        cut_id = bound.cut_id
+    elif recover:
+        raise LifecycleError(
+            "not_found",
+            "No Decisions cut is bound to this destination. Publish a cut explicitly.",
+        )
+    explicit = cut_id
     if cut_id is None:
         if original:
             with authority_repository(catalog, read_only=True) as repository:
@@ -689,6 +774,12 @@ def publish_managed_decisions_handoff(
             cut_id = frozen_original.cut_id
     assert cut_id is not None
     cut_id = _CUT_ID.validate_python(cut_id)
+    if bound is None:
+        chosen = _publication_cut(catalog, run_id, destination, candidate=cut_id)
+        assert chosen is not None
+        if explicit is not None and chosen.cut_id != explicit:
+            raise IntegrityError("This destination is bound to another Decisions cut.")
+        cut_id = chosen.cut_id
     try:
         with storage_write(_PUBLICATION_PHASE, destination):
             output = ArtifactStore(destination, bounded_reads=True)
@@ -729,7 +820,7 @@ def publish_managed_decisions_handoff(
         raise LifecycleError(
             "execution",
             f"Decisions export publication did not complete. Recover cut {cut_id} "
-            "with --cut-id and use a new destination if it contains another cut."
+            "with --recover at the original destination."
             + (f" {failure}" if failure is not None else ""),
             storage_failure=failure,
         ) from exc

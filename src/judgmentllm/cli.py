@@ -1353,7 +1353,7 @@ def results_provenance(
     bundle_id: Annotated[
         str | None,
         typer.Option(
-            help="Verify a saved native Batch audit in its original run store."
+            help="Verify a saved native Batch or managed live cut in its original store."
         ),
     ] = None,
     settled_audit_sha256: Annotated[
@@ -1372,7 +1372,7 @@ def results_provenance(
     ] = None,
     json_output: JsonOption = False,
 ) -> None:
-    """Publish run provenance or reopen a named native Batch audit offline."""
+    """Publish run provenance or reopen a named result cut offline."""
     if bundle_id is None and settled_audit_sha256 is None:
         perform(
             lambda: export_run_provenance(
@@ -1392,6 +1392,8 @@ def results_provenance(
                     "validation",
                     "--include-occurrences cannot be used with --bundle-id",
                 )
+            if settled_audit_sha256 is None:
+                return export_run_provenance(run, store=store, bundle_id=bundle_id)
             return export_batch_provenance(
                 run,
                 store=store,
@@ -1435,6 +1437,9 @@ def results_publish_decisions(
             help="Publish the saved original cut or the current cumulative cut.",
         ),
     ] = None,
+    recover: Annotated[
+        bool, typer.Option(help="Recover the cut bound to the original destination.")
+    ] = False,
 ) -> None:
     """Publish a comparative V5 or settled Decisions rubric cut offline."""
     perform(
@@ -1446,6 +1451,7 @@ def results_publish_decisions(
             snapshot=snapshot,
             cut_id=cut_id,
             scope=scope,
+            recover=recover,
         )
     )
 

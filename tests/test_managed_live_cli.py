@@ -147,6 +147,9 @@ def test_managed_live_console_saved_retry_and_result_views(
     for field in ("files", "result_high_water_mark", "usage_high_water_mark"):
         assert before[field] == after[field]
     reopened = run("results", "provenance", "--view", "original")["data"]["manifest"]
+    selected = run("results", "provenance", "--bundle-id", before["bundle_id"])
+    assert selected["data"]["manifest"] == before
+    assert selected["data"]["manifest"] != combined
     assert reopened == after
     assert combined["result_high_water_mark"] > before["result_high_water_mark"]
 
