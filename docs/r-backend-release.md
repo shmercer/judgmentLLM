@@ -33,3 +33,58 @@ manifest, and the pinned runtime. The R installer verifies the complete asset
 before extracting it, installs using only the supplied wheels, and registers
 the installation after the managed identity probe. A local copy of the exact
 asset follows the same path through `install_backend(bundle = ...)`.
+
+## Build and qualify the coordinated R packages
+
+Record the full source commit and source archive hash for each R package in
+the distribution inventory. Build and hash the native R binaries separately
+for every advertised R minor version and target. Use ordinary R package
+build tooling on the corresponding native platform. Where an R binary is not
+available, record the two full source commits for the pinned GitHub fallback.
+
+Emit a copyable command for each qualified binary row. For example, the naming
+template below shows the Windows x64 R 4.4 row. Substitute the immutable
+release URL and exact filenames from the distribution inventory. Derive the
+hard dependency list from both package DESCRIPTION files at release time.
+
+```r
+install.packages("pak")
+pak::pkg_install(c(
+  "cli", "curl", "digest", "dplyr", "filelock@>=1.0.2", "fs",
+  "httr2@>=1.1.0", "jsonlite", "openssl", "processx@>=3.9.0",
+  "rlang@>=1.3.0", "tibble", "tidyselect", "yaml"
+), upgrade = FALSE, dependencies = NA)
+
+release <- "https://github.com/shmercer/judgmentLLM/releases/download/<approved-tag>/"
+install.packages(paste0(release, c(
+  "rubricLLM-windows-x86_64-r4.4.zip",
+  "pairwiseLLM-windows-x86_64-r4.4.zip"
+)), repos = NULL, type = .Platform$pkgType)
+
+rubricLLM::install_backend()
+rubricLLM::check_setup(provider = "openai")
+pairwiseLLM::check_setup(provider = "openai")
+```
+
+Emit separate Intel and Apple Silicon macOS rows for the qualified `.tgz`
+assets. Use `remotes::install_github("shmercer/rubricLLM@<full-commit>",
+dependencies = NA, upgrade = "never")` and the equivalent pairwiseLLM call for
+source installation. The source path may require Rtools on Windows, Xcode
+Command Line Tools and applicable compilers on macOS, or compilers and
+development libraries such as libcurl and OpenSSL on Linux.
+
+Validate the install blocks in fresh R user libraries and new private backend
+locations. Exercise the same public setup functions in ordinary R and
+RStudio. Record host, R and backend architectures and versions separately.
+The backend witness at `scripts/r-release/verify-installed.R` exercises the
+public local-bundle path, installed tutorials, exact request previews and
+fresh-session reopening. Set `PACKAGE_H_BUNDLE` to the fully verified native
+asset and run the `install`, `prepare` and `reopen` phases in separate R sessions
+from the same private working directory. It sends no provider requests.
+Repeat installation with the default connected installer for each authorized
+candidate origin. Record qualified platform and R rows before promotion.
+
+Candidate distribution and final public publication are separate approvals.
+Use the previously approved seven-case sheet for paid execution by the study
+maintainer. Keep the earlier qualified portable procedure available for
+historical runs.

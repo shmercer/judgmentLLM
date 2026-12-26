@@ -5,49 +5,26 @@
 For the researcher walkthrough, see [Install JudgmentLLM for R](install-judgmentllm-for-r.md).
 
 This guide is for researchers using `rubricLLM` for direct scores and
-`pairwiseLLM` for comparisons. The coordinated study builds and a single
-researcher installer are **not yet frozen**. Do not assume that installing the
-usual stable pairwiseLLM release also supplies the study workflow. Use the
-reviewed study builds and **one compatible JudgmentLLM installation** selected
-for your intended workflow by the study maintainers. The R packages do not
-install or update the backend for you. A backend that passes a setup check is
-not necessarily compatible with every workflow.
-
-For the existing package-specific instructions and offline examples, see the
-[rubricLLM README](https://github.com/shmercer/rubricLLM#readme) and the
-[pairwiseLLM README](https://github.com/shmercer/pairwiseLLM#readme). The
-latter also describes the stable package; use the coordinated study build for
-the study workflows. Follow the instructions supplied with the reviewed
-artifacts; there is not yet a published shared, researcher-ready installation
-path for Linux, macOS or Windows. Ask the study maintainers for the compatible
-builds and their instructions rather than installing an arbitrary latest backend.
+`pairwiseLLM` for comparisons. Install the compatible R builds identified in
+the coordinated study release. Call `rubricLLM::install_backend()` explicitly
+to install the backend shared by both packages. A verified local asset can be
+installed using `bundle`. Package startup performs no installation or update.
+Use the reviewed study builds for study workflows.
 
 ### Check a fresh session
 
-After installing the reviewed builds, start a fresh R session and run these
-public checks. The package names matter because both export `check_setup()`.
+After installing the study builds and backend, start a fresh R session and
+run both public checks. Both packages export `check_setup()`.
 
 ```r
-rubricLLM::check_setup(quiet = FALSE)
-pairwiseLLM::check_setup(quiet = FALSE)
+rubricLLM::check_setup()
+pairwiseLLM::check_setup()
 ```
 
-If automatic discovery does not find the same reviewed backend for both
-packages, ask the study maintainers which executable to use. In an interactive
-R session, choose that executable once in the file dialog (on Windows, choose
-the console `.exe`), then set both options to the selected path **before**
-running the checks again:
-
-```r
-backend <- normalizePath(file.choose(), winslash = "/", mustWork = TRUE)
-options(rubricllm.backend = backend, pairwisellm.backend = backend)
-rubricLLM::check_setup(quiet = FALSE)
-pairwiseLLM::check_setup(quiet = FALSE)
-```
-
-These options apply only to the current R session. Repeat this selection in a
-new session when needed, including a fresh RStudio session. Selecting the same
-file does not itself establish that it is compatible with your workflow.
+If the managed backend is missing or damaged, rerun the shared installer.
+For an earlier qualified project with an explicit backend, use the saved
+project instructions and the appropriate historical package builds. Use
+`details = TRUE` to inspect which installed backend each check selected.
 
 Read both messages. If either backend is missing, unusable, incompatible or
 unrecognized, follow that package's setup guidance or ask the study maintainers
