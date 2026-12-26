@@ -78,5 +78,27 @@ if (phase == "install") {
     batch <- pairwiseLLM::pairwise_batch_status("comparison-batch")
     stopifnot(identical(batch$reference, readRDS("batch-reference-expectation.rds")),
               batch$data$batch$accepted_jobs == 0L)
-  } else stop("Use install, prepare, or reopen.")
+  } else if (phase == "windows-trust") {
+    stopifnot(.Platform$OS.type == "windows")
+    # Use the exact installed runtime to create a Windows mode-0700 directory.
+    # All permissions below are confined to this witness's private scratch.
+    verify_acl <- getFromNamespace("judgment_windows_access", "rubricLLM")
+    root <- tempfile("win-private-", tmpdir = getwd())
+    stopifnot(verify_acl(root, operation = "root"))
+    generation <- dirname(dirname(dirname(direct$backend$executable)))
+    python <- file.path(generation, "python", "python.exe")
+    environment <- file.path(root, "env")
+    processx::run(python, c("-I", "-c",
+      "from pathlib import Path; import sys; Path(sys.argv[1]).mkdir(mode=0o700)", environment))
+    file <- file.path(environment, "inert.txt")
+    writeLines("Inert Windows ACL control", file)
+    stopifnot(verify_acl(environment, root, operation = "tree"),
+              verify_acl(file, root, final_file = TRUE))
+    icacls <- file.path(Sys.getenv("SystemRoot"), "System32", "icacls.exe")
+    processx::run(icacls, c(file, "/grant", "*S-1-1-0:(W)"))
+    tryCatch(stopifnot(!verify_acl(file, root, final_file = TRUE)),
+             finally = processx::run(icacls, c(file, "/remove:g", "*S-1-1-0")))
+    stopifnot(verify_acl(file, root, final_file = TRUE))
+    cat("Windows Owner Rights and independent write-grant controls passed.\n")
+  } else stop("Use install, prepare, reopen, or windows-trust.")
 }

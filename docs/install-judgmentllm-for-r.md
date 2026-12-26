@@ -12,7 +12,15 @@ Windows and macOS when listed. First install the required R dependencies with
 the release's `pak` command, then pass the two versioned binary URLs to
 `install.packages(..., repos = NULL, type = .Platform$pkgType)`. On Linux or
 when the release lacks an applicable binary, use the two exact GitHub commits
-from the release notes with `remotes::install_github(..., upgrade = "never")`.
+from the release notes. Install `remotes` once if needed, then substitute
+the coordinated commits shown in those notes.
+
+```r
+install.packages("remotes")
+remotes::install_github("shmercer/rubricLLM@<full-commit>", dependencies = NA, upgrade = "never")
+remotes::install_github("shmercer/pairwiseLLM@<full-commit>", dependencies = NA, upgrade = "never")
+```
+
 Both R packages require R 4.4 or newer. Source installs can require an R
 compiler toolchain and system libraries. The shared backend comes with its
 own runtime.
@@ -83,8 +91,15 @@ project and inputs elsewhere. Keep the original run reference and directory
 for status and continuation. Save the result receipt or reference with its
 detached export so you can open the same result in fresh R without credentials.
 
-Use the rubricLLM **Study workflow** vignette for direct scores and the
-pairwiseLLM **Provider controls and recovery** vignette for fixed comparisons.
+Open the installed researcher tutorials for a complete assessment:
+
+```r
+vignette("researcher-scoring", package = "rubricLLM")
+vignette("researcher-comparison", package = "pairwiseLLM")
+```
+
+Copy the editable example linked in each vignette and start with the invented
+responses. Select a named study folder for your original runs and cut index.
 An explicit execution or submission command uses your configured account and
 may incur charges. Apply your study's data permissions before sending data to
 a provider.
