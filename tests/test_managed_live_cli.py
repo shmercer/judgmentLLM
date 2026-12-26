@@ -95,7 +95,10 @@ def test_saved_preview_with_reasoning_needs_no_provider_key(home_store: Path) ->
     run("runs", "prepare", "--config", str(config))
     preview = run("runs", "preview", "--item-id", "001")["data"]
     assert preview["availability"] == "exact"
-    assert json.loads(preview["requests"][0]["payload_text"])["reasoning"]["effort"] == "low"
+    assert (
+        json.loads(preview["requests"][0]["payload_text"])["reasoning"]["effort"]
+        == "low"
+    )
     assert not ledger.exists()
 
 
