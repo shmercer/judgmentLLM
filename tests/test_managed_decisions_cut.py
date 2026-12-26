@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from typer.testing import CliRunner
 from judgmentllm import storage
 from judgmentllm.cli import app
 from judgmentllm.cli_controls import ControlEnvelope
-from judgmentllm.decisions import handoff
+from judgmentllm.decisions import handoff, managed_cuts
 from judgmentllm.decisions.handoff import DecisionsHandoffReportV5
 from judgmentllm.decisions.interpretation import interpret_decisions, outcome_vector
 from judgmentllm.decisions.managed_cuts import (
@@ -73,6 +74,7 @@ from judgmentllm.persistence.models import (
     RetryAuthorizationError,
 )
 from judgmentllm.persistence.transport_receipts import read_transport_commitment
+from judgmentllm.preparation import freezing
 from judgmentllm.preparation.decisions import (
     DecisionsPreparedRun,
     prepare_managed_decisions_run,
@@ -83,6 +85,87 @@ from judgmentllm.providers.decisions_mock import (
 )
 from judgmentllm.providers.protocol import TransportNotSubmitted
 from judgmentllm.transport import physical_identity
+
+
+def _model_windows_cut_timestamps(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lstat = Path.lstat
+
+    def named(value: Path) -> os.stat_result:
+        info = lstat(value)
+        if value == path:
+            return os.stat_result(
+                info,
+                {
+                    "st_mtime_ns": info.st_mtime_ns,
+                    "st_ctime_ns": info.st_ctime_ns - 100,
+                },
+            )
+        return info
+
+    monkeypatch.setattr(Path, "lstat", named)
+    monkeypatch.setattr(managed_cuts, "_WINDOWS", True, raising=False)
+    monkeypatch.setattr(freezing, "_WINDOWS", True)
+
+    def change_time(fd: int) -> int:
+        return os.fstat(fd).st_ctime_ns
+
+    monkeypatch.setattr(freezing, "_windows_change_time_reader", lambda: change_time)
+
+
+def test_portable_stream_accepts_distinct_windows_timestamp_meanings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ArtifactStore(tmp_path / "portable", bounded_reads=True)
+    payload = b"original\n"
+    artifact = store.put(payload)
+    path = store.verify(artifact)
+    assert path is not None
+    _model_windows_cut_timestamps(path, monkeypatch)
+
+    checked = managed_cuts._checked_portable_stream  # pyright: ignore[reportPrivateUsage]
+    with checked(store.root, artifact) as (stream, digest):
+        actual = stream.read()
+        digest(actual)
+        assert actual == payload
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses POSIX mutation and link fixtures")
+@pytest.mark.parametrize("windows", [False, True])
+@pytest.mark.parametrize("change", ["metadata", "leaf", "ancestor", "root"])
+def test_portable_stream_rejects_changed_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool, change: str
+) -> None:
+    store = ArtifactStore(tmp_path / "portable", bounded_reads=True)
+    artifact = store.put(b"original\n")
+    path = store.verify(artifact)
+    assert path is not None
+    if windows:
+        _model_windows_cut_timestamps(path, monkeypatch)
+
+    with (
+        pytest.raises(
+            IntegrityError,
+            match="snapshot|artifact|reference|source path and open descriptor differ",
+        ),
+        managed_cuts._checked_portable_stream(store.root, artifact) as (stream, digest),  # pyright: ignore[reportPrivateUsage]
+    ):
+        retained = stream.read()
+        digest(retained)
+        if change == "metadata":
+            stat = path.stat()
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns - 1_000_000_000))
+        elif change == "leaf":
+            replacement = path.with_name("replacement")
+            replacement.write_bytes(retained)
+            replacement.replace(path)
+        elif change == "ancestor":
+            ancestor = path.parent
+            moved = ancestor.rename(ancestor.with_name("relocated"))
+            ancestor.symlink_to(moved, target_is_directory=True)
+        else:
+            moved = store.root.rename(store.root.with_name("relocated"))
+            path.parent.mkdir(parents=True)
+            path.hardlink_to(moved / path.relative_to(store.root))
 
 
 @pytest.fixture
