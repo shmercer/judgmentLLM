@@ -104,7 +104,7 @@ judgment_private_path <- function(path, private = path, final_file = FALSE,
       "    if ($owner -notin $allowed -or ($env:JUDGMENT_CHECK_STRICT -eq 'yes' -and $owner -ne $me)) { exit 2 }",
       "    foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {",
       "      if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $allowed -and",
-      "          ($env:JUDGMENT_CHECK_STRICT -eq 'yes' -or ($ace.FileSystemRights -band 'WriteData,AppendData,WriteExtendedAttributes,WriteAttributes,Delete,ChangePermissions,TakeOwnership'))) { exit 2 }",
+      "          ($env:JUDGMENT_CHECK_STRICT -eq 'yes' -or ($ace.FileSystemRights -band [Security.AccessControl.FileSystemRights]'WriteData,AppendData,WriteExtendedAttributes,WriteAttributes,Delete,ChangePermissions,TakeOwnership'))) { exit 2 }",
       "    }",
       "  }",
       "  $leaf = $false",
@@ -220,6 +220,8 @@ judgment_installed_identity <- function(console, release, kit) {
 #' @param bundle Optional path to the local release asset for an offline installation.
 #' @param release_url Optional versioned HTTPS origin for the same pinned assets.
 #' @return Invisibly, installation status, version, and verified runtime identity.
+#' @seealso [check_setup()] to check this installation in a fresh R session.
+#' @family installed backend
 #' @export
 install_backend <- function(bundle = NULL, release_url = NULL) {
   platform <- judgment_platform()
