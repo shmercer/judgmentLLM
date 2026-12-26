@@ -1173,6 +1173,39 @@ def _edit_v12_row(
         repository.connection.execute(ddl)
 
 
+def test_cli_reopens_historical_v12_named_audit_without_writer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    windows_v12_consumer: None,
+    windows_wire_presentation: None,
+) -> None:
+    from typer.testing import CliRunner
+
+    from judgmentllm.cli import app
+
+    root, run_id, metadata = _pr2_store(tmp_path)
+    directory = _v12_location(root, run_id)
+    before = _durable_v12_bytes(root)
+    writes = _block_v12_writes(monkeypatch)
+    reply = CliRunner().invoke(
+        app,
+        [
+            "results",
+            "provenance",
+            "--run",
+            str(directory),
+            "--bundle-id",
+            metadata["bundle_id"],
+            "--json",
+        ],
+    )
+    assert reply.exit_code == 0, reply.stdout
+    response = json.loads(reply.stdout)
+    assert response["data"]["bundle_id"] == metadata["bundle_id"]
+    assert writes == []
+    assert _durable_v12_bytes(root) == before
+
+
 def test_genuine_pr2_v12_pairwise_preserves_both_posix_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows_v12_consumer: None
 ) -> None:

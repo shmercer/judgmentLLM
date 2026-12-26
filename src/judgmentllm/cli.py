@@ -1401,7 +1401,7 @@ def results_provenance(
                 settled_audit_sha256=settled_audit_sha256,
             )
 
-        perform(reopen, inspect_on_error=settled_audit_sha256 is None)
+        perform(reopen, inspect_on_error=False)
 
 
 @results_app.command("publish-decisions")

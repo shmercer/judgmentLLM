@@ -756,6 +756,33 @@ def publish_managed_decisions_handoff(
             "not_found",
             "No Decisions cut is bound to this destination. Publish a cut explicitly.",
         )
+    if recover and os.path.lexists(destination / "handoff.json"):
+        assert bound is not None
+        retained = ArtifactStore(destination, create=False, bounded_reads=True)
+        digest = bytes_digest(
+            retained.read_reference("handoff.json", max_bytes=_RECEIPT_LIMIT)
+        )
+        root, receipt = _verify_portable_handoff(run_id, destination, digest)
+        with authority_repository(catalog, read_only=True) as repository:
+            frozen = _read_cut_seal(repository, bound)
+        if (
+            receipt.store_identity != frozen.store_identity
+            or receipt.source_manifest_sha256 != bound.manifest_sha256
+            or receipt.provenance_manifest != frozen.provenance
+            or receipt.results != frozen.results
+            or receipt.coverage != frozen.coverage
+            or receipt.result_rows != frozen.result_rows
+            or receipt.result_high_water_mark != bound.result_high_water
+            or receipt.usage_high_water_mark != bound.usage_high_water
+            or receipt.event_high_water_mark != bound.event_high_water
+        ):
+            raise IntegrityError(
+                "The retained Decisions receipt differs from the bound cut."
+            )
+        report = _report(root, receipt, digest)
+        assert isinstance(report, DecisionsHandoffReportV5)
+        return report
+
     explicit = cut_id
     if cut_id is None:
         if original:

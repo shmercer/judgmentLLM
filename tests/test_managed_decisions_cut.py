@@ -6,6 +6,7 @@ import asyncio
 import errno
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -448,6 +449,30 @@ freeze_decisions_cut(ManagedCatalog(sys.argv[1]), sys.argv[2],
             destination=failed_destination,
             cut_id=before_revision.selection.cut_id,
         )
+
+    # A valid receipt for the same original and a later cut is not the
+    # selection that was reserved at this destination.
+    alternate = root / "alternate-output"
+    publish_decisions_results(
+        run_id, store=catalog.root, destination=alternate, snapshot=True
+    )
+    receipt_path = failed_destination / "handoff.json"
+    original_receipt = receipt_path.read_bytes()
+    receipt_path.unlink()
+    shutil.copytree(alternate, failed_destination, dirs_exist_ok=True)
+    with pytest.raises(LifecycleError, match="integrity") as rejected:
+        publish_decisions_results(
+            run_id, store=catalog.root, destination=failed_destination, recover=True
+        )
+    assert "bound cut" in str(rejected.value.__context__)
+    receipt_path.unlink()
+    receipt_path.write_bytes(original_receipt)
+    assert (
+        publish_decisions_results(
+            run_id, store=catalog.root, destination=failed_destination, recover=True
+        )
+        == recovered_from_binding
+    )
 
     recovered_path = root / "recovered"
     child = subprocess.run(

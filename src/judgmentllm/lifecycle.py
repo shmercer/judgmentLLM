@@ -2601,6 +2601,12 @@ def export_run_provenance(
     with _errors():
         selected = discover_store(store)
         managed = directory_uses_authority(selected)
+        if bundle_id is not None and not managed:
+            # Historical named Batch cuts have their own read-only resolver,
+            # including archives whose producer paths cannot be opened here.
+            from judgmentllm.native_batch import export_batch_provenance
+
+            return export_batch_provenance(run_id, store=store, bundle_id=bundle_id)
         identifier, root = (
             (str(run_id), selected) if managed else resolve_run(run_id, store)
         )

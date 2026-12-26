@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import re
 import shutil
@@ -17,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 from judgmentllm.installed_identity import _package_hashes  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.native_capabilities import ordinary_native_output_defaults
 from judgmentllm.persistence.authority_runtime import (  # pyright: ignore[reportPrivateUsage]
     _COMPATIBLE_PROFILES,  # pyright: ignore[reportPrivateUsage]
     _PROFILES,  # pyright: ignore[reportPrivateUsage]
@@ -179,7 +181,10 @@ def build_kit(
             prefix = "wheels/" if path.suffix == ".whl" else ""
             with path.open("rb") as stream:
                 write_zip_file(kit, prefix + path.name, stream)
-        kit.writestr("wheels/manifest.json", json.dumps(install, sort_keys=True) + "\n")
+        with io.BytesIO(
+            (json.dumps(install, sort_keys=True) + "\n").encode()
+        ) as stream:
+            write_zip_file(kit, "wheels/manifest.json", stream)
     return {
         "asset": name,
         "sha256": digest(asset),
@@ -270,6 +275,7 @@ def main() -> None:
                 "payload_sha256": payload,
                 "dependency_lock_sha256": digest(lock),
                 "platforms": kits,
+                "native_output_defaults": ordinary_native_output_defaults(),
             },
             stream,
             sort_keys=True,
