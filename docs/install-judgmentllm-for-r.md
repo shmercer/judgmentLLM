@@ -29,7 +29,12 @@ native platform. If setup reports a missing or damaged installation, run the
 installer again. It leaves older complete installs available for saved runs.
 When updating a study, install both coordinated R package versions, restart R,
 then run the backend installer and the two checks again. For a verified local
-asset, pass its filename as `bundle` to `install_backend()`.
+asset, pass its filename as `bundle` to `install_backend()`. On Linux and
+macOS, automatic discovery verifies the bundled launch files before running
+the backend. If a previous managed installation has no launch seal, install
+the coordinated backend again. For an earlier study that needs its exact
+original backend, follow the qualified historical instructions to select it
+explicitly. The installer leaves earlier installations and saved runs in place.
 
 To configure a key, open `file.edit("~/.Renviron")` and add only the relevant
 variable, such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `GEMINI_API_KEY`.
