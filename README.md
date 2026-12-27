@@ -2,27 +2,22 @@
 
 **Implemented: durable mock execution, OpenAI Responses/Chat Completions, Anthropic Messages, Gemini Developer and Vertex AI generative adapters, and native OpenAI Decisions, TypeSafe Jev and Gemini Decisions. Development version 0.1.0a3.**
 
-Milestone 2 adds an [internal preparation foundation](https://github.com/shmercer/judgmentllm/blob/main/docs/persistence-contracts.md)
-for SQLite state, immutable source snapshots, indexed input access, complete run
-manifests, generation commitments, and local executor ownership.
-Public Python services and the versioned CLI provide complete validation, planning,
-mock live execution, durable status, conservative recovery, explicit subset retries,
-and immutable all-attempt exports. Generative production runs require RunSpec V3.
-see the [OpenAI](docs/openai.md), [Anthropic](docs/anthropic.md),
-[Gemini Developer](docs/gemini.md) and [Vertex](docs/vertex.md) guides. Historical
-live records do not qualify the current presentation revision or every model.
-The [approved Milestone 2 plan](https://github.com/shmercer/judgmentllm/blob/main/docs/milestone-2-execution-plan.md) records the boundaries.
-Subphase 6 adds reproducible complete-run benchmarks, focused resource checks and
-practical examples. The [qualification protocol](https://github.com/shmercer/judgmentllm/blob/main/docs/milestone-2-subphase-6-verification.md)
-identifies the external exact-source ledger that records acceptance, measured
-workloads, exclusions and remaining conditions. Tooling availability alone does
-not establish milestone acceptance.
+JudgmentLLM saves source snapshots, run manifests and execution records locally.
+The Python and command-line interfaces provide validation, planning, mock
+execution, status, recovery, explicit retries and result exports. Use RunSpec
+V3 for generative work and see the [OpenAI](docs/openai.md),
+[Anthropic](docs/anthropic.md), [Gemini Developer](docs/gemini.md) or
+[Vertex](docs/vertex.md) guide for its supported settings.
 
 JudgmentLLM provides typed, provider-independent contracts for ordinal rubric scoring and pairwise judgments. It validates category coding, prepares deterministic task groups, renders prompts, and normalizes categorical or probability results. Bundled assessment inputs and standard verification are synthetic and offline.
 
 Python 3.11+, Linux, Windows, and macOS are supported. The core uses Pydantic 2, PyYAML, Jinja2, and Typer; pandas and PyArrow are not required.
 
-For R and RStudio, start with [Install JudgmentLLM for R](docs/install-judgmentllm-for-r.md). The coordinated study builds and installer are still in preview. `rubricLLM` provides direct-scoring workflows and `pairwiseLLM` supports comparative analysis. Both use the standalone JudgmentLLM backend. See [R interoperability](docs/r-interoperability.md) for contracts and offline examples.
+For R and RStudio, use [Install JudgmentLLM for R](docs/install-judgmentllm-for-r.md)
+to install matching packages. Use `rubricLLM` for direct rubric scoring and
+`pairwiseLLM` for comparative analysis. Both use the same JudgmentLLM backend.
+See [Run storage and recovery](docs/project-run-storage.md) for opening saved
+runs with a compatible installation.
 
 ## Providers, endpoints and execution modes
 
@@ -276,14 +271,16 @@ installation helper creates clean environments and may download locked core
 dependencies. Installed import, template and preview checks run offline with
 the core package only.
 
-## Optional dependencies and later milestones
+## Optional dependencies
 
-Extras remain `openai`, `anthropic`, `google`, `together`, `ollama`, `typesafe`, `parquet`, `api`, and `all`. Use the route table above for implementation and qualification. [M5 native Batch](docs/native-batch.md) covers the offline OpenAI lifecycle, Anthropic V14 preparation and audit, and Gemini Developer V15 preparation and inspection. Other native Batch adapters, Together/Ollama live runners and M7 optional local FastAPI remain later work under the [implementation plan](docs/implementation-plan.md). The development R wrappers have route-specific offline evidence; the coordinated study release remains pending. R calls operate on runs/files or sized task groups, not one Python process per judgment.
+Install the extra for your selected provider or workflow. The available extras
+are `openai`, `anthropic`, `google`, `together`, `ollama`, `typesafe`,
+`parquet`, `api`, and `all`. The provider table lists the available modes.
+The [native Batch guide](docs/native-batch.md) explains local preparation,
+submission and recovery.
 
-The repository is [shmercer/judgmentllm](https://github.com/shmercer/judgmentllm), licensed under [MIT](https://github.com/shmercer/judgmentllm/blob/main/LICENSE), and not yet published to PyPI. The core does not implement Bradley–Terry fitting, adaptive pairing, or rubric calibration; these remain in `pairwiseLLM`.
-
-Design references: [design specification](https://github.com/shmercer/judgmentllm/blob/main/docs/design-spec.md), [decisions](https://github.com/shmercer/judgmentllm/blob/main/docs/decisions.md), [contributor instructions](https://github.com/shmercer/judgmentllm/blob/main/AGENTS.md), and [Milestone 1 verification](https://github.com/shmercer/judgmentllm/blob/main/docs/milestone-1-verification.md).
-
+JudgmentLLM is licensed under [MIT](LICENSE). The `pairwiseLLM` package
+provides Bradley–Terry fitting and adaptive pairing.
 
 Vertex ADC and separately selected authorization-key sources stay isolated from
 Gemini Developer. Historical proposals and accepted exact-scope evidence remain
@@ -297,13 +294,6 @@ interpretation. Existing native qualification does not transfer to the revised
 contract; new production requests use text until separately qualified (`native`
 and strict unknown `auto` fail before submission).
 
-
-The [study qualification specification](https://github.com/shmercer/judgmentllm/blob/main/docs/study-qualification.md)
-defines readiness for the planned ordinal rubric study. The archived
-[Issue #39 writing-study package](https://github.com/shmercer/judgmentllm/blob/main/examples/study-native/README.md)
-provides the original rubric, synthetic responses, prompt/schema commitments,
-and historical Standard/Flex qualification workflow. Eligibility and
-authorization for provider execution are separate gates.
 
 ### Native Decisions
 
@@ -332,4 +322,4 @@ R fixtures. Live evidence is scoped to the recorded route, model and cases.
 
 The current adapters require forced winners for comparative judgments.
 The supported score ranges describe adapter limits. The live outcomes above
-cover the tested cases. Public alpha requires a separate post-M5 decision.
+cover the tested cases.
