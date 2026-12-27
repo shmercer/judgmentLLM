@@ -29,6 +29,7 @@ from judgmentllm.persistence.namespace import sync_directory_path
 
 PROJECT_PROTOCOL = "private-project-storage-v1"
 PROJECT_MARKER = ".judgmentllm-project-v1"
+_PROJECT_MARKER_PREFIX = ".judgmentllm-project-"
 _LEGACY_MARKER = "authority-v1.json"
 _LEGACY_DATABASE = "registry.sqlite3"
 _RECORD_LIMIT = 32_768
@@ -345,7 +346,22 @@ def _legacy_store(project: Path) -> bool:
 
 
 def _marker_present(project: Path) -> bool:
-    return os.path.lexists(project / PROJECT_MARKER)
+    if (project / _LEGACY_DATABASE).is_dir():
+        return True
+    try:
+        return any(
+            entry.name.startswith(_PROJECT_MARKER_PREFIX) for entry in project.iterdir()
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _check_marker_version(directory: int) -> None:
+    if any(
+        name.startswith(_PROJECT_MARKER_PREFIX) and name != PROJECT_MARKER
+        for name in os.listdir(directory)
+    ):
+        raise conflicting()
 
 
 def _binding_for(
@@ -575,6 +591,7 @@ def _publish(path: Path, binding: Binding) -> Binding:
     project = Path(binding.project)
     try:
         with _project_directory(project) as directory:
+            _check_marker_version(directory)
             identity = _identity(os.fstat(directory))
             if binding.directory is not None and identity != binding.directory:
                 raise conflicting()
@@ -649,6 +666,7 @@ def confirm_catalog(
 def _verify_project_reference(project: Path, binding: Binding) -> None:
     try:
         with _directory(project) as directory:
+            _check_marker_version(directory)
             if _identity(os.fstat(directory)) != binding.directory:
                 raise conflicting()
             guard = os.stat(_LEGACY_DATABASE, dir_fd=directory, follow_symlinks=False)

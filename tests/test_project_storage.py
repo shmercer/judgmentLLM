@@ -161,3 +161,15 @@ def test_missing_nested_guard_requires_same_original_repair(project: Path) -> No
         )
         == original
     )
+
+
+@pytest.mark.parametrize("marker", ["registry.sqlite3", ".judgmentllm-project-v999"])
+def test_unbound_legacy_guard_and_unknown_marker_cannot_allocate(
+    project: Path, marker: str
+) -> None:
+    project.mkdir()
+    (project / marker).mkdir()
+    with pytest.raises(project_storage.ProjectStorageError) as error:
+        project_storage.reserve(project, "alpha")
+    assert error.value.project_code == "project_binding_conflict"
+    assert not project_storage.inventory()
