@@ -901,6 +901,12 @@ class ProjectRunCommand(TyperCommand):
         if not isinstance(run_id, str) or "store" not in ctx.params:
             return super().invoke(ctx)
         store = ctx.params["store"]
+        if (
+            store is None
+            and ctx.info_name in {"open-decisions", "read-decisions"}
+            and ctx.params.get("destination") is not None
+        ):
+            return super().invoke(ctx)
         project = Path(store) if store is not None else discover_store(None)
         try:
             reference = Path(run_id)
