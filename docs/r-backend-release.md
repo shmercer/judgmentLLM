@@ -40,6 +40,9 @@ manifest, and the pinned runtime. The R installer verifies the complete asset
 before extracting it, installs using only the supplied wheels, and registers
 the installation after the managed identity probe. A local copy of the exact
 asset follows the same path through `install_backend(bundle = ...)`.
+On POSIX, the installer creates each new generation and runs the bootstrap with
+private file permissions. It restores the R session's umask on success or
+failure.
 
 ## Build and qualify the coordinated R packages
 
@@ -88,6 +91,10 @@ public local-bundle path, installed tutorials, exact request previews and
 fresh-session reopening. Set `PACKAGE_H_BUNDLE` to the fully verified native
 asset and run the `install`, `prepare` and `reopen` phases in separate R sessions
 from the same private working directory. It sends no provider requests.
+For POSIX installer permission changes, run
+`scripts/r-release/verify-posix-install.R` once per R package under each of the
+`0002` and `0022` umasks. Use the installed R packages, the same
+`PACKAGE_H_BUNDLE` and a fresh per-user backend data location for each run.
 Repeat installation with the default connected installer for each authorized
 candidate origin. Record qualified platform and R rows before promotion.
 
