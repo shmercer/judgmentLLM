@@ -605,6 +605,7 @@ def run_command(
                     if progress_v2 or terminal_progress_enabled()
                     else None,
                 )
+        project_runs.require_public_launch(public, run_id)
         return _run_config(
             config,
             store=store,
@@ -1488,7 +1489,7 @@ def runs_init(
     """Initialize an empty local directory with the qualified managed runtime."""
 
     def operation() -> StrictModel:
-        with project_runs.private_preparation_store(store, None) as catalog:
+        with project_runs.initialization_store(store) as catalog:
             return initialize_managed_store(store=catalog)
 
     perform(operation, inspect_on_error=False)

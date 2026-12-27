@@ -115,6 +115,23 @@ def test_prepare_identity_refuses_missing_sealed_catalog(project: Path) -> None:
         assert not catalog.exists()
 
 
+def test_standalone_initializer_refuses_registered_project_addresses(project: Path) -> None:
+    project_storage.reserve(project, "alpha")
+    moved = project.with_name("moved")
+    project.rename(moved)
+
+    for store, code in (
+        (project, "project_run_selection_required"),
+        (moved, "project_moved"),
+    ):
+        reply = CliRunner().invoke(
+            app, ["runs", "init", "--store", str(store), "--json"]
+        )
+        assert reply.exit_code != 0
+        assert json.loads(reply.stdout)["data"]["project_storage"]["code"] == code
+        assert not (store / "authority.sqlite3").exists()
+
+
 def _directory_alias(alias: Path, target: Path) -> None:
     if sys.platform == "win32":
         subprocess.run(

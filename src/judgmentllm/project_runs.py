@@ -41,6 +41,7 @@ from judgmentllm.project_storage import (
     preparation_lock,
     private_binding,
     private_path,
+    require_standalone_initialization,
     reserve,
     retire_original,
     select_catalog,
@@ -361,6 +362,24 @@ def preparation_identity_store(
         return
     with _locked_preparation(reserve(project, slot)) as (location, sealed):
         yield sealed or Path(location.workspace) / "catalog", sealed is None
+
+
+@contextmanager
+def initialization_store(store: Path) -> Generator[Path]:
+    with private_preparation_store(store, None) as catalog:
+        if not private_path(catalog.absolute()):
+            require_standalone_initialization(catalog)
+        yield catalog
+
+
+def require_public_launch(store: Path, run_id: str | None) -> None:
+    """A new execution must use the public address, or explicit saved-run start."""
+    if private_path(store.resolve()) or private_path(store.absolute()):
+        with private_preparation_store(store, run_id):
+            raise ProjectStorageError(
+                "project_run_selection_required",
+                "Run from the project reference, or start or resume the saved original.",
+            )
 
 
 @contextmanager

@@ -521,6 +521,32 @@ def _reject_moved_slot(active: tuple[Path, Profile], project: Path, slot: str) -
                 )
 
 
+def require_standalone_initialization(project: Path) -> None:
+    """Refuse a standalone catalog at a surviving registered project address."""
+    if not supported():
+        return
+    project = project.resolve()
+    with _profile(create=False) as active:
+        if active is None:
+            return
+        if _registered_project(active, project):
+            raise ProjectStorageError(
+                "project_run_selection_required",
+                "Use the project reference and saved run ID to keep the original run.",
+            )
+        try:
+            identity = namespace.named_identity(project)
+        except FileNotFoundError:
+            return
+        if any(
+            binding.directory == identity for _, binding, _ in _reservations(active)
+        ):
+            raise ProjectStorageError(
+                "project_moved",
+                "This folder belongs to a saved original. Attach that original at the new location.",
+            )
+
+
 def _names(
     active: tuple[Path, Profile],
     requested: Path,

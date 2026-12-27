@@ -823,12 +823,11 @@ def register_commands(app: typer.Typer) -> None:
             from judgmentllm.lifecycle import initialize_managed_store
             from judgmentllm.persistence.authority import directory_uses_authority
 
-            if _mock_supplied(ctx):
-                return prepare_at(config, store, run)
             spec = load_run_spec(config)
             project = store if store is not None else discover_store(None, spec)
             if (
-                isinstance(spec, RunSpecV3)
+                not _mock_supplied(ctx)
+                and isinstance(spec, RunSpecV3)
                 and spec.prompt.structured_output == "native"
                 and (spec.provider, spec.endpoint)
                 in {
