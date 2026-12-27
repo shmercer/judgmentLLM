@@ -76,6 +76,7 @@ from judgmentllm.native_batch import export_batch_provenance
 from judgmentllm.native_capabilities import ExecutionCapabilitiesV1
 from judgmentllm.planning import validate_run
 from judgmentllm.prepared_preview import (
+    preview_original_batch_request,
     preview_original_live_request,
     preview_prepared_request,
 )
@@ -996,8 +997,20 @@ def runs_preview(
 
     def operation():
         status = _get_run_status(run, store=store, control_preflight=True)
+        if status.generative_run is None and expected_seal is not None:
+            return preview_original_batch_request(
+                run,
+                store=store,
+                seal=expected_seal,
+                item_id=item_id,
+                trait_id=trait_id,
+                pair_uid=pair_uid,
+            )
         if status.generative_run is None:
-            raise LifecycleError("validation", "Select a prepared generative run.")
+            raise LifecycleError(
+                "validation",
+                "Select a prepared live run or provide the original Batch seal.",
+            )
         return preview_original_live_request(
             run,
             store=store,
@@ -1353,7 +1366,7 @@ def results_provenance(
     bundle_id: Annotated[
         str | None,
         typer.Option(
-            help="Verify a saved native Batch audit in its original run store."
+            help="Verify a saved native Batch or managed live cut in its original store."
         ),
     ] = None,
     settled_audit_sha256: Annotated[
@@ -1372,7 +1385,7 @@ def results_provenance(
     ] = None,
     json_output: JsonOption = False,
 ) -> None:
-    """Publish run provenance or reopen a named native Batch audit offline."""
+    """Publish run provenance or reopen a named result cut offline."""
     if bundle_id is None and settled_audit_sha256 is None:
         perform(
             lambda: export_run_provenance(
@@ -1392,6 +1405,8 @@ def results_provenance(
                     "validation",
                     "--include-occurrences cannot be used with --bundle-id",
                 )
+            if settled_audit_sha256 is None:
+                return export_run_provenance(run, store=store, bundle_id=bundle_id)
             return export_batch_provenance(
                 run,
                 store=store,
@@ -1399,7 +1414,7 @@ def results_provenance(
                 settled_audit_sha256=settled_audit_sha256,
             )
 
-        perform(reopen, inspect_on_error=settled_audit_sha256 is None)
+        perform(reopen, inspect_on_error=False)
 
 
 @results_app.command("publish-decisions")
@@ -1435,6 +1450,9 @@ def results_publish_decisions(
             help="Publish the saved original cut or the current cumulative cut.",
         ),
     ] = None,
+    recover: Annotated[
+        bool, typer.Option(help="Recover the cut bound to the original destination.")
+    ] = False,
 ) -> None:
     """Publish a comparative V5 or settled Decisions rubric cut offline."""
     perform(
@@ -1446,6 +1464,7 @@ def results_publish_decisions(
             snapshot=snapshot,
             cut_id=cut_id,
             scope=scope,
+            recover=recover,
         )
     )
 

@@ -33,6 +33,21 @@ git -C "$source" diff --quiet HEAD --
 verify "$(managed uv_lock_sha256)" "$source/uv.lock"
 printf 'Backend source %s, tree %s\n' "$commit" "$tree"
 
+if [[ "$pin_role" == managed_study_backend_h_release ]]; then
+  # The release wheel uses its reviewed ZIP epoch, recorded by producer in the pin.
+  if ! wheel_epoch=$(jq -er --arg commit "$commit" '
+    .wheel_build_source_date_epochs[$commit]
+    | select(type == "number")
+    | select(. == floor and . >= 315532800 and . <= 4354819199)
+  ' "$pin"); then
+    printf 'Missing or invalid release wheel build epoch for producer %s\n' "$commit" >&2
+    exit 1
+  fi
+else
+  wheel_epoch=$(git -C "$source" show -s --format=%ct "$commit")
+fi
+printf 'Backend wheel build epoch: %s\n' "$wheel_epoch"
+
 mkdir "$stage/runtime" "$stage/wheelhouse" "$stage/source"
 curl --fail --silent --show-error --location --retry 2 "$runtime_url" -o "$stage/$runtime_name"
 archive_sha=$(managed runtimes.linux.archive_sha256)
@@ -41,8 +56,7 @@ tar -xzf "$stage/$runtime_name" -C "$stage/runtime"
 runtime="$stage/runtime/python/bin/python3.12"
 git -C "$source" archive "$commit" | tar -xf - -C "$stage/source"
 cd "$stage/source"
-export SOURCE_DATE_EPOCH
-SOURCE_DATE_EPOCH=$(git -C "$source" show -s --format=%ct "$commit")
+export SOURCE_DATE_EPOCH="$wheel_epoch"
 export UV_PYTHON="$runtime" UV_NO_PYTHON_DOWNLOADS=1
 
 wheel_name=$(managed wheel)
