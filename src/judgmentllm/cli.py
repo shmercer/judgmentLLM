@@ -944,7 +944,7 @@ def reserve_project(
 ) -> None:
     """Reserve private staging for a selected local project run."""
     perform(
-        lambda: project_storage.reserve(
+        lambda: project_runs.reserve_preparation(
             store,
             run,
             reference=reference,

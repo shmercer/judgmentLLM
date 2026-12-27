@@ -11,6 +11,7 @@ import shutil
 import stat
 import sys
 import uuid
+from collections import Counter
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -549,6 +550,40 @@ def _reference_path(reference: Path) -> Path:
     return reference.parent.resolve() / reference.name
 
 
+def _reservations(
+    active: tuple[Path, Profile],
+) -> Generator[tuple[Path, Binding, bool]]:
+    slots, profile = active
+    for path in _slot_paths(slots, profile):
+        if path.exists():
+            yield path, _read_binding(path, profile), True
+        else:
+            record = _read_reservation(path)
+            if record is None:
+                raise unavailable()
+            yield path, record.initial, False
+
+
+def _reference_claims(
+    active: tuple[Path, Profile], reference: Path
+) -> list[tuple[Path, Binding, bool]]:
+    return [
+        entry
+        for entry in _reservations(active)
+        if entry[1].reference is not None
+        and _same_path(Path(entry[1].reference), reference)
+    ]
+
+
+def _check_reference_claim(
+    active: tuple[Path, Profile], reference: Path | None, slot_path: Path
+) -> None:
+    if reference is not None and any(
+        path != slot_path for path, _, _ in _reference_claims(active, reference)
+    ):
+        raise conflicting()
+
+
 def reserve(
     project: Path,
     slot: str,
@@ -567,9 +602,12 @@ def reserve(
         raise unavailable()
     with _profile(create=True) as active:
         assert active is not None
+        sidecar = _reference_path(reference) if reference is not None else None
+        _check_reference_claim(
+            active, sidecar, active[0] / _slot_name(project.resolve(), slot)
+        )
         project = _names(active, project, slot, register=True)
         found = _binding_for(active, project, slot, repair=True)
-        sidecar = _reference_path(reference) if reference is not None else None
         if found is not None:
             path, binding = found
             if (
@@ -612,7 +650,7 @@ def reserve(
                 creating_directory=identity is None,
             )
             _insert_binding(path, binding)
-        if not binding.published:
+        if not binding.published and binding.seal is None:
             binding = _protect_destination(path, binding)
         return _location(path, binding)
 
@@ -669,6 +707,10 @@ def lookup(
             return None
         path, binding = found
         if verified:
+            assert active is not None
+            _check_reference_claim(
+                active, Path(binding.reference) if binding.reference else None, path
+            )
             if not binding.published or binding.retired:
                 raise unavailable()
             _verify_project_reference(project, binding)
@@ -889,6 +931,10 @@ def confirm_catalog(
         if found is None:
             raise unavailable()
         path, binding = found
+        assert active is not None
+        _check_reference_claim(
+            active, Path(binding.reference) if binding.reference else None, path
+        )
         workspace = _workspace(path, binding)
         if not catalog.is_relative_to(workspace) or binding.retired:
             raise conflicting()
@@ -974,6 +1020,10 @@ def select_catalog(project: Path, slot: str) -> tuple[Binding, Path] | None:
         path, binding = found
         if binding.seal is None or not binding.published or binding.retired:
             raise unavailable()
+        assert active is not None
+        _check_reference_claim(
+            active, Path(binding.reference) if binding.reference else None, path
+        )
         _verify_project_reference(project, binding)
         return binding, _open_catalog(binding, _workspace(path, binding))
 
@@ -1050,25 +1100,22 @@ def inventory(project: Path | None = None) -> tuple[ProjectLocation, ...]:
             if project is not None and _marker_present(project):
                 raise unavailable()
             return ()
-        slots, profile = active
+        records = list(_reservations(active))
+        references = Counter(
+            namespace.path_key(Path(binding.reference))
+            for _, binding, _ in records
+            if binding.reference is not None
+        )
         runs: list[ProjectLocation] = []
-        for path in _slot_paths(slots, profile):
-            record = _read_reservation(path) if profile.roster_identity else None
-            missing = not path.exists()
-            if missing and record is None:
-                raise unavailable()
-            if missing:
-                assert record is not None
-                binding = record.initial
-            else:
-                binding = _read_binding(path, profile)
+        for path, binding, materialized in records:
             selected = Path(binding.project)
             if project is not None and not (
                 _same_path(selected, project) or selected.is_relative_to(project)
             ):
                 continue
             row = _location(path, binding)
-            if missing:
+            if not materialized:
+                record = _read_reservation(path)
                 row = row.model_copy(
                     update={
                         "state": "unavailable"
@@ -1102,6 +1149,12 @@ def inventory(project: Path | None = None) -> tuple[ProjectLocation, ...]:
                         )
                     except OSError:
                         pass
+            if (
+                row.state != "unavailable"
+                and binding.reference is not None
+                and references[namespace.path_key(Path(binding.reference))] > 1
+            ):
+                row = row.model_copy(update={"state": "conflicting"})
             runs.append(row)
         if project is not None and _marker_present(project) and not runs:
             raise unavailable()
@@ -1158,16 +1211,12 @@ def lookup_reference(
     with _profile(create=False) as active:
         if active is None:
             return None
-        slots, profile = active
-        for path in _slot_paths(slots, profile):
-            if not path.exists():
-                continue
-            binding = _read_binding(path, profile)
-            if binding.reference is None or not _same_path(
-                Path(binding.reference), requested
-            ):
-                continue
-            if binding.retired:
+        claims = _reference_claims(active, requested)
+        if len(claims) > 1:
+            raise conflicting()
+        if claims:
+            path, binding, materialized = claims[0]
+            if binding.retired or not materialized:
                 raise unavailable()
             if not preparing:
                 if not binding.published:
@@ -1214,8 +1263,11 @@ def attach(
         if active is None:
             raise unavailable()
         slots, profile = active
-        project = _names(active, project, slot, register=True)
         sidecar = _reference_path(reference) if reference is not None else None
+        _check_reference_claim(
+            active, sidecar, slots / _slot_name(project.resolve(), slot)
+        )
+        project = _names(active, project, slot, register=True)
         if private_path(project) or (sidecar is not None and private_path(sidecar)):
             raise conflicting()
         original_path: Path | None = None

@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,30 @@ def test_reservation_does_not_require_trusted_project_ancestry(project: Path) ->
         first.original,
         second.original,
     }
+
+
+def test_pending_comparisons_share_one_sidecar_claim(project: Path) -> None:
+    reference = project.with_suffix(".live.json")
+    other = project.with_name("second")
+
+    def claim(store: Path) -> project_storage.ProjectLocation | str:
+        try:
+            return project_storage.reserve(
+                store, "pairwise", reference=reference, owner="pairwise"
+            )
+        except project_storage.ProjectStorageError as error:
+            return error.project_code
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        outcomes = list(workers.map(claim, (project, other)))
+    (original,) = [
+        row for row in outcomes if isinstance(row, project_storage.ProjectLocation)
+    ]
+    assert "project_binding_conflict" in outcomes
+    displaced = other if Path(original.project) == project else project
+    assert not displaced.exists()
+    assert project_storage.lookup_reference(reference, preparing=True) == original
+    assert claim(Path(original.project)) == original
 
 
 def test_stale_profile_never_allocates_a_new_root(project: Path) -> None:

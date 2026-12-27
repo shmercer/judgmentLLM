@@ -9,7 +9,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from judgmentllm._lifecycle_store import status_repository
 from judgmentllm.config import (
@@ -25,7 +25,7 @@ from judgmentllm.persistence._authority_io import sync_file, verified_descriptor
 from judgmentllm.persistence.authority import directory_uses_authority
 from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import bytes_digest
-from judgmentllm.persistence.models import NotFoundError
+from judgmentllm.persistence.models import NotFoundError, PersistenceError
 from judgmentllm.persistence.namespace import sync_directory_path
 from judgmentllm.project_storage import (
     PROJECT_MARKER,
@@ -275,6 +275,35 @@ def uses_project_storage(project: Path) -> bool:
     return not legacy_location(root)
 
 
+def _sealed_preparation_catalog(location: ProjectLocation) -> Path | None:
+    if location.seal is None:
+        return None
+    try:
+        _, binding, catalog = find_original(location.original)
+        if location.run_id is not None and (
+            _verified_identity(catalog, location.run_id)
+            == (location.seal, binding.catalog_generation)
+            and binding.catalog_run == location.run_id
+            and binding.seal == location.seal
+        ):
+            return catalog
+    except (OSError, PersistenceError):
+        pass
+    raise unavailable()
+
+
+def reserve_preparation(
+    project: Path,
+    slot: str,
+    *,
+    reference: Path | None,
+    owner: Literal["cli", "rubric", "pairwise"],
+) -> ProjectLocation:
+    location = reserve(project, slot, reference=reference, owner=owner)
+    _sealed_preparation_catalog(location)
+    return location
+
+
 @contextmanager
 def _stage_original(
     project: Path,
@@ -282,12 +311,19 @@ def _stage_original(
     config: Path,
     controls: object,
     expected_config_sha256: str | None,
-) -> Generator[tuple[ProjectLocation, Path, Path]]:
+) -> Generator[tuple[ProjectLocation, Path, Path, bool]]:
     location = reserve(project, slot)
     with preparation_lock(location):
+        current = lookup(project, slot)
+        if current is None or current.original != location.original:
+            raise unavailable()
+        location = current
+        sealed = _sealed_preparation_catalog(location)
         workspace = Path(location.workspace)
-        workspace.mkdir(mode=0o700, exist_ok=True)
         inputs = workspace / "sources"
+        if sealed is not None and not inputs.is_dir():
+            raise unavailable()
+        workspace.mkdir(mode=0o700, exist_ok=True)
         with TemporaryDirectory(prefix=".inputs-", dir=workspace) as scratch:
             stage = Path(scratch)
             fingerprint = _stage(config, stage, controls, expected_config_sha256)
@@ -299,7 +335,12 @@ def _stage_original(
                     "project_preparation_conflict",
                     "The saved run slot has different inputs or settings. Choose a new original run.",
                 )
-        yield location, inputs / "config.json", workspace / "catalog"
+        yield (
+            location,
+            inputs / "config.json",
+            sealed or workspace / "catalog",
+            sealed is not None,
+        )
 
 
 def prepare(
@@ -317,9 +358,12 @@ def prepare(
         location,
         staged,
         catalog,
+        sealed,
     ):
         identifier = run_id if run_id is not None else location.original
-        if directory_uses_authority(catalog):
+        if sealed:
+            seal = location.seal
+        elif directory_uses_authority(catalog):
             seal, _ = _verified_identity(catalog, identifier)
         else:
             seal = None
