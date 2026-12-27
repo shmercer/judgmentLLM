@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import stat
 import uuid
 from collections.abc import Generator
@@ -64,10 +65,12 @@ class Binding(StrictModel):
     profile: str
     slot: str
     project: str
+    owner: Literal["cli", "rubric", "pairwise"] = "cli"
     reference: str | None = None
     identifier: str
     catalog_run: str | None = None
     catalog_location: str | None = None
+    original_slot: str | None = None
     catalog_generation: str | None = None
     seal: str | None = None
     directory: tuple[int, int] | None = None
@@ -173,7 +176,11 @@ def _write(directory: int, name: str, data: bytes, *, replace: bool = False) -> 
 def _anchor() -> Path:
     # A fixed home-relative location is shared by R and CLI, independent of
     # working directory, installation, XDG overrides, and public run defaults.
-    return Path.home().resolve() / ".judgmentllm-projects"
+    hint = os.environ.get("JUDGMENTLLM_PROJECT_HOME")
+    home = Path(hint) if hint else Path.home()
+    if not home.is_absolute():
+        raise unavailable()
+    return home.resolve() / ".judgmentllm-projects"
 
 
 def _disk_root(anchor: Path) -> Path:
@@ -288,7 +295,14 @@ def _slot_name(project: Path, slot: str) -> str:
     return hashlib.sha256(os.fsencode(project) + b"\0" + slot.encode()).hexdigest()
 
 
-def _workspace(path: Path) -> Path:
+def _workspace(path: Path, binding: Binding | None = None) -> Path:
+    if binding is not None and binding.original_slot is not None:
+        original = binding.original_slot
+        if len(original) != 64 or any(
+            char not in "0123456789abcdef" for char in original
+        ):
+            raise unavailable()
+        path = path.parent / original
     return path / "workspace"
 
 
@@ -309,6 +323,15 @@ def _read_binding(path: Path, profile: Profile) -> Binding:
 def _save_binding(path: Path, value: Binding, *, replace: bool = True) -> None:
     with _directory(path) as directory:
         _write(directory, "binding.json", _bytes(value), replace=replace)
+
+
+def _insert_binding(path: Path, value: Binding) -> None:
+    pending = path.parent.parent / (".reservation-" + uuid.uuid4().hex)
+    pending.mkdir(mode=0o700)
+    _save_binding(pending, value, replace=False)
+    pending.rename(path)
+    sync_directory_path(path.parent)
+    sync_directory_path(path.parent.parent)
 
 
 def _legacy_store(project: Path) -> bool:
@@ -359,15 +382,13 @@ def _names(
     resolved = literal.resolve()
     if private_path(resolved) and literal != resolved:
         raise conflicting()
-    if literal == resolved:
-        return resolved
     slots, _ = active
     alias_name = "alias-" + _slot_name(literal, slot)
     with _directory(slots) as directory:
         try:
             alias = _read(directory, alias_name, Alias)
         except FileNotFoundError:
-            if register:
+            if register and literal != resolved:
                 _write(directory, alias_name, _bytes(Alias(project=str(resolved))))
         else:
             if alias.project != str(resolved):
@@ -380,7 +401,11 @@ def _reference_path(reference: Path) -> Path:
 
 
 def reserve(
-    project: Path, slot: str, *, reference: Path | None = None
+    project: Path,
+    slot: str,
+    *,
+    reference: Path | None = None,
+    owner: Literal["cli", "rubric", "pairwise"] = "cli",
 ) -> ProjectLocation:
     if (
         private_path(project.resolve())
@@ -395,7 +420,11 @@ def reserve(
         if found is not None:
             path, binding = found
             requested = None if reference is None else str(_reference_path(reference))
-            if binding.retired or binding.reference != requested:
+            if (
+                binding.retired
+                or binding.reference != requested
+                or binding.owner != owner
+            ):
                 raise conflicting()
         else:
             if _legacy_store(project) or (
@@ -404,18 +433,17 @@ def reserve(
                 raise conflicting()
             slots, profile = active
             path = slots / _slot_name(project, slot)
-            path.mkdir(mode=0o700)
             binding = Binding(
                 project=str(project),
                 slot=slot,
+                owner=owner,
                 reference=None
                 if reference is None
                 else str(_reference_path(reference)),
                 profile=profile.generation,
                 identifier=uuid.uuid4().hex,
             )
-            _save_binding(path, binding, replace=False)
-            sync_directory_path(slots)
+            _insert_binding(path, binding)
         return _location(path, binding)
 
 
@@ -437,7 +465,7 @@ def _location(path: Path, binding: Binding) -> ProjectLocation:
         project=binding.project,
         slot=binding.slot,
         original=binding.identifier,
-        workspace=str(_workspace(path)),
+        workspace=str(_workspace(path, binding)),
         reference=binding.reference,
         state=state,
         run_id=binding.catalog_run,
@@ -593,7 +621,7 @@ def confirm_catalog(
         if found is None:
             raise unavailable()
         path, binding = found
-        workspace = _workspace(path)
+        workspace = _workspace(path, binding)
         if not catalog.is_relative_to(workspace) or binding.retired:
             raise conflicting()
         update = {
@@ -644,6 +672,16 @@ def select_catalog(project: Path, slot: str) -> tuple[Binding, Path] | None:
         if private_path(project):
             raise conflicting()
         found = _binding_for(active, project, slot) if active is not None else None
+        if found is None and active is not None:
+            slots, profile = active
+            for candidate in slots.iterdir():
+                if candidate.name.startswith("alias-"):
+                    continue
+                row = _read_binding(candidate, profile)
+                if row.project == str(project) and row.catalog_run == slot:
+                    if found is not None:
+                        raise conflicting()
+                    found = candidate, row
         if found is None:
             if _marker_present(project) and (
                 active is None or not _registered_project(active, project)
@@ -654,12 +692,14 @@ def select_catalog(project: Path, slot: str) -> tuple[Binding, Path] | None:
         if binding.seal is None or not binding.published or binding.retired:
             raise unavailable()
         _verify_project_reference(project, binding)
-        return binding, _open_catalog(binding, _workspace(path))
+        return binding, _open_catalog(binding, _workspace(path, binding))
 
 
 @contextmanager
-def preparation_lock(location: ProjectLocation) -> Generator[Path]:
-    path = Path(location.workspace).parent
+def preparation_lock(
+    location: ProjectLocation | Path, *, shared: bool = False
+) -> Generator[Path]:
+    path = location if isinstance(location, Path) else Path(location.workspace).parent
     lock = path / "preparation.lock"
     try:
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_RDWR, 0o600)
@@ -671,8 +711,32 @@ def preparation_lock(location: ProjectLocation) -> Generator[Path]:
             output.flush()
             sync_file(output.fileno())
         sync_directory_path(path)
-    with verified_descriptor(lock) as fd, catalog_lock(fd, wait_seconds=30):
-        yield path
+    with verified_descriptor(lock) as fd:
+        if not shared:
+            with catalog_lock(fd, wait_seconds=30):
+                yield path
+            return
+        import fcntl
+        from time import monotonic, sleep
+
+        deadline = monotonic() + 30
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if monotonic() >= deadline:
+                    raise ProjectStorageError(
+                        "project_busy",
+                        "The saved run storage is busy. Try the same original shortly.",
+                        retryable=True,
+                    ) from None
+                sleep(0.01)
+            else:
+                break
+        try:
+            yield path
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def inventory(project: Path | None = None) -> tuple[ProjectLocation, ...]:
@@ -691,7 +755,7 @@ def inventory(project: Path | None = None) -> tuple[ProjectLocation, ...]:
                 binding = _read_binding(path, profile)
             except (FileNotFoundError, ValueError) as exc:
                 raise unavailable() from exc
-            if project is None or Path(binding.project) == project:
+            if project is None or Path(binding.project).is_relative_to(project):
                 runs.append(_location(path, binding))
         return tuple(runs)
 
@@ -716,3 +780,133 @@ def lookup_reference(reference: Path) -> ProjectLocation | None:
                         raise conflicting()
             return _location(path, binding)
     return None
+
+
+def find_original(identifier: str) -> tuple[ProjectLocation, Binding, Path]:
+    """Find the primary protected record by its explicit local original ID."""
+    with _profile(create=False) as active:
+        if active is None:
+            raise unavailable()
+        slots, profile = active
+        for candidate in slots.iterdir():
+            if candidate.name.startswith("alias-"):
+                continue
+            saved = _read_binding(candidate, profile)
+            if saved.identifier == identifier and saved.original_slot is None:
+                if saved.seal is None or saved.retired:
+                    raise unavailable()
+                return (
+                    _location(candidate, saved),
+                    saved,
+                    _open_catalog(saved, _workspace(candidate)),
+                )
+    raise unavailable()
+
+
+def attach(
+    original: str, project: Path, slot: str, *, expected_seal: str
+) -> ProjectLocation:
+    """Publish a new local view of one existing original."""
+    with _profile(create=False) as active:
+        if active is None:
+            raise unavailable()
+        slots, profile = active
+        project = _names(active, project, slot, register=True)
+        if private_path(project):
+            raise conflicting()
+        original_path: Path | None = None
+        original_binding: Binding | None = None
+        for candidate in slots.iterdir():
+            if candidate.name.startswith("alias-"):
+                continue
+            saved = _read_binding(candidate, profile)
+            if saved.identifier == original and saved.original_slot is None:
+                original_path, original_binding = candidate, saved
+                break
+        if (
+            original_path is None
+            or original_binding is None
+            or original_binding.retired
+        ):
+            raise unavailable()
+        if not expected_seal or original_binding.seal != expected_seal:
+            raise conflicting()
+        found = _binding_for(active, project, slot)
+        if found is None:
+            if _legacy_store(project) or (
+                _marker_present(project) and not _registered_project(active, project)
+            ):
+                raise conflicting()
+            path = slots / _slot_name(project, slot)
+            binding = original_binding.model_copy(
+                update={
+                    "project": str(project),
+                    "slot": slot,
+                    "original_slot": original_path.name,
+                    "reference": None,
+                    "directory": None,
+                    "published": False,
+                }
+            )
+            _insert_binding(path, binding)
+        else:
+            path, binding = found
+            if (
+                binding.identifier != original
+                or binding.seal != expected_seal
+                or binding.retired
+            ):
+                raise conflicting()
+        return _location(path, _publish(path, binding))
+
+
+def private_binding(path: Path) -> tuple[Path, Binding] | None:
+    selected = path.absolute()
+    prefix = _disk_root(_anchor()) / "slots"
+    if not selected.is_relative_to(prefix):
+        return None
+    relative = selected.relative_to(prefix)
+    if len(relative.parts) < 2 or relative.parts[1] != "workspace":
+        raise conflicting()
+    with _profile(create=False) as active:
+        if active is None:
+            raise unavailable()
+        slots, profile = active
+        slot_path = slots / relative.parts[0]
+        binding = _read_binding(slot_path, profile)
+        if binding.original_slot is not None or binding.retired:
+            raise unavailable()
+        return slot_path, binding
+
+
+def retire_original(identifier: str, *, expected_seal: str) -> None:
+    """Commit the protected tombstone before removing private captured files."""
+    with _profile(create=False) as active:
+        if active is None:
+            raise unavailable()
+        slots, profile = active
+        originals: list[tuple[Path, Binding]] = []
+        for candidate in slots.iterdir():
+            if candidate.name.startswith("alias-"):
+                continue
+            saved = _read_binding(candidate, profile)
+            if saved.identifier == identifier:
+                originals.append((candidate, saved))
+        owner = next(
+            (item for item in originals if item[1].original_slot is None), None
+        )
+        if owner is None or owner[1].seal != expected_seal:
+            raise unavailable()
+        for candidate, saved in originals:
+            if saved.seal != expected_seal:
+                raise unavailable()
+            _save_binding(candidate, saved.model_copy(update={"retired": True}))
+        slot, _ = owner
+        for entry in slot.iterdir():
+            if entry.name in {"binding.json", "preparation.lock"}:
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+            else:
+                shutil.rmtree(entry)
+        sync_directory_path(slot)

@@ -191,6 +191,8 @@ def _command_name(args: Sequence[str]) -> str:
             ("runs", "project-find"),
             ("runs", "project-reference"),
             ("runs", "project-publish"),
+            ("runs", "project-attach"),
+            ("runs", "project-delete"),
             ("runs", "project-list"),
             ("runs", "preview"),
             ("runs", "prepare-identity"),
@@ -888,33 +890,47 @@ def perform(
 
 
 class ProjectRunCommand(typer.core.TyperCommand):
-    """Resolve a project slot once before entering an existing run command."""
+    """Resolve and pin the original before entering an existing run command."""
 
     def invoke(self, ctx: _click.Context) -> Any:
         from judgmentllm._lifecycle_store import discover_store
-        from judgmentllm.project_runs import resolve
+        from judgmentllm.project_runs import pinned_operation
 
         run_id = ctx.params.get("run") or ctx.params.get("run_id")
         if (
-            isinstance(run_id, str)
-            and "store" in ctx.params
-            and not Path(run_id).is_absolute()
+            not isinstance(run_id, str)
+            or "store" not in ctx.params
+            or Path(run_id).is_absolute()
         ):
-            store = ctx.params["store"]
-            project = Path(store) if store is not None else discover_store(None)
-            try:
-                target = resolve(project, run_id)
-            except LifecycleError as error:
-                fail(
-                    error.category,
-                    error.message,
-                    retryable=error.retryable,
-                    project_code=getattr(error, "project_code", None),
-                )
-                return None
-            if target != project:
-                ctx.params["store"] = target
-        return super().invoke(ctx)
+            return super().invoke(ctx)
+        store = ctx.params["store"]
+        project = Path(store) if store is not None else discover_store(None)
+        try:
+            with pinned_operation(
+                project,
+                run_id,
+                sends=ctx.info_name
+                in {
+                    "start",
+                    "run",
+                    "resume",
+                    "retry",
+                    "retry-decisions",
+                    "live-retry",
+                    "submit",
+                },
+            ) as target:
+                if target != project:
+                    ctx.params["store"] = target
+                return super().invoke(ctx)
+        except LifecycleError as error:
+            fail(
+                error.category,
+                error.message,
+                retryable=error.retryable,
+                project_code=getattr(error, "project_code", None),
+            )
+            return None
 
 
 class LifecycleGroup(TyperGroup):

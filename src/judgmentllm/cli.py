@@ -48,6 +48,7 @@ from judgmentllm.lifecycle import (
     LifecycleError,
     MockExecutionOptions,
     RetrySelection,
+    RunPage,
     RunStatus,
     RunSummary,
     _get_run_status,  # pyright: ignore[reportPrivateUsage]
@@ -515,8 +516,53 @@ def run_command(
                 "validation", "--scoring-receipt requires a UUIDv4 hexadecimal run ID."
             )
             return
-    perform(
-        lambda: _run_config(
+
+    def operation() -> RunSummary:
+        from judgmentllm._lifecycle_store import discover_store
+
+        spec = load_run_spec(config)
+        public = store if store is not None else discover_store(None, spec)
+        if (
+            not scoring_receipt
+            and mock_ledger is None
+            and mock_fixture is None
+            and not mock_no_retrieval
+            and not mock_no_reconciliation
+            and project_runs.uses_project_storage(public)
+            and isinstance(spec, RunSpecV3)
+            and (spec.provider, spec.endpoint) in ORIGINAL_LIVE_ROUTES
+            and spec.execution.mode in {"live", "bulk_live"}
+            and not spec.execution.original_only
+        ):
+            prepared = project_runs.prepare(
+                public,
+                run_id,
+                config,
+                {"automatic_retry": False},
+                build=lambda source, catalog, identifier: (
+                    prepare_managed_generative_live(
+                        source, run_id=identifier, store=catalog
+                    )
+                ),
+                reopen=lambda catalog, identifier: _get_run_status(
+                    identifier, store=catalog, control_preflight=True
+                ),
+            )
+            with project_runs.pinned_operation(
+                public, prepared.run_id, sends=True
+            ) as catalog:
+                return resume_run(
+                    prepared.run_id,
+                    store=catalog,
+                    progress=progress,
+                    progress_jsonl=live_progress
+                    if terminal_progress_enabled() or progress_jsonl
+                    else None,
+                    expected_manifest_sha256=prepared.generative_run.source_manifest_sha256
+                    if prepared.generative_run is not None
+                    else None,
+                )
+        return _run_config(
             config,
             store=store,
             progress=progress,
@@ -532,9 +578,9 @@ def run_command(
             grouped_progress_only=scoring_receipt,
             run_id=run_id,
             decisions_progress=decisions_progress if progress_v2 else None,
-        ),
-        processing=True,
-    )
+        )
+
+    perform(operation, processing=True)
 
 
 @runs_app.command("resume", cls=ProjectRunCommand)
@@ -747,6 +793,37 @@ def runs_prepare(
                         identifier, store=root, control_preflight=True
                     ),
                 )
+        if project_runs.uses_project_storage(store):
+            spec = load_run_spec(config)
+            if isinstance(spec, RunSpecV4) and spec.provider != "mock":
+                if guarded or preparation_identity is not None:
+                    location = project_storage.reserve(store, run)
+                    root = Path(location.workspace) / "catalog"
+                    with project_storage.preparation_lock(location):
+                        status = prepare_at(config, root, run)
+                        project_runs.publish_sealed(store, run, root, run)
+                        return status
+
+                def build(source: Path, root: Path, identifier: str) -> RunStatus:
+                    from judgmentllm.persistence.authority import (
+                        directory_uses_authority,
+                    )
+
+                    if not directory_uses_authority(root):
+                        root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        initialize_managed_store(store=root)
+                    return prepare_at(source, root, identifier)
+
+                return project_runs.prepare(
+                    store,
+                    run,
+                    config,
+                    {},
+                    build=build,
+                    reopen=lambda root, identifier: _get_run_status(
+                        identifier, store=root, control_preflight=True
+                    ),
+                )
         return prepare_at(config, store, run)
 
     perform(operation, inspect_on_error=not guarded)
@@ -760,6 +837,10 @@ class ProjectList(StrictModel):
     runs: tuple[project_storage.ProjectLocation, ...]
 
 
+class ProjectRunPage(RunPage):
+    project_runs: tuple[project_storage.ProjectLocation, ...]
+
+
 @runs_app.command("project-reserve")
 def reserve_project(
     store: Annotated[Path, typer.Option("--store")],
@@ -769,7 +850,16 @@ def reserve_project(
 ) -> None:
     """Reserve private staging for a selected local project run."""
     perform(
-        lambda: project_storage.reserve(store, run, reference=reference),
+        lambda: project_storage.reserve(
+            store,
+            run,
+            reference=reference,
+            owner="rubric"
+            if run == "rubric"
+            else "pairwise"
+            if run == "pairwise"
+            else "cli",
+        ),
         inspect_on_error=False,
     )
 
@@ -814,6 +904,33 @@ def publish_project(
     )
 
 
+@runs_app.command("project-attach")
+def attach_project(
+    store: Annotated[Path, typer.Option("--store")],
+    run: HandoffRunOption,
+    original: Annotated[str, typer.Option("--original")],
+    json_output: JsonOption = False,
+) -> None:
+    """Attach a new reference to an explicitly selected verified local original."""
+    perform(
+        lambda: project_runs.attach_original(original, store, run),
+        inspect_on_error=False,
+    )
+
+
+@runs_app.command("project-delete")
+def delete_project(
+    original: Annotated[str, typer.Option("--original")],
+    expected_seal: Annotated[str, typer.Option("--expected-seal")],
+    json_output: JsonOption = False,
+) -> None:
+    """Explicitly delete captured private run data and keep a retirement record."""
+    perform(
+        lambda: project_runs.delete_original(original, expected_seal),
+        inspect_on_error=False,
+    )
+
+
 @runs_app.command("project-list")
 def list_project(
     store: StoreOption = None,
@@ -833,7 +950,21 @@ def runs_prepare_identity(
     json_output: JsonOption = False,
 ) -> None:
     """Issue a public identity before prepare, initializing the local store if needed."""
-    perform(lambda: grouped_decisions_preparation_identity(run, store=store))
+
+    def operation() -> StrictModel:
+        from judgmentllm.persistence.authority import directory_uses_authority
+
+        if not project_runs.uses_project_storage(store):
+            return grouped_decisions_preparation_identity(run, store=store)
+        location = project_storage.reserve(store, run)
+        catalog = Path(location.workspace) / "catalog"
+        with project_storage.preparation_lock(location):
+            if not directory_uses_authority(catalog):
+                catalog.parent.mkdir(mode=0o700, exist_ok=True)
+                initialize_managed_store(store=catalog)
+            return grouped_decisions_preparation_identity(run, store=catalog)
+
+    perform(operation)
 
 
 @runs_app.command("preparation-proof", cls=ProjectRunCommand)
@@ -1159,11 +1290,20 @@ def runs_list(
         projects = project_storage.inventory(store)
         if not projects:
             return list_runs(store=store, limit=limit, cursor=cursor)
-        if cursor is not None:
-            raise LifecycleError(
-                "validation", "Use a project run list without a legacy cursor."
-            )
-        return ProjectList(runs=projects[:limit])
+        root = store.resolve() if store is not None else None
+        project_only = (
+            root is not None and (root / project_storage.PROJECT_MARKER).exists()
+        )
+        legacy = (
+            RunPage(runs=(), next_cursor=None)
+            if project_only
+            else list_runs(store=store, limit=limit, cursor=cursor)
+        )
+        return ProjectRunPage(
+            runs=legacy.runs,
+            next_cursor=legacy.next_cursor,
+            project_runs=projects[:limit],
+        )
 
     perform(operation)
 

@@ -1,10 +1,10 @@
 # Install JudgmentLLM for R
 
-## Install the coordinated study packages
+## Install the R packages and shared backend
 
-Open the [published Package H prerelease](https://github.com/shmercer/judgmentLLM/releases/tag/package-h-study-1)
-and scroll to **Install Package H**. Follow its copyable commands in R or
-RStudio to install dependencies and both coordinated R packages. The
+Open the [published JudgmentLLM 0.1.0a3 prerelease](https://github.com/shmercer/judgmentLLM/releases/tag/package-h-study-1)
+and follow the installation commands on the release page in R or RStudio.
+They install dependencies and the matching versions of both R packages. The
 published guide covers R 4.6 binaries for Windows x64 and for Intel and
 Apple Silicon Macs on macOS 15 or later. It checks package hashes before
 installation.
@@ -32,7 +32,7 @@ asset, pass its filename as `bundle` to `install_backend()`. On Linux and
 macOS, automatic discovery verifies the bundled launch files before running
 the backend. If a previous managed installation has no launch seal, install
 the coordinated backend again. For an earlier study that needs its exact
-original backend, follow the qualified historical instructions to select it
+original backend, follow the instructions for that version to select it
 explicitly. The installer leaves earlier installations and saved runs in place.
 
 To configure a key, open `file.edit("~/.Renviron")` and add only the relevant
@@ -43,9 +43,8 @@ reachability, account authentication, and access to a model are separate.
 Routine install and setup send no provider requests. Use `details = TRUE`
 for the selected installation path and runtime evidence when troubleshooting.
 
-Use the maintained researcher tutorials to design and preview a first
-assessment. If the default run directory is unsuitable for managed work,
-supply a private location on the qualified local filesystem described below.
+Use the installed tutorials to design and preview a first assessment. Check the
+version-specific storage instructions below before preparing a run.
 
 ### Open a prepared study bundle
 
@@ -75,12 +74,17 @@ project, and follow the steps in that example.
 
 ## Try a local study
 
-Start with the package's installed offline example and invented inputs. Use a
-private folder on local ext4 with barriers (Linux), local APFS (macOS), or a
-fixed local NTFS volume (Windows) for the active run. You can keep your RStudio
-project and inputs elsewhere. Keep the original run reference and directory
-for status and continuation. Save the result receipt or reference with its
-detached export so you can open the same result in fresh R without credentials.
+Start with the installed offline example and invented inputs. With a matched
+build that supports project references, choose a writable project folder as you
+normally would. JudgmentLLM saves the assessment and execution record privately
+on the same computer and puts a reference in the project. Keep that reference
+and use the original run when checking status or continuing. Export results
+deliberately when moving or sharing an analysis.
+
+The published 0.1.0a3 combination uses a direct run store. For those versions,
+select a private run path with trusted parents on local ext4, APFS, or fixed
+NTFS, as applicable. Reopen earlier runs with their original compatible backend
+and store. [Run storage and recovery](project-run-storage.md)
 
 Open your study folder in RStudio and run these lines with that folder as the
 working directory. The scripts are included in the installed packages, including
@@ -110,7 +114,7 @@ Managed compatibility currently covers qualified native x86-64 glibc Linux
 and Apple Silicon profiles with bounded CPython and SQLite versions on
 supported local filesystems. The exact qualified fallback remains available.
 See the [runtime contract](managed-authority.md#store-and-runtime) for maintainer
-qualification and update requirements.
+runtime compatibility and update requirements.
 
 The bundle root includes [setup.R](study-handoff/setup.R), the RStudio project,
 and the two editable workflow scripts. Supply a platform/R-specific prepared

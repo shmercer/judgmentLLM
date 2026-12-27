@@ -24,12 +24,16 @@ from judgmentllm.persistence.namespace import sync_directory_path
 from judgmentllm.project_storage import (
     ProjectLocation,
     ProjectStorageError,
+    attach,
     confirm_catalog,
     conflicting,
+    find_original,
     lookup,
     preparation_lock,
+    private_binding,
     private_path,
     reserve,
+    retire_original,
     select_catalog,
     supported,
     unavailable,
@@ -209,3 +213,69 @@ def prepare(
             result = reopen(catalog, identifier)
         publish_sealed(project, slot, catalog, identifier)
         return result
+
+
+def attach_original(original: str, project: Path, slot: str) -> ProjectLocation:
+    _, binding, catalog = find_original(original)
+    if binding.catalog_run is None or binding.seal is None:
+        raise unavailable()
+    if _verified_identity(catalog, binding.catalog_run) != (
+        binding.seal,
+        binding.catalog_generation,
+    ):
+        raise unavailable()
+    return attach(original, project, slot, expected_seal=binding.seal)
+
+
+@contextmanager
+def pinned_operation(project: Path, run_id: str, *, sends: bool) -> Generator[Path]:
+    target = resolve(project, run_id)
+    registered = private_binding(target)
+    if registered is None:
+        yield target
+        return
+    slot_path, _ = registered
+    with preparation_lock(slot_path, shared=True):
+        pinned = private_binding(target)
+        if pinned is None:
+            raise unavailable()
+        _, original = pinned
+        if sends:
+            if (
+                not original.published
+                or original.catalog_run != run_id
+                or original.seal is None
+            ):
+                raise unavailable()
+            if _verified_identity(target, run_id) != (
+                original.seal,
+                original.catalog_generation,
+            ):
+                raise unavailable()
+        yield target
+
+
+def delete_original(identifier: str, expected_seal: str) -> ProjectLocation:
+    from judgmentllm.lifecycle import get_run
+
+    location, binding, catalog = find_original(identifier)
+    if binding.catalog_run is None or binding.seal != expected_seal:
+        raise unavailable()
+    with preparation_lock(location):
+        if _verified_identity(catalog, binding.catalog_run) != (
+            binding.seal,
+            binding.catalog_generation,
+        ):
+            raise unavailable()
+        status = get_run(binding.catalog_run, store=catalog)
+        if (
+            status.executor_active
+            or status.recovery_required
+            or status.unresolved_submissions
+        ):
+            raise ProjectStorageError(
+                "project_recovery_pending",
+                "Resolve this original's active or uncertain operations before deleting its evidence.",
+            )
+        retire_original(identifier, expected_seal=expected_seal)
+    return location.model_copy(update={"state": "retired"})
