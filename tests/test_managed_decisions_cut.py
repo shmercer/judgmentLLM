@@ -434,6 +434,7 @@ freeze_decisions_cut(ManagedCatalog(sys.argv[1]), sys.argv[2],
     recovered_from_binding = publish_decisions_results(
         run_id, store=catalog.root, destination=failed_destination, recover=True
     )
+    assert isinstance(recovered_from_binding, DecisionsHandoffReportV5)
     assert recovered_from_binding.coverage == earlier.coverage
     assert recovered_from_binding.result_high_water_mark == 0
     assert (

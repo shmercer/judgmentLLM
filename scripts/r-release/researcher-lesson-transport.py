@@ -25,6 +25,7 @@ def respond(request: httpx2.Request) -> httpx2.Response:
     payload = request.content.decode()
     if request.method != "POST":
         raise AssertionError(f"Unexpected synthetic request method: {request.method}")
+    body: dict[str, object]
     if request.url.path.endswith("/responses"):
         answer = {
             "scores": [

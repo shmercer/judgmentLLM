@@ -1498,11 +1498,14 @@ def preview_original_live_request(
 ) -> PreparedRequestPreviewV1:
     """Read selected original live payloads from a verified preparation."""
     from judgmentllm.config import load_run_spec
-    from judgmentllm.lifecycle import (  # pyright: ignore[reportPrivateUsage]
-        _errors,
-        _managed_live_adapter,
-        _production_context,
-        _profile,
+
+    # Reuse lifecycle error translation and adapter selection for read-only
+    # preview without going through a start or resume service.
+    from judgmentllm.lifecycle import (
+        _errors,  # pyright: ignore[reportPrivateUsage]
+        _managed_live_adapter,  # pyright: ignore[reportPrivateUsage]
+        _production_context,  # pyright: ignore[reportPrivateUsage]
+        _profile,  # pyright: ignore[reportPrivateUsage]
     )
     from judgmentllm.preparation import (
         _load_manifest,  # pyright: ignore[reportPrivateUsage]
@@ -1605,9 +1608,11 @@ def preview_original_batch_request(
 ) -> PreparedRequestPreviewV1:
     """Read the committed provider member from the original managed Batch."""
     from judgmentllm.lifecycle import _errors  # pyright: ignore[reportPrivateUsage]
-    from judgmentllm.preparation import (  # pyright: ignore[reportPrivateUsage]
-        _load_manifest,
-        _reopen_prepared_run,
+
+    # Keep the seal check and artifact reads in the same checked repository.
+    from judgmentllm.preparation import (
+        _load_manifest,  # pyright: ignore[reportPrivateUsage]
+        _reopen_prepared_run,  # pyright: ignore[reportPrivateUsage]
     )
     from judgmentllm.preparation.manifest import (
         ExecutableRunManifestV13,

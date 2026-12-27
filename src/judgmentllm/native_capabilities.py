@@ -75,7 +75,7 @@ class ExecutionCapabilitiesV1(StrictModel):
 
 def ordinary_native_output_defaults() -> dict[str, dict[str, str]]:
     """Unique mechanism defaults for the coordinated ordinary R workflow."""
-    defaults = {}
+    defaults: dict[str, dict[str, str]] = {}
     for (provider, endpoint, *_), mechanism in _ROUTES.items():
         modes = (
             ("batch_native",)
