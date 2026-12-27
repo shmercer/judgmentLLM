@@ -40,6 +40,7 @@ from judgmentllm.persistence.models import (
     SubmissionCertainty,
     SubmissionState,
 )
+from judgmentllm.persistence.namespace import native_io_path
 from judgmentllm.persistence.receipt_store import ReceiptReader
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.persistence.transport_receipts import read_transport_commitment
@@ -570,7 +571,9 @@ def _managed_bundle(
     )
     count = 0
     comparative = manifest.task_kind == "pairwise"
-    with tempfile.TemporaryDirectory(prefix=".managed-live-export-", dir=root) as temp:
+    with tempfile.TemporaryDirectory(
+        prefix=".managed-live-export-", dir=native_io_path(root)
+    ) as temp:
         working = Path(temp)
         physical, cells = working / "physical.jsonl", working / "physical.csv"
         with (

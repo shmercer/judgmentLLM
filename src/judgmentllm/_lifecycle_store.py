@@ -32,6 +32,7 @@ from judgmentllm.persistence.authority_execution import managed_executor_is_acti
 from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import IntegrityError, NotFoundError
+from judgmentllm.persistence.namespace import native_io_path
 from judgmentllm.persistence.ownership import executor_is_active
 from judgmentllm.persistence.repository import (
     ReadOnlyRepository,
@@ -447,7 +448,7 @@ def inspect_run(
     directory = repository.run_directory(run_id)
     paths: dict[str, str | None] = {
         "store": str(repository.root),
-        "run_directory": str(directory) if directory.is_dir() else None,
+        "run_directory": str(directory) if native_io_path(directory).is_dir() else None,
         "registry": None if managed else str(repository.root / "registry.sqlite3"),
         "manifest": str(directory / "manifest.json") if manifest is not None else None,
     }
@@ -458,7 +459,8 @@ def inspect_run(
             else ("results_r_csv" if view == "r" else "results_csv")
         )
         path = directory / "objects" / digest[:2] / digest
-        if path.is_symlink() or not path.is_file():
+        native = native_io_path(path)
+        if native.is_symlink() or not native.is_file():
             raise LifecycleError(
                 "execution",
                 "published export bytes are unavailable",

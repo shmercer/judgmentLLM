@@ -13,6 +13,18 @@ from functools import cache
 from pathlib import Path
 
 
+def native_io_path(path: Path) -> Path:
+    """Apply Windows' extended spelling only at the local filesystem boundary."""
+    if os.name != "nt" or not path.is_absolute():
+        return path
+    name = str(path)
+    if name.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    if name.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + name[2:])
+    return Path("\\\\?\\" + name)
+
+
 class _DarwinStatFS(ctypes.Structure):
     # __DARWIN_STRUCT_STATFS64 from <sys/mount.h>. The two 64-bit Darwin
     # architectures use this layout and expose different libc symbol names.

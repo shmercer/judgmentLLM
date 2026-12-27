@@ -20,6 +20,7 @@ from judgmentllm.persistence.models import (
     ArtifactIntegrityError,
     PersistenceError,
 )
+from judgmentllm.persistence.namespace import native_io_path as _io_path
 from judgmentllm.persistence.namespace import sync_directory_path
 from judgmentllm.storage import StorageWriteError, is_storage_full, storage_write
 
@@ -37,18 +38,6 @@ def _fsync_directory(path: Path) -> None:
                 raise
     finally:
         os.close(descriptor)
-
-
-def _io_path(path: Path) -> Path:
-    """Keep canonical artifact references separate from Win32 I/O spelling."""
-    if os.name != "nt" or not path.is_absolute():
-        return path
-    name = str(path)
-    if name.startswith(("\\\\?\\", "\\\\.\\")):
-        return path
-    if name.startswith("\\\\"):
-        return Path("\\\\?\\UNC\\" + name[2:])
-    return Path("\\\\?\\" + name)
 
 
 def _file_digest(path: Path) -> tuple[str, int]:
