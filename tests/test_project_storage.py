@@ -115,7 +115,9 @@ def test_prepare_identity_refuses_missing_sealed_catalog(project: Path) -> None:
         assert not catalog.exists()
 
 
-def test_standalone_initializer_refuses_registered_project_addresses(project: Path) -> None:
+def test_standalone_initializer_refuses_registered_project_addresses(
+    project: Path,
+) -> None:
     project_storage.reserve(project, "alpha")
     moved = project.with_name("moved")
     project.rename(moved)
