@@ -39,10 +39,22 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _io_path(path: Path) -> Path:
+    """Keep canonical artifact references separate from Win32 I/O spelling."""
+    if os.name != "nt" or not path.is_absolute():
+        return path
+    name = str(path)
+    if name.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    if name.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + name[2:])
+    return Path("\\\\?\\" + name)
+
+
 def _file_digest(path: Path) -> tuple[str, int]:
     digest = hashlib.sha256()
     length = 0
-    with path.open("rb") as stream:
+    with _io_path(path).open("rb") as stream:
         while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
             length += len(chunk)
@@ -81,9 +93,10 @@ def open_regular_file(
             name, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
         )
 
-    before = path.lstat()
+    native = _io_path(path)
+    before = native.lstat()
     check(before)
-    with open(path, "rb", opener=opener) as stream:
+    with open(native, "rb", opener=opener) as stream:
         opened = os.fstat(stream.fileno())
         check(opened)
         if opened.st_size != before.st_size or (
@@ -124,12 +137,12 @@ class StagedArtifact:
         destination = self.store._path(self.identity)  # pyright: ignore[reportPrivateUsage]
         assert destination is not None
         try:
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            _io_path(destination.parent).mkdir(parents=True, exist_ok=True)
             self.store._path(self.identity)  # pyright: ignore[reportPrivateUsage]
             self.store._sync_directory(destination.parent.parent)  # pyright: ignore[reportPrivateUsage]
             self.store._sync_directory(self.store.root)  # pyright: ignore[reportPrivateUsage]
             try:
-                os.link(self.path, destination)
+                os.link(_io_path(self.path), _io_path(destination))
             except FileExistsError:
                 self.store.verify(self.identity)
             self.store._sync_directory(destination.parent)  # pyright: ignore[reportPrivateUsage]
@@ -220,7 +233,7 @@ class ArtifactStore:
         candidate = self.root / expected
         # The leaf is a validated digest. Check its directory without depending
         # on final-name spelling while other publishers create hard links.
-        if candidate.is_symlink() or not self._contains(candidate.parent):
+        if _io_path(candidate).is_symlink() or not self._contains(candidate.parent):
             raise ArtifactIntegrityError("artifact location is outside its store")
         return candidate
 
@@ -261,7 +274,7 @@ class ArtifactStore:
             elif self.bounded_reads:
                 reader = open_regular_file(path, byte_length=identity.byte_length)
             else:
-                reader = path.open("rb")
+                reader = _io_path(path).open("rb")
             with reader as stream:
                 while chunk := stream.read(
                     min(1024 * 1024, identity.byte_length - length + 1)
@@ -293,7 +306,7 @@ class ArtifactStore:
                 "artifact bytes were intentionally not retained"
             )
         try:
-            named = path.lstat()
+            named = _io_path(path).lstat()
             if stat.S_ISREG(named.st_mode) and named.st_size != identity.byte_length:
                 raise ArtifactIntegrityError(
                     "retained artifact failed content verification"
@@ -322,7 +335,7 @@ class ArtifactStore:
                         "retained artifact changed while being read"
                     )
             if _file_generation(named) != _file_generation(
-                path.lstat()
+                _io_path(path).lstat()
             ) or not self._contains(path.parent):
                 raise ArtifactIntegrityError(
                     "retained artifact changed while being read"
@@ -449,7 +462,7 @@ class ArtifactStore:
         if path is None:
             raise ArtifactIntegrityError("expected artifact bytes must be retained")
         try:
-            path.lstat()
+            _io_path(path).lstat()
         except FileNotFoundError:
             return False
         self.verify(identity)
@@ -465,10 +478,10 @@ class ArtifactStore:
             raise ArtifactIntegrityError("manifest bytes must be retained")
         target = self.root / "manifest.json"
         try:
-            if target.is_symlink():
+            if _io_path(target).is_symlink():
                 raise ArtifactIntegrityError("fixed manifest must not be a symlink")
             try:
-                os.link(source, target)
+                os.link(_io_path(source), _io_path(target))
             except FileExistsError:
                 if _file_digest(target) != (identity.sha256, identity.byte_length):
                     raise ArtifactIntegrityError(
@@ -523,12 +536,12 @@ class ArtifactStore:
             raise ArtifactIntegrityError("reference requires retained metadata bytes")
         target = self.reference_path(relative_path)
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
+            _io_path(target.parent).mkdir(parents=True, exist_ok=True)
             target = self.reference_path(relative_path)
             if not self._require_namespace_sync:
                 self._sync_directory(target.parent.parent)
             try:
-                os.link(source, target)
+                os.link(_io_path(source), _io_path(target))
             except FileExistsError:
                 try:
                     self._verify_at(target, identity)
