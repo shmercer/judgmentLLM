@@ -1309,6 +1309,7 @@ def _compatible_package_version(producer: str, consumer: str) -> bool:
     producers = {
         "0.1.0a2": {"0.1.0a2"},
         "0.1.0a3": {"0.1.0a2", "0.1.0a3"},
+        "0.1.0a4": {"0.1.0a2", "0.1.0a3", "0.1.0a4"},
     }
     return producer in producers.get(consumer, set())
 
