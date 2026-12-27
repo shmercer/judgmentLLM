@@ -517,7 +517,7 @@ class ArtifactStore:
             raise ArtifactIntegrityError("reference location is outside its store")
         current = target
         while current != self.root:
-            if current.is_symlink():
+            if _io_path(current).is_symlink():
                 raise ArtifactIntegrityError("reference location must not be a symlink")
             current = current.parent
         return target
