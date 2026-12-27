@@ -571,7 +571,10 @@ def test_installed_rubric_schedule_reopens_exact_original_tasks(
     config = tmp_path / "scoring.json"
     config.write_text(json.dumps(data), encoding="utf-8")
     store = tmp_path / "store"
-    store.mkdir()
+    # This fixture deliberately edits legacy task rows near the end of the test.
+    # Provision that format explicitly while keeping preparation in the CLI.
+    with Repository(store):
+        pass
     destination = tmp_path / "schedule"
     destination.mkdir()
     denied = tmp_path / "denied"
