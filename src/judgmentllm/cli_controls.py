@@ -889,7 +889,7 @@ def perform(
     )
 
 
-class ProjectRunCommand(typer.core.TyperCommand):
+class ProjectRunCommand(TyperCommand):
     """Resolve and pin the original before entering an existing run command."""
 
     def invoke(self, ctx: _click.Context) -> Any:

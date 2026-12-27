@@ -140,7 +140,8 @@ def test_explicit_attachment_distinguishes_a_move_from_a_copy(project: Path) -> 
     assert attached.original == original.original
     assert attached.workspace == original.workspace
     assert attached.seal == seal
-    assert project_storage.select_catalog(moved, "alpha")[1] == root
+    selected = project_storage.select_catalog(moved, "alpha")
+    assert selected is not None and selected[1] == root
 
 
 def test_missing_nested_guard_requires_same_original_repair(project: Path) -> None:
