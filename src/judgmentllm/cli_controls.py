@@ -187,6 +187,11 @@ def _command_name(args: Sequence[str]) -> str:
             ("providers", "models"),
             ("runs", "list"),
             ("runs", "prepare"),
+            ("runs", "project-reserve"),
+            ("runs", "project-find"),
+            ("runs", "project-reference"),
+            ("runs", "project-publish"),
+            ("runs", "project-list"),
             ("runs", "preview"),
             ("runs", "prepare-identity"),
             ("runs", "preparation-proof"),
@@ -481,6 +486,7 @@ def fail(
     retryable: bool = False,
     code: int | None = None,
     storage_failure: StorageWriteError | None = None,
+    project_code: str | None = None,
 ) -> None:
     invocation = _current()
     exit_code = code if code is not None else (2 if category in _USAGE else 1)
@@ -532,6 +538,8 @@ def fail(
             # Failure to inspect an interrupted/unsealed store cannot conceal the
             # original command error or cause a second control object.
             pass
+    if project_code is not None:
+        data["project_storage"] = {"code": project_code, "version": 1}
     if storage_failure is not None:
         jobs: list[str] | None = None
         truncated = False
@@ -762,6 +770,7 @@ def perform(
             error.message,
             retryable=error.retryable,
             storage_failure=error.storage_failure,
+            project_code=getattr(error, "project_code", None),
         )
         return
     except StorageWriteError as error:
@@ -876,6 +885,36 @@ def perform(
         human=(lambda: typer.echo("\n".join(lines))) if lines else None,
         max_response_bytes=max_response_bytes,
     )
+
+
+class ProjectRunCommand(typer.core.TyperCommand):
+    """Resolve a project slot once before entering an existing run command."""
+
+    def invoke(self, ctx: _click.Context) -> Any:
+        from judgmentllm._lifecycle_store import discover_store
+        from judgmentllm.project_runs import resolve
+
+        run_id = ctx.params.get("run") or ctx.params.get("run_id")
+        if (
+            isinstance(run_id, str)
+            and "store" in ctx.params
+            and not Path(run_id).is_absolute()
+        ):
+            store = ctx.params["store"]
+            project = Path(store) if store is not None else discover_store(None)
+            try:
+                target = resolve(project, run_id)
+            except LifecycleError as error:
+                fail(
+                    error.category,
+                    error.message,
+                    retryable=error.retryable,
+                    project_code=getattr(error, "project_code", None),
+                )
+                return None
+            if target != project:
+                ctx.params["store"] = target
+        return super().invoke(ctx)
 
 
 class LifecycleGroup(TyperGroup):
