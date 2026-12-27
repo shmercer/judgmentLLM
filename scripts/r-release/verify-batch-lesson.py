@@ -23,7 +23,9 @@ def main() -> None:
     for family in (socket.AF_INET, socket.AF_INET6):
         try:
             with socket.socket(family):
-                raise AssertionError("Batch lesson requires inherited IP socket isolation")
+                raise AssertionError(
+                    "Batch lesson requires inherited IP socket isolation"
+                )
         except PermissionError:
             pass
 
@@ -36,14 +38,21 @@ def main() -> None:
     assert real_console.is_file()
     command = shlex.join(
         [
-            sys.executable, "-IB", str(SOURCE / "ci/managed-r/fixture.py"),
-            str(real_console), str(SOURCE), str(root), "batch-scheduling",
+            sys.executable,
+            "-IB",
+            str(SOURCE / "ci/managed-r/fixture.py"),
+            str(real_console),
+            str(SOURCE),
+            str(root),
+            "batch-scheduling",
         ]
     )
     console.write_text(f'#!/bin/sh\nexec {command} "$@"\n', encoding="utf-8")
     console.chmod(0o700)
     fixture = runpy.run_path(str(SOURCE / "scripts" / f"{provider}_batch_fixture.py"))
-    service: Any = fixture["Service"](root if provider == "gemini" else root / "service.sqlite")
+    service: Any = fixture["Service"](
+        root if provider == "gemini" else root / "service.sqlite"
+    )
     if provider == "gemini":
         for name, value in {
             "study_prepare": True,
@@ -59,9 +68,20 @@ def main() -> None:
         key = {"GOOGLE_API_KEY": "synthetic-gemini-developer-original"}
     else:
         service.set("initial_status", "expired")
-        service.set("scheduling_output", json.dumps({"scores": [
-            {"trait_id": "reason", "category_label": "Specific", "explanation": "Synthetic reason."}
-        ]}))
+        service.set(
+            "scheduling_output",
+            json.dumps(
+                {
+                    "scores": [
+                        {
+                            "trait_id": "reason",
+                            "category_label": "Specific",
+                            "explanation": "Synthetic reason.",
+                        }
+                    ]
+                }
+            ),
+        )
         if case == "combined":
             (root / "native-batch-retry").touch()
         else:
@@ -70,15 +90,21 @@ def main() -> None:
         key = {"OPENAI_API_KEY": "synthetic-batch-key"}
 
     env = {
-        "HOME": str(root), "TMPDIR": str(root), "PATH": os.defpath,
-        "R_LIBS": os.environ["R_LIBS"], "MANAGED_R_CONSOLE": str(console),
+        "HOME": str(root),
+        "TMPDIR": str(root),
+        "PATH": os.defpath,
+        "R_LIBS": os.environ["R_LIBS"],
+        "MANAGED_R_CONSOLE": str(console),
     }
 
     def phase(name: str, *, simulated_provider: bool = False) -> None:
         subprocess.run(
             [
-                "Rscript", "--vanilla", str(SOURCE / "scripts/r-release/verify-batch-lesson.R"),
-                case, name,
+                "Rscript",
+                "--vanilla",
+                str(SOURCE / "scripts/r-release/verify-batch-lesson.R"),
+                case,
+                name,
             ],
             cwd=root,
             env=dict(env, **key) if simulated_provider else env,
@@ -96,7 +122,9 @@ def main() -> None:
     if case.endswith("terminal"):
         phase("select-terminal")
     phase("reopen")
-    assert events() == before, "Local cut selection or reopening contacted the simulated provider"
+    assert events() == before, (
+        "Local cut selection or reopening contacted the simulated provider"
+    )
     print("PASS verified Batch lesson", case, flush=True)
 
 
