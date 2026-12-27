@@ -174,6 +174,22 @@ def store_operation(project: Path) -> Generator[Path]:
         yield catalog
 
 
+def saved_directory_run(directory: Path, store: Path | None) -> tuple[Path, str] | None:
+    if directory.parent.name != "runs":
+        return None
+    catalog = directory.parent.parent
+    original = private_binding(catalog)
+    if original is None or original[1].catalog_run is None:
+        return None
+    identifier = original[1].catalog_run
+    if store is not None and resolve(store, identifier).resolve() != catalog:
+        raise LifecycleError("validation", "run directory and store disagree")
+    with status_repository(catalog) as repository:
+        if repository.run_directory(identifier) != directory:
+            raise conflicting()
+    return catalog, identifier
+
+
 def uses_project_storage(project: Path) -> bool:
     root = project.resolve()
     if private_path(root) and project.absolute() != root:

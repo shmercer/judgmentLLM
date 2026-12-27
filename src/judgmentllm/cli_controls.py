@@ -894,9 +894,10 @@ class ProjectRunCommand(typer.core.TyperCommand):
 
     def invoke(self, ctx: _click.Context) -> Any:
         from judgmentllm._lifecycle_store import discover_store
-        from judgmentllm.project_runs import pinned_operation, private_binding, resolve
+        from judgmentllm.project_runs import pinned_operation, saved_directory_run
 
-        run_id = ctx.params.get("run") or ctx.params.get("run_id")
+        run_parameter = "run" if "run" in ctx.params else "run_id"
+        run_id = ctx.params.get(run_parameter)
         if not isinstance(run_id, str) or "store" not in ctx.params:
             return super().invoke(ctx)
         store = ctx.params["store"]
@@ -904,21 +905,12 @@ class ProjectRunCommand(typer.core.TyperCommand):
         try:
             reference = Path(run_id)
             if reference.is_absolute():
-                if reference.parent.name != "runs":
+                saved = saved_directory_run(
+                    reference, Path(store) if store is not None else None
+                )
+                if saved is None:
                     return super().invoke(ctx)
-                catalog = reference.parent.parent
-                original = private_binding(catalog)
-                if original is None or original[1].catalog_run is None:
-                    return super().invoke(ctx)
-                identifier = original[1].catalog_run
-                if (
-                    store is not None
-                    and resolve(project, identifier).resolve() != catalog
-                ):
-                    raise LifecycleError(
-                        "validation", "run directory and store disagree"
-                    )
-                project = catalog
+                project, identifier = saved
             else:
                 identifier = run_id
             with pinned_operation(
@@ -940,6 +932,7 @@ class ProjectRunCommand(typer.core.TyperCommand):
             ) as target:
                 if target != project or reference.is_absolute():
                     ctx.params["store"] = target
+                ctx.params[run_parameter] = identifier
                 return super().invoke(ctx)
         except LifecycleError as error:
             fail(
