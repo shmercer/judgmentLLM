@@ -13,8 +13,8 @@ compare <- function(...) lesson("pairwiseLLM", "researcher-comparison.R", c(...)
 select <- function(index, mode) index[index$prompt_id == "bridge" & index$mode == mode, , drop = FALSE]
 
 if (phase %in% c("direct-live", "comparison-live", "comparison-partial")) {
-  python <- Sys.getenv("PACKAGE_H_FIXTURE_PYTHON")
-  transport <- Sys.getenv("PACKAGE_H_FIXTURE_TRANSPORT")
+  python <- Sys.getenv("JUDGMENTLLM_FIXTURE_PYTHON", unset = Sys.getenv("PACKAGE_H_FIXTURE_PYTHON"))
+  transport <- Sys.getenv("JUDGMENTLLM_FIXTURE_TRANSPORT", unset = Sys.getenv("PACKAGE_H_FIXTURE_TRANSPORT"))
   stopifnot(file.exists(python), file.exists(transport))
   launcher <- file.path(getwd(), "judgmentllm")
   case <- if (phase == "comparison-partial") "partial" else "complete"

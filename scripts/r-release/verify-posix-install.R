@@ -6,7 +6,8 @@ stopifnot(.Platform$OS.type != "windows", length(args) == 2L,
 package <- args[[1L]]
 inherited_umask <- as.octmode(args[[2L]])
 stopifnot(identical(Sys.umask(), inherited_umask))
-bundle <- normalizePath(Sys.getenv("PACKAGE_H_BUNDLE"), mustWork = TRUE)
+bundle <- normalizePath(Sys.getenv("JUDGMENTLLM_BACKEND_BUNDLE", unset = Sys.getenv("PACKAGE_H_BUNDLE")),
+                        mustWork = TRUE)
 data <- tools::R_user_dir("judgmentllm", "data")
 root <- file.path(data, "installations")
 stopifnot(!dir.exists(root) || !length(list.files(root, all.files = TRUE, no.. = TRUE)))

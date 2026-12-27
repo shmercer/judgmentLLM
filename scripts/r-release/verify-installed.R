@@ -3,7 +3,8 @@
 phase <- commandArgs(TRUE)
 stopifnot(length(phase) == 1L)
 if (phase == "install") {
-  installed <- rubricLLM::install_backend(bundle = Sys.getenv("PACKAGE_H_BUNDLE"))
+  bundle <- Sys.getenv("JUDGMENTLLM_BACKEND_BUNDLE", unset = Sys.getenv("PACKAGE_H_BUNDLE"))
+  installed <- rubricLLM::install_backend(bundle = bundle)
   stopifnot(installed$status %in% c("reused", "installed"))
 } else if (phase == "windows-launch-chain") {
   stopifnot(.Platform$OS.type == "windows")
@@ -77,7 +78,8 @@ if (phase == "install") {
     batch <- pairwiseLLM::prepare_pairwise_batch(comparative, pairwise$schedule, store = "comparison-batch")
     stopifnot(batch$data$batch$accepted_jobs == 0L)
     saveRDS(batch$reference, "batch-reference-expectation.rds")
-    stopifnot(file.rename("comparison-batch/pairwise-batch.json", "interrupted-batch-reference.json"))
+    stopifnot(file.rename(file.path(batch$reference$store, "pairwise-batch.json"),
+                          "interrupted-batch-reference.json"))
   } else if (phase == "reopen") {
     choice <- readLines("choice-location.txt")
     scoring <- rubricLLM::list_scoring_runs(path = "rubric-pilot")

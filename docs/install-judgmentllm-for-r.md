@@ -2,12 +2,11 @@
 
 ## Install the R packages and shared backend
 
-Open the [published JudgmentLLM 0.1.0a3 prerelease](https://github.com/shmercer/judgmentLLM/releases/tag/package-h-study-1)
-and follow the installation commands on the release page in R or RStudio.
-They install dependencies and the matching versions of both R packages. The
-published guide covers R 4.6 binaries for Windows x64 and for Intel and
-Apple Silicon Macs on macOS 15 or later. It checks package hashes before
-installation.
+For JudgmentLLM 0.1.0a4, use rubricLLM 0.0.0.9001 and pairwiseLLM 1.6.0.9001.
+When the [JudgmentLLM 0.1.0a4 release](https://github.com/shmercer/judgmentLLM/releases/tag/v0.1.0a4)
+is available, follow its installation commands in R or RStudio. The release
+lists the supported operating systems, architectures and R versions, with
+checksums for each download.
 
 On Linux x64 with glibc, use the pinned source commands in the release.
 For another R or OS combination, use the source route only when native
@@ -81,10 +80,12 @@ on the same computer and puts a reference in the project. Keep that reference
 and use the original run when checking status or continuing. Export results
 deliberately when moving or sharing an analysis.
 
-The original JudgmentLLM 0.1.0a3 prerelease uses a direct run store. With that distribution,
-select a private run path with trusted parents on local ext4, APFS, or fixed
-NTFS, as applicable. Reopen earlier runs with their original compatible backend
-and store. [Run storage and recovery](project-run-storage.md)
+The [JudgmentLLM 0.1.0a3 release](https://github.com/shmercer/judgmentLLM/releases/tag/package-h-study-1)
+uses a direct run store. With that distribution, select a private run path with
+trusted parents on local ext4, APFS, or fixed NTFS, as applicable. Reopen
+earlier runs with their original compatible backend and store. Both R packages
+can find an installed 0.1.0a3 backend for saved runs and an installed 0.1.0a4
+backend for new runs. [Run storage and recovery](project-run-storage.md)
 
 Open your study folder in RStudio and run these lines with that folder as the
 working directory. The scripts are included in the installed packages, including

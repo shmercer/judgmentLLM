@@ -1,6 +1,8 @@
 # JudgmentLLM
 
-**Implemented: durable mock execution, OpenAI Responses/Chat Completions, Anthropic Messages, Gemini Developer and Vertex AI generative adapters, and native OpenAI Decisions, TypeSafe Jev and Gemini Decisions. Development version 0.1.0a3.**
+**JudgmentLLM 0.1.0a4** supports rubric scoring and pairwise comparisons with
+OpenAI, Anthropic, Gemini Developer, Vertex AI, TypeSafe Jev, and an offline
+mock runner. See the supported endpoints and execution modes below.
 
 JudgmentLLM saves source snapshots, run manifests and execution records locally.
 The Python and command-line interfaces provide validation, planning, mock
