@@ -346,7 +346,9 @@ def _legacy_store(project: Path) -> bool:
 
 
 def _marker_present(project: Path) -> bool:
-    if (project / _LEGACY_DATABASE).is_dir():
+    # An original legacy managed catalog also carries its historical guard.
+    # Its existing reader still verifies the catalog and its generation.
+    if (project / _LEGACY_DATABASE).is_dir() and not _legacy_store(project):
         return True
     try:
         return any(

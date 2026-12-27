@@ -173,3 +173,12 @@ def test_unbound_legacy_guard_and_unknown_marker_cannot_allocate(
         project_storage.reserve(project, "alpha")
     assert error.value.project_code == "project_binding_conflict"
     assert not project_storage.inventory()
+
+
+def test_legacy_managed_guard_does_not_mask_its_catalog(project: Path) -> None:
+    project.mkdir()
+    (project / "registry.sqlite3").mkdir()
+    (project / "authority.sqlite3").write_bytes(b"existing catalog")
+    assert project_storage.select_catalog(project, "legacy") is None
+    with pytest.raises(project_storage.ProjectStorageError):
+        project_storage.reserve(project, "legacy")
