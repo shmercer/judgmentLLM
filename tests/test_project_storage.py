@@ -182,3 +182,40 @@ def test_legacy_managed_guard_does_not_mask_its_catalog(project: Path) -> None:
     assert project_storage.select_catalog(project, "legacy") is None
     with pytest.raises(project_storage.ProjectStorageError):
         project_storage.reserve(project, "legacy")
+
+
+def test_acknowledgement_loss_recovers_the_same_published_seal(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = project_storage.reserve(project, "alpha")
+    workspace = Path(original.workspace)
+    workspace.mkdir(mode=0o700)
+    seal, generation = "a" * 64, "b" * 64
+    save_binding = project_storage._save_binding  # pyright: ignore[reportPrivateUsage]
+
+    def interrupt_after_publication(
+        path: Path, binding: project_storage.Binding, *, replace: bool = True
+    ) -> None:
+        if binding.published:
+            raise OSError("synthetic acknowledgement interruption")
+        save_binding(path, binding, replace=replace)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_storage, "_save_binding", interrupt_after_publication)
+        with pytest.raises(project_storage.ProjectStorageError):
+            project_storage.confirm_catalog(
+                project, "alpha", workspace, "alpha", seal, generation
+            )
+
+    recovery = project_storage.inventory(project)
+    assert len(recovery) == 1
+    assert recovery[0].state == "sealed"
+    assert recovery[0].seal == seal
+    with pytest.raises(project_storage.ProjectStorageError):
+        project_storage.select_catalog(project, "alpha")
+    recovered = project_storage.confirm_catalog(
+        project, "alpha", workspace, "alpha", seal, generation
+    )
+    assert recovered.original == original.original
+    assert recovered.workspace == original.workspace
+    assert recovered.state == "published"
