@@ -562,6 +562,49 @@ def run_command(
                     if prepared.generative_run is not None
                     else None,
                 )
+        if (
+            isinstance(spec, RunSpecV4)
+            and spec.provider != "mock"
+            and spec.execution.mode in {"live", "bulk_live"}
+            and mock_ledger is None
+            and mock_fixture is None
+            and not mock_no_retrieval
+            and not mock_no_reconciliation
+            and project_runs.uses_project_storage(public)
+        ):
+            if scoring_receipt and spec.task_kind != "rubric":
+                raise LifecycleError(
+                    "validation", "Scoring receipts require a rubric specification."
+                )
+            if on_mode is not None:
+                on_mode(spec.execution.mode)
+            prepared = project_runs.prepare(
+                public,
+                run_id,
+                config,
+                _decisions_project_controls(),
+                build=_build_project_decisions,
+                reopen=lambda root, identifier: _get_run_status(
+                    identifier, store=root, control_preflight=True
+                ),
+            )
+            if prepared.preparation is None:
+                raise project_storage.unavailable()
+            with project_runs.pinned_operation(
+                public, prepared.run_id, sends=True
+            ) as catalog:
+                return start_grouped_decisions(
+                    prepared.run_id,
+                    store=catalog,
+                    preparation_seal=prepared.preparation.source_manifest_sha256,
+                    progress=progress,
+                    progress_jsonl=live_progress
+                    if progress_jsonl and os.name == "posix"
+                    else None,
+                    decisions_progress=decisions_progress
+                    if progress_v2 or terminal_progress_enabled()
+                    else None,
+                )
         return _run_config(
             config,
             store=store,
@@ -693,6 +736,43 @@ def resume_command(
     perform(operation, processing=True)
 
 
+def _decisions_project_controls(
+    identity: str | None = None,
+    binding: DecisionsPreparationBindingV1 | None = None,
+) -> dict[str, object]:
+    return {
+        "preparation_identity": identity,
+        "binding": binding.model_dump(mode="json") if binding is not None else None,
+    }
+
+
+def _build_project_decisions(
+    config: Path,
+    catalog: Path,
+    identifier: str,
+    *,
+    identity: str | None = None,
+    expected: DecisionsPreparationBindingV1 | None = None,
+) -> RunStatus:
+    from judgmentllm.persistence.authority import directory_uses_authority
+    from judgmentllm.persistence.hashing import bytes_digest
+
+    if not directory_uses_authority(catalog):
+        initialize_managed_store(store=catalog)
+    staged = (
+        expected.model_copy(update={"config_sha256": bytes_digest(config.read_bytes())})
+        if expected is not None
+        else None
+    )
+    return prepare_grouped_decisions(
+        config,
+        run_id=identifier,
+        store=catalog,
+        preparation_identity=identity,
+        expected_binding=staged,
+    )
+
+
 @runs_app.command("prepare")
 def runs_prepare(
     config: ConfigOption,
@@ -796,30 +876,42 @@ def runs_prepare(
         if project_runs.uses_project_storage(store):
             spec = load_run_spec(config)
             if isinstance(spec, RunSpecV4) and spec.provider != "mock":
-                if guarded or preparation_identity is not None:
-                    location = project_storage.reserve(store, run)
-                    root = Path(location.workspace) / "catalog"
-                    with project_storage.preparation_lock(location):
-                        status = prepare_at(config, root, run)
-                        project_runs.publish_sealed(store, run, root, run)
-                        return status
-
-                def build(source: Path, root: Path, identifier: str) -> RunStatus:
-                    from judgmentllm.persistence.authority import (
-                        directory_uses_authority,
+                binding = (
+                    DecisionsPreparationBindingV1.model_validate(
+                        dict(
+                            provider=expect_provider,
+                            endpoint=expect_endpoint,
+                            config_sha256=expect_config_sha256,
+                        )
                     )
-
-                    if not directory_uses_authority(root):
-                        root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                        initialize_managed_store(store=root)
-                    return prepare_at(source, root, identifier)
-
+                    if guarded
+                    else None
+                )
+                if automatic_retry:
+                    raise LifecycleError(
+                        "usage", "Automatic retry requires generative live preparation."
+                    )
+                if binding is not None and (
+                    binding.provider != spec.provider
+                    or binding.endpoint != spec.endpoint
+                ):
+                    raise LifecycleError(
+                        "validation",
+                        "The supplied configuration does not match its preparation binding.",
+                    )
                 return project_runs.prepare(
                     store,
                     run,
                     config,
-                    {},
-                    build=build,
+                    _decisions_project_controls(preparation_identity, binding),
+                    expected_config_sha256=binding.config_sha256 if binding else None,
+                    build=lambda source, root, identifier: _build_project_decisions(
+                        source,
+                        root,
+                        identifier,
+                        identity=preparation_identity,
+                        expected=binding,
+                    ),
                     reopen=lambda root, identifier: _get_run_status(
                         identifier, store=root, control_preflight=True
                     ),
@@ -835,10 +927,12 @@ class ProjectFind(StrictModel):
 
 class ProjectList(StrictModel):
     runs: tuple[project_storage.ProjectLocation, ...]
+    next_cursor: str | None = None
 
 
 class ProjectRunPage(RunPage):
     project_runs: tuple[project_storage.ProjectLocation, ...]
+    project_inventory_unavailable: bool = False
 
 
 @runs_app.command("project-reserve")
@@ -872,7 +966,7 @@ def find_project(
 ) -> None:
     """Find local original preparation state without executing it."""
     perform(
-        lambda: ProjectFind(location=project_storage.lookup(store, run)),
+        lambda: ProjectFind(location=project_storage.lookup(store, run, verified=True)),
         inspect_on_error=False,
     )
 
@@ -880,11 +974,14 @@ def find_project(
 @runs_app.command("project-reference")
 def find_project_reference(
     reference: Annotated[Path, typer.Option("--reference")],
+    preparing: Annotated[bool, typer.Option("--preparing")] = False,
     json_output: JsonOption = False,
 ) -> None:
     """Resolve an explicitly saved project reference through the local registry."""
     perform(
-        lambda: ProjectFind(location=project_storage.lookup_reference(reference)),
+        lambda: ProjectFind(
+            location=project_storage.lookup_reference(reference, preparing=preparing)
+        ),
         inspect_on_error=False,
     )
 
@@ -909,11 +1006,12 @@ def attach_project(
     store: Annotated[Path, typer.Option("--store")],
     run: HandoffRunOption,
     original: Annotated[str, typer.Option("--original")],
+    reference: Annotated[Path | None, typer.Option("--reference")] = None,
     json_output: JsonOption = False,
 ) -> None:
     """Attach a new reference to an explicitly selected verified local original."""
     perform(
-        lambda: project_runs.attach_original(original, store, run),
+        lambda: project_runs.attach_original(original, store, run, reference),
         inspect_on_error=False,
     )
 
@@ -931,16 +1029,35 @@ def delete_project(
     )
 
 
+@runs_app.command("project-renew")
+def renew_project(
+    original: Annotated[str, typer.Option("--original")],
+    expected_seal: Annotated[str, typer.Option("--expected-seal")],
+    json_output: JsonOption = False,
+) -> None:
+    """Authorize a fresh project slot after deliberately retiring its saved original."""
+    perform(
+        lambda: project_storage.renew_retired_slot(original, expected_seal),
+        inspect_on_error=False,
+    )
+
+
 @runs_app.command("project-list")
 def list_project(
     store: StoreOption = None,
+    limit: Annotated[int, typer.Option(min=1, max=1000)] = 1000,
+    cursor: Annotated[str | None, typer.Option()] = None,
     json_output: JsonOption = False,
 ) -> None:
     """List local project run bindings, including pending preparations."""
-    perform(
-        lambda: ProjectList(runs=project_storage.inventory(store)),
-        inspect_on_error=False,
-    )
+
+    def operation() -> ProjectList:
+        rows, next_cursor = project_storage.page(
+            project_storage.inventory(store), store, limit, cursor
+        )
+        return ProjectList(runs=rows, next_cursor=next_cursor)
+
+    perform(operation, inspect_on_error=False)
 
 
 @runs_app.command("prepare-identity")
@@ -1287,22 +1404,56 @@ def runs_list(
     """List a bounded page of local runs."""
 
     def operation() -> StrictModel:
-        projects = project_storage.inventory(store)
-        if not projects:
-            return list_runs(store=store, limit=limit, cursor=cursor)
-        root = store.resolve() if store is not None else None
-        project_only = (
-            root is not None and (root / project_storage.PROJECT_MARKER).exists()
+        from judgmentllm._lifecycle_store import discover_store
+
+        root = discover_store(store)
+        project_cursor = (
+            cursor if cursor is not None and cursor.startswith("projects:") else None
         )
-        legacy = (
-            RunPage(runs=(), next_cursor=None)
-            if project_only
-            else list_runs(store=store, limit=limit, cursor=cursor)
+        legacy_cursor = cursor if project_cursor is None else None
+        inventory_unavailable = False
+        projects: tuple[project_storage.ProjectLocation, ...] = ()
+        continuation = None
+        if legacy_cursor is None:
+            try:
+                projects, continuation = project_storage.page(
+                    project_storage.inventory(store), store, limit, project_cursor
+                )
+            except project_storage.ProjectStorageError:
+                if project_cursor is not None or not project_storage.legacy_location(
+                    root
+                ):
+                    raise
+                inventory_unavailable = True
+        if continuation is not None or (
+            os.path.lexists(root / project_storage.PROJECT_MARKER)
+            or not project_storage.legacy_location(root)
+            and not (root / "registry.sqlite3").is_file()
+        ):
+            return ProjectRunPage(
+                runs=(),
+                next_cursor=continuation,
+                project_runs=projects,
+                project_inventory_unavailable=inventory_unavailable,
+            )
+        if projects and len(projects) == limit:
+            # Continue at the end of the project sequence before starting the
+            # unchanged legacy keyset traversal.
+            return ProjectRunPage(
+                runs=(),
+                next_cursor=project_storage.cursor_after(store, projects[-1]),
+                project_runs=projects,
+            )
+        legacy = list_runs(
+            store=store, limit=limit - len(projects), cursor=legacy_cursor
         )
+        if not projects and not inventory_unavailable and cursor is None:
+            return legacy
         return ProjectRunPage(
             runs=legacy.runs,
             next_cursor=legacy.next_cursor,
-            project_runs=projects[:limit],
+            project_runs=projects,
+            project_inventory_unavailable=inventory_unavailable,
         )
 
     perform(operation)
@@ -1371,13 +1522,18 @@ def runs_sync_scoring_receipts(
 
 @runs_app.command("storage")
 def runs_storage(
-    store: Annotated[Path, typer.Option(help="Original managed run store.")],
+    store: Annotated[
+        Path, typer.Option(help="Original managed run store or project folder.")
+    ],
+    run: Annotated[
+        str | None, typer.Option("--run", help="Saved run ID in a multi-run project.")
+    ] = None,
     json_output: JsonOption = False,
 ) -> None:
     """Inspect managed storage, retained content and outstanding reservations."""
 
     def inspect():
-        with project_runs.store_operation(store) as catalog:
+        with project_runs.store_operation(store, run) as catalog:
             return get_managed_storage(store=catalog)
 
     perform(inspect, inspect_on_error=False)

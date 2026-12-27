@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from judgmentllm import project_storage
+from judgmentllm.persistence import project_namespace
 
 pytestmark = pytest.mark.skipif(
     not project_storage.supported(),
@@ -21,7 +23,7 @@ pytestmark = pytest.mark.skipif(
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(project_namespace, "default_base", lambda: home)
     project = tmp_path / "shared"
     project.mkdir(mode=0o700)
     project.chmod(0o775)
@@ -35,7 +37,8 @@ def test_reservation_does_not_require_trusted_project_ancestry(project: Path) ->
     assert first == again
     assert first.original != second.original
     assert first.state == "reserved"
-    assert not project.exists()
+    assert (project / "registry.sqlite3").is_dir()
+    assert (project / "authority.lock").is_dir()
     assert not Path(first.workspace).exists()
     assert project_storage.lookup(project, "alpha") == first
     assert {row.original for row in project_storage.inventory(project)} == {
@@ -56,15 +59,29 @@ def test_stale_profile_never_allocates_a_new_root(project: Path) -> None:
     assert unrelated.exists()
 
 
+def _directory_alias(alias: Path, target: Path) -> None:
+    if sys.platform == "win32":
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(target)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        alias.symlink_to(target, target_is_directory=True)
+
+
 def test_registered_alias_cannot_retarget_a_slot(project: Path) -> None:
     alias = project.parent.parent / "alias"
-    alias.symlink_to(project.parent, target_is_directory=True)
+    _directory_alias(alias, project.parent)
     first = project_storage.reserve(alias / "run", "alpha")
     assert project_storage.lookup(project, "alpha") == first
     second_target = project.parent.parent / "other"
     second_target.mkdir()
-    alias.unlink()
-    alias.symlink_to(second_target, target_is_directory=True)
+    if sys.platform == "win32":
+        alias.rmdir()
+    else:
+        alias.unlink()
+    _directory_alias(alias, second_target)
     with pytest.raises(project_storage.ProjectStorageError) as mismatch:
         project_storage.reserve(alias / "run", "alpha")
     assert mismatch.value.project_code == "project_binding_conflict"
@@ -105,18 +122,17 @@ def test_publication_recovers_missing_locator_but_rejects_replacement(
     assert json.loads(marker.read_text())["reference"] == "other"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Standard Windows testing uses the ordinary junction case above.",
+)
 def test_publication_does_not_follow_a_reference_symlink(project: Path) -> None:
     reference = project.parent / "comparison.json"
     external = project.parent.parent / "external"
     external.write_text("unrelated")
     reference.symlink_to(external)
-    original = project_storage.reserve(project, "alpha", reference=reference)
-    root = Path(original.workspace)
-    os.mkdir(root)
     with pytest.raises(project_storage.ProjectStorageError):
-        project_storage.confirm_catalog(
-            project, "alpha", root, "alpha", "a" * 64, "b" * 64
-        )
+        project_storage.reserve(project, "alpha", reference=reference)
     assert external.read_text() == "unrelated"
 
 
@@ -172,7 +188,7 @@ def test_unbound_legacy_guard_and_unknown_marker_cannot_allocate(
     (project / marker).mkdir()
     with pytest.raises(project_storage.ProjectStorageError) as error:
         project_storage.reserve(project, "alpha")
-    assert error.value.project_code == "project_binding_conflict"
+    assert error.value.project_code == "project_authority_unavailable"
     assert not project_storage.inventory()
 
 
@@ -220,3 +236,133 @@ def test_acknowledgement_loss_recovers_the_same_published_seal(
     assert recovered.original == original.original
     assert recovered.workspace == original.workspace
     assert recovered.state == "published"
+
+
+def test_plain_folder_move_without_locators_preserves_its_original(
+    project: Path,
+) -> None:
+    original = project_storage.reserve(project, "alpha")
+    catalog = Path(original.workspace)
+    catalog.mkdir(mode=0o700)
+    project_storage.confirm_catalog(
+        project, "alpha", catalog, "alpha", "a" * 64, "b" * 64
+    )
+    moved = project.with_name("moved")
+    project.rename(moved)
+    for name in (
+        project_storage.PROJECT_MARKER,
+        "authority",
+        "registry.sqlite3",
+        "authority.lock",
+    ):
+        shutil.rmtree(moved / name)
+    with pytest.raises(project_storage.ProjectStorageError) as error:
+        project_storage.reserve(moved, "alpha")
+    assert error.value.project_code == "project_moved"
+    assert [row.original for row in project_storage.inventory()] == [original.original]
+
+
+def test_discovery_ignores_launcher_home_settings(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = project_storage.reserve(project, "alpha")
+    monkeypatch.setenv("HOME", str(project.parent / "other-home"))
+    monkeypatch.setenv(
+        "JUDGMENTLLM_PROJECT_HOME", str(project.parent / "different-home")
+    )
+    monkeypatch.setenv("LOCALAPPDATA", str(project.parent / "other-local-data"))
+    after = project_storage.reserve(project, "alpha")
+    assert after == before
+
+
+def test_missing_slot_keeps_its_occupied_reservation(project: Path) -> None:
+    original = project_storage.reserve(project, "alpha")
+    slot = Path(original.workspace).parent
+    slot.rename(slot.parents[2] / "retained-slot")
+    shutil.rmtree(project)
+    with pytest.raises(project_storage.ProjectStorageError) as error:
+        project_storage.reserve(project, "alpha")
+    assert error.value.project_code == "project_authority_unavailable"
+    assert [(row.original, row.state) for row in project_storage.inventory()] == [
+        (original.original, "unavailable")
+    ]
+
+
+def test_public_sidecar_and_explicit_recovery_have_distinct_contracts(
+    project: Path,
+) -> None:
+    reference = project.parent / "comparison.json"
+    original = project_storage.reserve(project, "alpha", reference=reference)
+    root = Path(original.workspace)
+    root.mkdir(mode=0o700)
+    seal = "a" * 64
+    project_storage.confirm_catalog(project, "alpha", root, "alpha", seal, "b" * 64)
+    reference.unlink()
+    with pytest.raises(project_storage.ProjectStorageError) as error:
+        project_storage.lookup(project, "alpha", verified=True)
+    assert error.value.project_code == "project_reference_missing"
+    rows = project_storage.inventory(project)
+    assert rows[0].run_id == "alpha" and rows[0].recovery_path == original.workspace
+    assert project_storage.find_original(original.original)[2] == root
+
+
+def test_retirement_can_finish_cleanup_and_deliberately_renew(project: Path) -> None:
+    original = project_storage.reserve(project, "alpha")
+    root = Path(original.workspace)
+    root.mkdir(mode=0o700)
+    (root / "retained.txt").write_text("invented", encoding="ascii")
+    seal = "a" * 64
+    project_storage.confirm_catalog(project, "alpha", root, "alpha", seal, "b" * 64)
+    project_storage.retire_original(original.original, expected_seal=seal)
+    project_storage.retire_original(original.original, expected_seal=seal)
+    assert not root.exists()
+    with pytest.raises(project_storage.ProjectStorageError):
+        project_storage.reserve(project, "alpha")
+    marker = next((project / project_storage.PROJECT_MARKER).iterdir())
+    marker.unlink()
+    updated = project_storage.renew_retired_slot(original.original, seal)
+    assert updated.original != original.original and updated.state == "reserved"
+    assert project_storage.renew_retired_slot(original.original, seal) == updated
+    assert project_storage.reserve(project, "alpha").original == updated.original
+
+
+def test_reattachment_publishes_the_requested_comparison_reference(
+    project: Path,
+) -> None:
+    reference = project.parent / "comparison.live.json"
+    original = project_storage.reserve(
+        project, "pairwise", reference=reference, owner="pairwise"
+    )
+    catalog = Path(original.workspace)
+    catalog.mkdir(mode=0o700)
+    seal = "a" * 64
+    project_storage.confirm_catalog(
+        project, "pairwise", catalog, "alpha", seal, "b" * 64
+    )
+    moved = project.with_name("moved")
+    project.rename(moved)
+    locator = moved.with_suffix(".live.json")
+    attached = project_storage.attach(
+        original.original,
+        moved,
+        "pairwise",
+        expected_seal=seal,
+        reference=locator,
+    )
+    assert attached.reference == str(locator)
+    assert attached.original == original.original
+    assert project_storage.lookup_reference(locator) == attached
+
+
+def test_project_pages_keep_scope_and_continue_across_slots(project: Path) -> None:
+    for name in ("alpha", "beta", "gamma"):
+        project_storage.reserve(project, name)
+    rows = project_storage.inventory(project)
+    first, token = project_storage.page(rows, project, 2, None)
+    assert [row.slot for row in first] == ["alpha", "beta"]
+    assert token is not None
+    second, end = project_storage.page(rows, project, 2, token)
+    assert [row.slot for row in second] == ["gamma"]
+    assert end is None
+    with pytest.raises(project_storage.LifecycleError, match="cursor"):
+        project_storage.page(rows, project.parent, 2, token)

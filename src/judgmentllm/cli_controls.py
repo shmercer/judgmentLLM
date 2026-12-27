@@ -188,6 +188,7 @@ def _command_name(args: Sequence[str]) -> str:
             ("runs", "list"),
             ("runs", "prepare"),
             ("runs", "project-reserve"),
+            ("runs", "project-renew"),
             ("runs", "project-find"),
             ("runs", "project-reference"),
             ("runs", "project-publish"),

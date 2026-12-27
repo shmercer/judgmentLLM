@@ -15,20 +15,32 @@ the run’s capture settings. The project reference contains no assessment
 content or credentials. It is useful on the computer where you prepared the
 run. Copying it to another computer does not copy the original.
 
-Keep the reference and reopen from the same folder during ordinary work. Use
-`rubricLLM::list_scoring_runs()` or `pairwiseLLM::list_pairwise_runs()` to find
-saved originals. In the CLI, `judgmentllm runs project-list` lists the local
-bindings, including pending publications and retired originals. For versions
-that used a direct run store, keep its original location and matching
+Keep the reference and reopen from the same folder during ordinary work.
+The selected project can have a group-writable parent. Its filesystem must
+allow the application to create and verify local reference files. Sync tools
+and shared or network volumes can change or remove references between calls.
+The original remains in verified private local storage. For earlier versions
+that used a direct run store, keep its recorded location and matching
 installation.
+
+Use `rubricLLM::list_scoring_runs()` or `pairwiseLLM::list_pairwise_runs()`
+to find originals, including ones outside the default study folder. An
+explicit `path` can select the former location of a missing project. The
+list reports the backend `run_id`, the local `saved_original` identifier,
+and a `recovery_path` when the original is available. Use that path with
+`read_scoring_run()`, `pairwise_live_status()`, `pairwise_decisions_status()`,
+or `pairwise_batch_status()`, as appropriate. In the CLI, `judgmentllm runs
+project-list --json` lists private originals and their reference states.
+Use `--limit` and the returned `next_cursor` for more pages.
 
 ## Recover the same run
 
 If the folder is read-only, out of space, or has a conflicting reference, the
 backend can report a saved preparation whose reference is still pending.
 Check the local run list before repeating preparation. A same-input repeat
-uses the same reserved original. For a moved folder, select the existing
-original in local inventory. The CLI can attach another reference to an
+uses the same reserved original when the folder is unchanged. For a moved
+folder, use the recovery path or select the original explicitly before
+attaching the moved folder. The CLI can attach another reference to an
 explicitly selected original:
 
 ```sh
@@ -47,8 +59,14 @@ operation.
 
 ## Retain and share evidence
 
-Private storage persists until deliberate deletion. Export the results and
-verification receipt you intend to share. A verified detached export can be
+Private storage persists until deliberate deletion. Normally it is below the
+operating system account's home folder on Linux and macOS, or LocalAppData
+on Windows. JudgmentLLM reports the actual location and volume through
+`runs storage --store PATH --run RUN_ID --json`. Inventories report the bytes
+retained for each available original. Capture settings control which
+assessment evidence is retained. The original keeps the material required
+for verification and recovery. Export the results and verification receipt
+you intend to share. A verified detached export can be
 opened separately and does not carry permission to continue execution. A
 project reference is not a backup. If private records disappear, retain any
 surviving reference while diagnosing the loss.
@@ -58,3 +76,7 @@ and its seal. The CLI `runs project-delete` accepts the saved local original
 identifier and expected seal. It checks for unresolved work and leaves a local
 retirement record so the location cannot accidentally recreate the old run.
 Deleting the project folder alone leaves the private evidence in place.
+To deliberately use a retired location for a new original, archive or remove
+its old reference and use `runs project-renew` with the retired original
+identifier and seal. Preparation and any provider work still require their
+usual explicit commands.

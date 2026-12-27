@@ -81,7 +81,7 @@ on the same computer and puts a reference in the project. Keep that reference
 and use the original run when checking status or continuing. Export results
 deliberately when moving or sharing an analysis.
 
-The published 0.1.0a3 combination uses a direct run store. For those versions,
+The original JudgmentLLM 0.1.0a3 prerelease uses a direct run store. With that distribution,
 select a private run path with trusted parents on local ext4, APFS, or fixed
 NTFS, as applicable. Reopen earlier runs with their original compatible backend
 and store. [Run storage and recovery](project-run-storage.md)

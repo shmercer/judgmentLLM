@@ -12,16 +12,23 @@ from tempfile import TemporaryDirectory
 from typing import TypeVar
 
 from judgmentllm._lifecycle_store import status_repository
-from judgmentllm.config import RunSpecV3, RunSpecV4, load_run_spec
+from judgmentllm.config import (
+    RunSpecV3,
+    RunSpecV4,
+    _load_run_spec,  # pyright: ignore[reportPrivateUsage]
+    parse_document,
+    read_document,
+)
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import StrictModel
-from judgmentllm.persistence._authority_io import sync_file
+from judgmentllm.persistence._authority_io import sync_file, verified_descriptor
 from judgmentllm.persistence.authority import directory_uses_authority
 from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import NotFoundError
 from judgmentllm.persistence.namespace import sync_directory_path
 from judgmentllm.project_storage import (
+    PROJECT_MARKER,
     ProjectLocation,
     ProjectStorageError,
     attach,
@@ -29,6 +36,7 @@ from judgmentllm.project_storage import (
     conflicting,
     find_original,
     inventory,
+    legacy_location,
     lookup,
     preparation_lock,
     private_binding,
@@ -65,8 +73,28 @@ def _copy_input(source: Path, target: Path) -> str:
     return digest.hexdigest()
 
 
-def _stage(config: Path, destination: Path, controls: object) -> str:
-    spec = load_run_spec(config)
+def _stage(
+    config: Path,
+    destination: Path,
+    controls: object,
+    expected_config_sha256: str | None,
+) -> str:
+    config_path = config.resolve()
+    content = config_path.read_bytes()
+    if expected_config_sha256 is not None and (
+        bytes_digest(content) != expected_config_sha256
+    ):
+        raise LifecycleError(
+            "validation",
+            "The supplied configuration does not match its preparation binding.",
+        )
+
+    def document(path: Path) -> object:
+        if path == config_path:
+            return parse_document(content.decode("utf-8"), config_path)
+        return read_document(path)
+
+    spec = _load_run_spec(config_path, document_reader=document)
     if not isinstance(spec, (RunSpecV3, RunSpecV4)):
         raise LifecycleError(
             "validation", "Private preparation requires a V3 or V4 run specification."
@@ -112,6 +140,45 @@ def _verified_identity(catalog: Path, run_id: str) -> tuple[str | None, str]:
         return row.manifest_sha256, bytes_digest(repo.original_generation)
 
 
+def _confirm_client_receipt(location: ProjectLocation, catalog: Path) -> None:
+    workspace = Path(location.workspace)
+    if location.owner == "rubric":
+        expected = (workspace / "run-handle.json",)
+    elif location.owner == "pairwise":
+        candidates = (
+            (workspace / "pairwise-batch.json",),
+            (
+                Path(str(workspace) + ".live.json"),
+                Path(str(workspace) + ".live.json.seal.json"),
+            ),
+            (Path(str(workspace) + ".decisions.json"),),
+        )
+        expected = next(
+            (paths for paths in candidates if all(p.is_file() for p in paths)), ()
+        )
+        if not expected:
+            raise ProjectStorageError(
+                "project_receipt_pending",
+                "Finish saving the original R preparation before publishing its project reference.",
+                retryable=True,
+            )
+    else:
+        return
+    try:
+        for receipt in expected:
+            with verified_descriptor(receipt) as descriptor:
+                sync_file(descriptor)
+            sync_directory_path(receipt.parent)
+    except OSError as exc:
+        raise ProjectStorageError(
+            "project_receipt_pending",
+            "The private R preparation receipt is not durable. Reopen the same saved run.",
+            retryable=True,
+        ) from exc
+    if not catalog.is_relative_to(workspace):
+        raise conflicting()
+
+
 def publish_sealed(
     project: Path, slot: str, catalog: Path, run_id: str
 ) -> ProjectLocation:
@@ -124,6 +191,7 @@ def publish_sealed(
             "project_preparation_incomplete",
             "The original preparation has no verified seal. Check the saved run before trying again.",
         )
+    _confirm_client_receipt(located, catalog)
     return confirm_catalog(project, slot, catalog, run_id, seal, generation)
 
 
@@ -131,6 +199,8 @@ def resolve(project: Path, run_id: str) -> Path:
     canonical = project.resolve()
     if private_path(canonical) and project.absolute() != canonical:
         raise conflicting()
+    if legacy_location(canonical):
+        return project
     found = select_catalog(project, run_id)
     if found is None:
         default = (
@@ -155,8 +225,12 @@ def resolve(project: Path, run_id: str) -> Path:
 
 
 @contextmanager
-def store_operation(project: Path) -> Generator[Path]:
-    if private_path(project.absolute()) or directory_uses_authority(project):
+def store_operation(project: Path, run_id: str | None = None) -> Generator[Path]:
+    if run_id is not None:
+        with pinned_operation(project, run_id, sends=False) as catalog:
+            yield catalog
+        return
+    if private_path(project.absolute()) or legacy_location(project):
         yield project
         return
     rows = [row for row in inventory(project) if row.project == str(project.resolve())]
@@ -196,11 +270,9 @@ def uses_project_storage(project: Path) -> bool:
         raise conflicting()
     if not supported() or private_path(root):
         return False
-    if os.path.lexists(root / ".judgmentllm-project-v1"):
+    if os.path.lexists(root / PROJECT_MARKER):
         return True
-    return (
-        not directory_uses_authority(root) and not (root / "registry.sqlite3").is_file()
-    )
+    return not legacy_location(root)
 
 
 @contextmanager
@@ -209,6 +281,7 @@ def _stage_original(
     slot: str,
     config: Path,
     controls: object,
+    expected_config_sha256: str | None,
 ) -> Generator[tuple[ProjectLocation, Path, Path]]:
     location = reserve(project, slot)
     with preparation_lock(location):
@@ -217,7 +290,7 @@ def _stage_original(
         inputs = workspace / "sources"
         with TemporaryDirectory(prefix=".inputs-", dir=workspace) as scratch:
             stage = Path(scratch)
-            fingerprint = _stage(config, stage, controls)
+            fingerprint = _stage(config, stage, controls, expected_config_sha256)
             if not inputs.exists():
                 stage.rename(inputs)
                 sync_directory_path(workspace)
@@ -237,9 +310,10 @@ def prepare(
     *,
     build: Callable[[Path, Path, str], _Result],
     reopen: Callable[[Path, str], _Result],
+    expected_config_sha256: str | None = None,
 ) -> _Result:
     slot = run_id if run_id is not None else _DEFAULT_SLOT
-    with _stage_original(project, slot, config, controls) as (
+    with _stage_original(project, slot, config, controls, expected_config_sha256) as (
         location,
         staged,
         catalog,
@@ -257,7 +331,9 @@ def prepare(
         return result
 
 
-def attach_original(original: str, project: Path, slot: str) -> ProjectLocation:
+def attach_original(
+    original: str, project: Path, slot: str, reference: Path | None = None
+) -> ProjectLocation:
     _, binding, catalog = find_original(original)
     if binding.catalog_run is None or binding.seal is None:
         raise unavailable()
@@ -266,7 +342,18 @@ def attach_original(original: str, project: Path, slot: str) -> ProjectLocation:
         binding.catalog_generation,
     ):
         raise unavailable()
-    return attach(original, project, slot, expected_seal=binding.seal)
+    if binding.owner != "cli":
+        if slot not in {binding.slot, binding.catalog_run}:
+            raise conflicting()
+        slot = binding.slot
+        if reference is None and binding.reference is not None:
+            for suffix in (".live.json", ".decisions.json"):
+                if binding.reference.endswith(suffix):
+                    reference = Path(str(project) + suffix)
+                    break
+    return attach(
+        original, project, slot, expected_seal=binding.seal, reference=reference
+    )
 
 
 @contextmanager
@@ -299,10 +386,13 @@ def pinned_operation(project: Path, run_id: str, *, sends: bool) -> Generator[Pa
 def delete_original(identifier: str, expected_seal: str) -> ProjectLocation:
     from judgmentllm.lifecycle import get_run
 
-    location, binding, catalog = find_original(identifier)
+    location, binding, catalog = find_original(identifier, retired=True)
     if binding.catalog_run is None or binding.seal != expected_seal:
         raise unavailable()
     with preparation_lock(location):
+        if binding.retired:
+            retire_original(identifier, expected_seal=expected_seal)
+            return location
         if _verified_identity(catalog, binding.catalog_run) != (
             binding.seal,
             binding.catalog_generation,
