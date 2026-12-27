@@ -14,6 +14,13 @@ Prepare each wheelhouse with the locked OpenAI, Anthropic, Google, and
 TypeSafe extras. Include the cache extra when the release advertises it.
 Keep the runtime and wheel license notices with the redistributed assets.
 
+For the staged Package H Apple Silicon kit, use the previously exercised
+`cpython-3.12.15+20261021-aarch64-apple-darwin-install_only_stripped.tar.gz`
+with SHA-256 `7b8d00b751db21cea87dc551a8f8165147c5fbc5251d5537d7e5497dde00a219`.
+It contains SQLite 3.53.1. Verify the loaded versions and the managed
+runtime profile on native Apple Silicon for this exact kit. The archive
+digest and a reproducible kit build establish artifact identity.
+
 ```sh
 uv build --offline --wheel --out-dir /private/study-release/wheel
 uv run --offline --no-sync python scripts/build_r_backend_release.py \
