@@ -275,21 +275,37 @@ def uses_project_storage(project: Path) -> bool:
     return not legacy_location(root)
 
 
-def _sealed_preparation_catalog(location: ProjectLocation) -> Path | None:
-    if location.seal is None:
+def _sealed_preparation_catalog(
+    original: str, run_id: str | None, seal: str | None
+) -> Path | None:
+    if seal is None:
         return None
     try:
-        _, binding, catalog = find_original(location.original)
-        if location.run_id is not None and (
-            _verified_identity(catalog, location.run_id)
-            == (location.seal, binding.catalog_generation)
-            and binding.catalog_run == location.run_id
-            and binding.seal == location.seal
+        _, binding, catalog = find_original(original)
+        if run_id is not None and (
+            binding.catalog_run == run_id
+            and binding.seal == seal
+            and _verified_identity(catalog, run_id)
+            == (seal, binding.catalog_generation)
         ):
             return catalog
     except (OSError, PersistenceError):
         pass
     raise unavailable()
+
+
+@contextmanager
+def _locked_preparation(
+    location: ProjectLocation,
+) -> Generator[tuple[ProjectLocation, Path | None]]:
+    with preparation_lock(location):
+        current = lookup(Path(location.project), location.slot)
+        if current is None or current.original != location.original:
+            raise unavailable()
+        yield (
+            current,
+            _sealed_preparation_catalog(current.original, current.run_id, current.seal),
+        )
 
 
 def reserve_preparation(
@@ -299,9 +315,52 @@ def reserve_preparation(
     reference: Path | None,
     owner: Literal["cli", "rubric", "pairwise"],
 ) -> ProjectLocation:
-    location = reserve(project, slot, reference=reference, owner=owner)
-    _sealed_preparation_catalog(location)
-    return location
+    with _locked_preparation(
+        reserve(project, slot, reference=reference, owner=owner)
+    ) as (location, _):
+        return location
+
+
+@contextmanager
+def private_preparation_store(store: Path, run_id: str | None) -> Generator[Path]:
+    """Guard an already reserved private address used by the R clients."""
+    resolved = store.resolve()
+    if resolved != store.absolute() and (
+        private_path(resolved) or private_path(store.absolute())
+    ):
+        raise conflicting()
+    registered = private_binding(store)
+    if registered is None:
+        yield store
+        return
+    slot, original = registered
+    with preparation_lock(slot):
+        current = private_binding(store)
+        if current is None or current[1].identifier != original.identifier:
+            raise unavailable()
+        binding = current[1]
+        catalog = _sealed_preparation_catalog(
+            binding.identifier, binding.catalog_run, binding.seal
+        )
+        if catalog is not None and (
+            catalog != store.absolute()
+            or (run_id is not None and run_id != binding.catalog_run)
+        ):
+            raise conflicting()
+        yield store
+
+
+@contextmanager
+def preparation_identity_store(
+    project: Path, slot: str
+) -> Generator[tuple[Path, bool]]:
+    """Select the original catalog before issuing a pre-prepare identity."""
+    if not uses_project_storage(project):
+        with private_preparation_store(project, slot) as store:
+            yield store, False
+        return
+    with _locked_preparation(reserve(project, slot)) as (location, sealed):
+        yield sealed or Path(location.workspace) / "catalog", sealed is None
 
 
 @contextmanager
@@ -312,13 +371,7 @@ def _stage_original(
     controls: object,
     expected_config_sha256: str | None,
 ) -> Generator[tuple[ProjectLocation, Path, Path, bool]]:
-    location = reserve(project, slot)
-    with preparation_lock(location):
-        current = lookup(project, slot)
-        if current is None or current.original != location.original:
-            raise unavailable()
-        location = current
-        sealed = _sealed_preparation_catalog(location)
+    with _locked_preparation(reserve(project, slot)) as (location, sealed):
         workspace = Path(location.workspace)
         inputs = workspace / "sources"
         if sealed is not None and not inputs.is_dir():

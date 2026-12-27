@@ -50,6 +50,9 @@ judgmentllm runs project-attach --store /path/to/new-view --run original-run-id 
 Use the actual run ID and local original identifier from the run list.
 This only publishes a locator. An unavailable private original cannot be
 reconstructed from its project reference.
+If a sealed original is unavailable, repeating preparation or requesting a
+preparation identity leaves its private location untouched. Use the saved
+original once its catalog is available.
 
 Starting, submitting, advancing unsent jobs, or retrying may send data and incur
 charges. Reading status, reopening locally, or recovering results from an

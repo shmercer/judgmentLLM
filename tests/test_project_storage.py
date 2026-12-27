@@ -10,8 +10,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 from judgmentllm import project_storage
+from judgmentllm.cli import app
 from judgmentllm.persistence import project_namespace
 
 pytestmark = pytest.mark.skipif(
@@ -82,6 +84,35 @@ def test_stale_profile_never_allocates_a_new_root(project: Path) -> None:
     assert failure.value.project_code == "project_authority_unavailable"
     assert not profile.exists()
     assert unrelated.exists()
+
+
+def test_prepare_identity_refuses_missing_sealed_catalog(project: Path) -> None:
+    original = project_storage.reserve(project, "alpha")
+    catalog = Path(original.workspace) / "catalog"
+    catalog.mkdir(mode=0o700, parents=True)
+    project_storage.confirm_catalog(
+        project, "alpha", catalog, "alpha", "a" * 64, "b" * 64
+    )
+    catalog.rmdir()
+
+    for store in (project, catalog):
+        reply = CliRunner().invoke(
+            app,
+            [
+                "runs",
+                "prepare-identity",
+                "--run",
+                "alpha",
+                "--store",
+                str(store),
+                "--json",
+            ],
+        )
+        assert reply.exit_code != 0
+        assert json.loads(reply.stdout)["data"]["project_storage"]["code"] == (
+            "project_authority_unavailable"
+        )
+        assert not catalog.exists()
 
 
 def _directory_alias(alias: Path, target: Path) -> None:

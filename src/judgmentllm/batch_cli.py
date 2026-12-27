@@ -862,7 +862,8 @@ def register_commands(app: typer.Typer) -> None:
                         identifier, store=catalog
                     ),
                 )
-            return prepare_at(config, store, run)
+            with project_runs.private_preparation_store(project, run):
+                return prepare_at(config, store, run)
 
         perform(operation)
 

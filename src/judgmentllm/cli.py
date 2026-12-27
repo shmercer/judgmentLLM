@@ -916,7 +916,8 @@ def runs_prepare(
                         identifier, store=root, control_preflight=True
                     ),
                 )
-        return prepare_at(config, store, run)
+        with project_runs.private_preparation_store(store, run) as catalog:
+            return prepare_at(config, catalog, run)
 
     perform(operation, inspect_on_error=not guarded)
 
@@ -1071,12 +1072,8 @@ def runs_prepare_identity(
     def operation() -> StrictModel:
         from judgmentllm.persistence.authority import directory_uses_authority
 
-        if not project_runs.uses_project_storage(store):
-            return grouped_decisions_preparation_identity(run, store=store)
-        location = project_storage.reserve(store, run)
-        catalog = Path(location.workspace) / "catalog"
-        with project_storage.preparation_lock(location):
-            if not directory_uses_authority(catalog):
+        with project_runs.preparation_identity_store(store, run) as (catalog, fresh):
+            if fresh and not directory_uses_authority(catalog):
                 catalog.parent.mkdir(mode=0o700, exist_ok=True)
                 initialize_managed_store(store=catalog)
             return grouped_decisions_preparation_identity(run, store=catalog)
@@ -1489,7 +1486,12 @@ def runs_init(
     json_output: JsonOption = False,
 ) -> None:
     """Initialize an empty local directory with the qualified managed runtime."""
-    perform(lambda: initialize_managed_store(store=store), inspect_on_error=False)
+
+    def operation() -> StrictModel:
+        with project_runs.private_preparation_store(store, None) as catalog:
+            return initialize_managed_store(store=catalog)
+
+    perform(operation, inspect_on_error=False)
 
 
 @runs_app.command("preparation-manifest", cls=ProjectRunCommand)
