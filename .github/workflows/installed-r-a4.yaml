@@ -1,0 +1,134 @@
+name: JudgmentLLM 0.1.0a4 installed R acceptance
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    name: Match exact a4 acceptance refs
+    if: >-
+      ${{ github.repository == 'shmercer/judgmentLLM' &&
+        ((github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == 'shmercer/judgmentLLM' &&
+          github.event.pull_request.head.ref == 'codex/project-storage-native' &&
+          github.event.pull_request.base.ref == 'main' &&
+          !github.event.pull_request.draft) ||
+         (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      eligible: ${{ steps.refs.outputs.eligible }}
+    steps:
+      - name: Check exact repository and branch spelling
+        id: refs
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_REF: ${{ github.ref }}
+          PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          PR_BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          PR_DRAFT: ${{ github.event.pull_request.draft && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          shopt -u nocasematch
+          eligible=false
+          if [[ "$REPOSITORY" == 'shmercer/judgmentLLM' ]]; then
+            if [[ "$EVENT_NAME" == pull_request &&
+                  "$PR_HEAD_REPOSITORY" == 'shmercer/judgmentLLM' &&
+                  "$PR_HEAD_BRANCH" == 'codex/project-storage-native' &&
+                  "$PR_BASE_BRANCH" == main &&
+                  "$PR_DRAFT" == false ]]; then
+              eligible=true
+            elif [[ "$EVENT_NAME" == workflow_dispatch && "$EVENT_REF" == refs/heads/main ]]; then
+              eligible=true
+            fi
+          fi
+          printf 'eligible=%s\n' "$eligible" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: scope
+    name: Linux installed R with JudgmentLLM 0.1.0a4
+    if: >-
+      ${{ needs.scope.outputs.eligible == 'true' &&
+        github.repository == 'shmercer/judgmentLLM' &&
+        ((github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == 'shmercer/judgmentLLM' &&
+          github.event.pull_request.head.ref == 'codex/project-storage-native' &&
+          github.event.pull_request.base.ref == 'main' &&
+          !github.event.pull_request.draft) ||
+         (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: workflow
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: shmercer/JudgmentLLM
+          ref: bab249445c594a9909366b3603e034bad53691d2
+          path: producer
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: shmercer/rubricLLM
+          ref: 700baf2cad27bd1dbd677ba874a3598d2637abaf
+          path: rubricllm
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: shmercer/pairwiseLLM
+          ref: 452d8521726dcaa7c59f3860e25404c92c6c5820
+          path: pairwisellm
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          version: '0.13.6'
+          enable-cache: false
+      - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05
+        with:
+          r-version: '4.6.2'
+          use-public-rspm: false
+          cran: https://packagemanager.posit.co/cran/__linux__/noble/2026-12-20
+      - uses: r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05
+        with:
+          working-directory: rubricllm
+          dependencies: 'c("Depends", "Imports", "LinkingTo")'
+          pak-version: repo
+          cache: false
+          install-pandoc: false
+          install-quarto: false
+      - uses: r-lib/actions/setup-r-dependencies@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05
+        with:
+          working-directory: pairwisellm
+          dependencies: 'c("Depends", "Imports", "LinkingTo")'
+          pak-version: repo
+          cache: false
+          install-pandoc: false
+          install-quarto: false
+      - name: Verify the exact backend and run both installed R walkthroughs
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash workflow/ci/managed-r/check-installed-a4.sh \
+            producer rubricllm pairwisellm 2>&1 | tee "$RUNNER_TEMP/installed-r-a4.log"
+      - name: Retain verification log and installed identity
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: judgmentllm-a4-installed-r
+          path: |
+            ${{ runner.temp }}/installed-r-a4.log
+            ${{ runner.temp }}/installed-r-a4-identity.json
+          retention-days: 30
+          if-no-files-found: warn
