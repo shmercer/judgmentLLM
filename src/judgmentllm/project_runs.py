@@ -28,6 +28,7 @@ from judgmentllm.project_storage import (
     confirm_catalog,
     conflicting,
     find_original,
+    inventory,
     lookup,
     preparation_lock,
     private_binding,
@@ -128,6 +129,8 @@ def publish_sealed(
 
 def resolve(project: Path, run_id: str) -> Path:
     canonical = project.resolve()
+    if private_path(canonical) and project.absolute() != canonical:
+        raise conflicting()
     found = select_catalog(project, run_id)
     if found is None:
         default = (
@@ -151,13 +154,36 @@ def resolve(project: Path, run_id: str) -> Path:
     return catalog
 
 
+@contextmanager
+def store_operation(project: Path) -> Generator[Path]:
+    if private_path(project.absolute()) or directory_uses_authority(project):
+        yield project
+        return
+    rows = [row for row in inventory(project) if row.project == str(project.resolve())]
+    if not rows:
+        if (project / ".judgmentllm-project-v1").exists():
+            raise unavailable()
+        yield project
+        return
+    if len(rows) != 1 or rows[0].run_id is None:
+        raise ProjectStorageError(
+            "project_run_selection_required",
+            "This project contains multiple or unsealed runs. Use the local saved-run list to select an original.",
+        )
+    with pinned_operation(project, rows[0].run_id, sends=False) as catalog:
+        yield catalog
+
+
 def uses_project_storage(project: Path) -> bool:
     root = project.resolve()
+    if private_path(root) and project.absolute() != root:
+        raise conflicting()
+    if not supported() or private_path(root):
+        return False
+    if os.path.lexists(root / ".judgmentllm-project-v1"):
+        return True
     return (
-        supported()
-        and not private_path(root)
-        and not directory_uses_authority(root)
-        and (not (root / "registry.sqlite3").is_file())
+        not directory_uses_authority(root) and not (root / "registry.sqlite3").is_file()
     )
 
 
@@ -240,14 +266,13 @@ def pinned_operation(project: Path, run_id: str, *, sends: bool) -> Generator[Pa
         if pinned is None:
             raise unavailable()
         _, original = pinned
-        if sends:
-            if (
-                not original.published
-                or original.catalog_run != run_id
-                or original.seal is None
-            ):
-                raise unavailable()
-            if _verified_identity(target, run_id) != (
+        if sends and not original.published:
+            raise unavailable()
+        if original.seal is not None:
+            _, _, catalog = find_original(original.identifier)
+            if target.resolve() != catalog or original.catalog_run != run_id:
+                raise conflicting()
+            if _verified_identity(catalog, run_id) != (
                 original.seal,
                 original.catalog_generation,
             ):

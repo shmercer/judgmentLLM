@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -117,3 +118,46 @@ def test_publication_does_not_follow_a_reference_symlink(project: Path) -> None:
             project, "alpha", root, "alpha", "a" * 64, "b" * 64
         )
     assert external.read_text() == "unrelated"
+
+
+def test_explicit_attachment_distinguishes_a_move_from_a_copy(project: Path) -> None:
+    original = project_storage.reserve(project, "alpha")
+    root = Path(original.workspace)
+    root.mkdir(mode=0o700)
+    seal = "a" * 64
+    project_storage.confirm_catalog(project, "alpha", root, "alpha", seal, "b" * 64)
+    copied = project.with_name("copied")
+    shutil.copytree(project, copied)
+    with pytest.raises(project_storage.ProjectStorageError):
+        project_storage.attach(original.original, copied, "alpha", expected_seal=seal)
+    moved = project.with_name("moved")
+    project.rename(moved)
+    with pytest.raises(project_storage.ProjectStorageError):
+        project_storage.select_catalog(moved, "alpha")
+    attached = project_storage.attach(
+        original.original, moved, "alpha", expected_seal=seal
+    )
+    assert attached.original == original.original
+    assert attached.workspace == original.workspace
+    assert attached.seal == seal
+    assert project_storage.select_catalog(moved, "alpha")[1] == root
+
+
+def test_missing_nested_guard_requires_same_original_repair(project: Path) -> None:
+    original = project_storage.reserve(project, "alpha")
+    root = Path(original.workspace)
+    root.mkdir(mode=0o700)
+    seal, generation = "a" * 64, "b" * 64
+    original = project_storage.confirm_catalog(
+        project, "alpha", root, "alpha", seal, generation
+    )
+    (project / "authority" / "registry.sqlite3").rmdir()
+    with pytest.raises(project_storage.ProjectStorageError) as error:
+        project_storage.select_catalog(project, "alpha")
+    assert error.value.project_code == "project_reference_missing"
+    assert (
+        project_storage.confirm_catalog(
+            project, "alpha", root, "alpha", seal, generation
+        )
+        == original
+    )

@@ -6,6 +6,7 @@ import hashlib
 import os
 import shutil
 import stat
+import sys
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -96,9 +97,11 @@ class ProjectLocation(StrictModel):
 
 
 def supported() -> bool:
-    # Publication requires anchored native namespace operations. Windows keeps
-    # its existing direct-store layout until a native publisher is qualified.
-    return os.name == "posix" and {os.open, os.link, os.mkdir} <= os.supports_dir_fd
+    # Enable the new publisher on Linux. Other platforms retain their existing
+    # direct-store layout until native project publication is qualified.
+    return (
+        sys.platform == "linux" and {os.open, os.link, os.mkdir} <= os.supports_dir_fd
+    )
 
 
 def unavailable() -> ProjectStorageError:
@@ -448,19 +451,20 @@ def reserve(
 
 
 def _location(path: Path, binding: Binding) -> ProjectLocation:
-    state: Literal[
-        "reserved", "sealed", "published", "missing_reference", "retired"
-    ] = (
-        "retired"
-        if binding.retired
-        else "reserved"
-        if binding.seal is None
-        else "sealed"
-        if not binding.published
-        else "published"
-        if _marker_present(Path(binding.project))
-        else "missing_reference"
-    )
+    state: Literal["reserved", "sealed", "published", "missing_reference", "retired"]
+    if binding.retired:
+        state = "retired"
+    elif binding.seal is None:
+        state = "reserved"
+    elif not binding.published:
+        state = "sealed"
+    else:
+        project = Path(binding.project)
+        marker = project / PROJECT_MARKER / _slot_name(project, binding.slot)
+        state = "published" if os.path.lexists(marker) else "missing_reference"
+        if binding.reference is not None and not os.path.lexists(binding.reference):
+            state = "missing_reference"
+
     return ProjectLocation(
         project=binding.project,
         slot=binding.slot,
@@ -486,8 +490,12 @@ def lookup(project: Path, slot: str) -> ProjectLocation | None:
                 raise unavailable()
             return None
         path, binding = found
-        if binding.published and _marker_present(project):
-            _verify_project_reference(project, binding)
+        if binding.published:
+            try:
+                _verify_project_reference(project, binding)
+            except ProjectStorageError as error:
+                if error.project_code != "project_reference_missing":
+                    raise
         return _location(path, binding)
 
 
@@ -646,6 +654,19 @@ def _verify_project_reference(project: Path, binding: Binding) -> None:
             guard = os.stat(_LEGACY_DATABASE, dir_fd=directory, follow_symlinks=False)
             if not stat.S_ISDIR(guard.st_mode):
                 raise conflicting()
+            authority = os.open(
+                "authority",
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=directory,
+            )
+            try:
+                nested = os.stat(
+                    _LEGACY_DATABASE, dir_fd=authority, follow_symlinks=False
+                )
+                if not stat.S_ISDIR(nested.st_mode):
+                    raise conflicting()
+            finally:
+                os.close(authority)
             fd = os.open(
                 PROJECT_MARKER,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
@@ -658,6 +679,12 @@ def _verify_project_reference(project: Path, binding: Binding) -> None:
             if marker.reference != binding.identifier:
                 raise conflicting()
             _verify_destination(project, directory)
+    except FileNotFoundError as exc:
+        raise ProjectStorageError(
+            "project_reference_missing",
+            "The project reference is missing. Open the saved original or repeat the same preparation to restore it.",
+            retryable=True,
+        ) from exc
     except (OSError, ValueError) as exc:
         raise conflicting() from exc
 
@@ -833,10 +860,16 @@ def attach(
             raise conflicting()
         found = _binding_for(active, project, slot)
         if found is None:
-            if _legacy_store(project) or (
-                _marker_present(project) and not _registered_project(active, project)
-            ):
+            if _legacy_store(project):
                 raise conflicting()
+            moved_identity = None
+            if _marker_present(project) and not _registered_project(active, project):
+                # A verified local selection can reattach the identical moved
+                # directory. A copied marker cannot establish directory identity.
+                info = project.lstat()
+                if _identity(info) != original_binding.directory:
+                    raise conflicting()
+                moved_identity = _identity(info)
             path = slots / _slot_name(project, slot)
             binding = original_binding.model_copy(
                 update={
@@ -844,7 +877,7 @@ def attach(
                     "slot": slot,
                     "original_slot": original_path.name,
                     "reference": None,
-                    "directory": None,
+                    "directory": moved_identity,
                     "published": False,
                 }
             )

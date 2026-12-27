@@ -1341,7 +1341,7 @@ def runs_init(
     perform(lambda: initialize_managed_store(store=store), inspect_on_error=False)
 
 
-@runs_app.command("preparation-manifest")
+@runs_app.command("preparation-manifest", cls=ProjectRunCommand)
 def runs_preparation_manifest(
     run: HandoffRunOption,
     store: Annotated[Path, typer.Option(help="Original managed run store.")],
@@ -1375,7 +1375,12 @@ def runs_storage(
     json_output: JsonOption = False,
 ) -> None:
     """Inspect managed storage, retained content and outstanding reservations."""
-    perform(lambda: get_managed_storage(store=store), inspect_on_error=False)
+
+    def inspect():
+        with project_runs.store_operation(store) as catalog:
+            return get_managed_storage(store=catalog)
+
+    perform(inspect, inspect_on_error=False)
 
 
 @runs_app.command("backup")
@@ -1387,10 +1392,12 @@ def runs_backup(
     json_output: JsonOption = False,
 ) -> None:
     """Verify and publish a detached copy of a managed store."""
-    perform(
-        lambda: backup_managed_store(store=store, destination=destination),
-        inspect_on_error=False,
-    )
+
+    def backup():
+        with project_runs.store_operation(store) as catalog:
+            return backup_managed_store(store=catalog, destination=destination)
+
+    perform(backup, inspect_on_error=False)
 
 
 @runs_app.command("verify-backup")

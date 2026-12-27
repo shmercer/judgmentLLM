@@ -894,21 +894,36 @@ class ProjectRunCommand(typer.core.TyperCommand):
 
     def invoke(self, ctx: _click.Context) -> Any:
         from judgmentllm._lifecycle_store import discover_store
-        from judgmentllm.project_runs import pinned_operation
+        from judgmentllm.project_runs import pinned_operation, private_binding, resolve
 
         run_id = ctx.params.get("run") or ctx.params.get("run_id")
-        if (
-            not isinstance(run_id, str)
-            or "store" not in ctx.params
-            or Path(run_id).is_absolute()
-        ):
+        if not isinstance(run_id, str) or "store" not in ctx.params:
             return super().invoke(ctx)
         store = ctx.params["store"]
         project = Path(store) if store is not None else discover_store(None)
         try:
+            reference = Path(run_id)
+            if reference.is_absolute():
+                if reference.parent.name != "runs":
+                    return super().invoke(ctx)
+                catalog = reference.parent.parent
+                original = private_binding(catalog)
+                if original is None or original[1].catalog_run is None:
+                    return super().invoke(ctx)
+                identifier = original[1].catalog_run
+                if (
+                    store is not None
+                    and resolve(project, identifier).resolve() != catalog
+                ):
+                    raise LifecycleError(
+                        "validation", "run directory and store disagree"
+                    )
+                project = catalog
+            else:
+                identifier = run_id
             with pinned_operation(
                 project,
-                run_id,
+                identifier,
                 sends=ctx.info_name
                 in {
                     "start",
@@ -918,9 +933,12 @@ class ProjectRunCommand(typer.core.TyperCommand):
                     "retry-decisions",
                     "live-retry",
                     "submit",
-                },
+                }
+                or (
+                    ctx.info_name == "collect" and bool(ctx.params.get("advance_waves"))
+                ),
             ) as target:
-                if target != project:
+                if target != project or reference.is_absolute():
                     ctx.params["store"] = target
                 return super().invoke(ctx)
         except LifecycleError as error:
