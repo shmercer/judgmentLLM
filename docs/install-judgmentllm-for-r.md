@@ -2,33 +2,24 @@
 
 ## Install the coordinated study packages
 
-In an ordinary R or RStudio session, use the qualified distribution
-inventory's installation commands for your R version and architecture.
-The maintainer guide shows the provisional command template. A candidate
-asset is available for installation only when listed by the coordinated R
-build. Setup reports the R and host architecture and asset availability
-separately from the installed backend and its verified runtime. Use the paired native R binaries on
-Windows and macOS when listed. First install the required R dependencies with
-the release's `pak` command, then pass the two versioned binary URLs to
-`install.packages(..., repos = NULL, type = .Platform$pkgType)`. On Linux or
-when the release lacks an applicable binary, use the two exact GitHub commits
-from the release notes. Install `remotes` once if needed, then substitute
-the coordinated commits shown in those notes.
+Open the [published Package H prerelease](https://github.com/shmercer/judgmentLLM/releases/tag/package-h-study-1)
+and scroll to **Install Package H**. Follow its copyable commands in R or
+RStudio to install dependencies and both coordinated R packages. The
+published guide covers R 4.6 binaries for Windows x64 and for Intel and
+Apple Silicon Macs on macOS 15 or later. It checks package hashes before
+installation.
 
-```r
-install.packages("remotes")
-remotes::install_github("shmercer/rubricLLM@<full-commit>", dependencies = NA, upgrade = "never")
-remotes::install_github("shmercer/pairwiseLLM@<full-commit>", dependencies = NA, upgrade = "never")
-```
-
-Both R packages require R 4.4 or newer. Source installs can require an R
-compiler toolchain and system libraries. The shared backend comes with its
-own runtime.
+On Linux x64 with glibc, use the pinned source commands in the release.
+For another R or OS combination, use the source route only when native
+R, its dependencies and the matching backend kit are compatible with
+your setup. Both R packages require R 4.4 or newer. Source installation
+can require a compiler toolchain and system libraries. The shared backend
+includes its own runtime.
 
 ```r
 rubricLLM::install_backend()
-rubricLLM::check_setup(provider = "openai")
-pairwiseLLM::check_setup(provider = "openai")
+rubricLLM::check_setup()
+pairwiseLLM::check_setup()
 ```
 
 Call `install_backend()` once from either package. It installs in your

@@ -51,37 +51,24 @@ the distribution inventory. Build and hash the native R binaries separately
 for every advertised R minor version and target. Use ordinary R package
 build tooling on the corresponding native platform. Where an R binary is not
 available, record the two full source commits for the pinned GitHub fallback.
+Derive required dependencies and minimum versions from both R packages'
+`DESCRIPTION` files and publish copyable installation commands for every
+qualified binary row.
 
-Emit a copyable command for each qualified binary row. For example, the naming
-template below shows the Windows x64 R 4.4 row. Substitute the immutable
-release URL and exact filenames from the distribution inventory. Derive the
-hard dependency list from both package DESCRIPTION files at release time.
+### Install the published Package H prerelease
 
-```r
-install.packages("pak")
-pak::pkg_install(c(
-  "cli", "curl", "digest", "dplyr", "filelock@>=1.0.2", "fs",
-  "httr2@>=1.1.0", "jsonlite", "openssl", "processx@>=3.9.0",
-  "rlang@>=1.3.0", "tibble", "tidyselect", "yaml"
-), upgrade = FALSE, dependencies = NA)
+Open the [Package H release](https://github.com/shmercer/judgmentLLM/releases/tag/package-h-study-1)
+and scroll to **Install Package H**. Follow the release's dependency and
+installation commands. The guide selects the R 4.6 binaries on Windows x64
+and on Intel and Apple Silicon Macs running macOS 15 or later. It checks the
+downloaded package hashes before installing. Linux x64 with glibc uses the
+pinned source instructions. For other R or OS combinations, follow the
+guide's source instructions only on a compatible native setup with a
+matching backend kit.
 
-release <- "https://github.com/shmercer/judgmentLLM/releases/download/<approved-tag>/"
-install.packages(paste0(release, c(
-  "rubricLLM-windows-x86_64-r4.4.zip",
-  "pairwiseLLM-windows-x86_64-r4.4.zip"
-)), repos = NULL, type = .Platform$pkgType)
-
-rubricLLM::install_backend()
-rubricLLM::check_setup(provider = "openai")
-pairwiseLLM::check_setup(provider = "openai")
-```
-
-Emit separate Intel and Apple Silicon macOS rows for the qualified `.tgz`
-assets. Use `remotes::install_github("shmercer/rubricLLM@<full-commit>",
-dependencies = NA, upgrade = "never")` and the equivalent pairwiseLLM call for
-source installation. The source path may require Rtools on Windows, Xcode
-Command Line Tools and applicable compilers on macOS, or compilers and
-development libraries such as libcurl and OpenSSL on Linux.
+After installing the two R packages, run `rubricLLM::install_backend()` once
+with no arguments to install the shared backend. Check it with
+`rubricLLM::check_setup()` and `pairwiseLLM::check_setup()`.
 
 Validate the install blocks in fresh R user libraries and new private backend
 locations. Exercise the same public setup functions in ordinary R and
