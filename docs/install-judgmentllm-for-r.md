@@ -92,17 +92,29 @@ working directory. The scripts are included in the installed packages, including
 when installing from GitHub without building vignettes.
 
 ```r
-scoring_example <- system.file("examples", "researcher-scoring.R",
-                               package = "rubricLLM", mustWork = TRUE)
-comparison_example <- system.file("examples", "researcher-comparison.R",
-                                  package = "pairwiseLLM", mustWork = TRUE)
-file.copy(c(scoring_example, comparison_example), to = getwd(), overwrite = FALSE)
-file.edit("researcher-scoring.R")
-# For the comparative lesson, use file.edit("researcher-comparison.R").
+open_lesson <- function(package, lesson,
+                        destination = paste0(lesson, "-", packageVersion(package), ".R")) {
+  example <- system.file("examples", paste0(lesson, ".R"),
+                         package = package, mustWork = TRUE)
+  if (file.exists(destination)) {
+    stop("An editable copy already exists. Choose a different destination filename.",
+         call. = FALSE)
+  }
+  if (!file.copy(example, destination, overwrite = FALSE)) {
+    stop("Could not copy the lesson. Check that you can write to the study folder.",
+         call. = FALSE)
+  }
+  file.edit(destination)
+}
+
+open_lesson("rubricLLM", "researcher-scoring")
+# For the comparative lesson, run open_lesson("pairwiseLLM", "researcher-comparison").
 ```
 
-Start with the invented responses in your editable copy. The copy command
-preserves files you have already edited. The package's researcher vignette is
+Start with the invented responses in your editable copy. The filename includes
+the installed R package version so you can keep your earlier edits beside the
+new lesson. To make a second copy of the same version, pass a fresh filename
+such as `destination = "scoring-second-copy.R"`. The package's researcher vignette is
 supplementary reading when the installed build includes vignettes. Select a
 named study folder for your original runs and cut index.
 An explicit execution or submission command uses your configured account and
