@@ -520,6 +520,10 @@ def _trusted_acl(handle: int, *, private: bool) -> None:
             raise PermissionError(
                 "Project authority directory has untrusted ownership or ACL."
             )
+        if private:
+            # CPython's mode-0700 directory grants Owner Rights rather than an
+            # explicit SID. The actual owner above must be the current account.
+            trusted.add("S-1-3-4")
         # Public ancestors can allow traversal and creation of siblings.
         # Do not allow another principal to replace a checked private child.
         forbidden = 0x500D0150  # generic grants, owner/DACL, delete, delete-child, write attributes

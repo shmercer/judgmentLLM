@@ -61,8 +61,9 @@ operation.
 
 Private storage persists until deliberate deletion. Normally it is below the
 operating system account's home folder on Linux and macOS, or LocalAppData
-on Windows. JudgmentLLM reports the actual location and volume through
-`runs storage --store PATH --run RUN_ID --json`. Inventories report the bytes
+on Windows. The run list reports the private recovery path. The command
+`runs storage --store PATH --run RUN_ID --json` reports free space on the
+original's volume. Inventories report the bytes
 retained for each available original. Capture settings control which
 assessment evidence is retained. The original keeps the material required
 for verification and recovery. Export the results and verification receipt
