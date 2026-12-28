@@ -766,3 +766,141 @@ def test_project_pages_keep_scope_and_continue_across_slots(project: Path) -> No
     assert end is None
     with pytest.raises(project_storage.LifecycleError, match="cursor"):
         project_storage.page(rows, project.parent, 2, token)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Optional Linux ext4 evidence")
+@pytest.mark.parametrize("mode", ["reserve", "ordinary", "standalone"])
+def test_recycled_project_key_is_distinct_only_with_allocation_evidence(
+    project: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    birth = (1, 100)
+
+    def read_birth(fd: int, key: tuple[int, int]) -> tuple[int, int] | None:
+        return birth
+
+    monkeypatch.setattr(project_namespace, "ext4_birth", read_birth)
+    saved = project_storage.reserve(project, "alpha")
+    candidate = project.with_name("new-project")
+    project.rename(candidate)
+    for entry in candidate.iterdir():
+        shutil.rmtree(entry)
+
+    def claim() -> object:
+        if mode == "reserve":
+            return project_storage.reserve(candidate, "alpha")
+        if mode == "ordinary":
+            return project_storage.claim_ordinary_store(candidate, "alpha")
+        return project_storage.claim_standalone_managed_store(candidate)
+
+    with pytest.raises(project_storage.ProjectStorageError, match="saved run list"):
+        claim()
+    assert not list(candidate.iterdir())
+    birth = (1, 101)
+    claim()
+    rows = project_storage.inventory()
+    assert saved.original in {r.original for r in rows}
+    if mode == "reserve":
+        assert len({r.original for r in rows}) == 2
+    else:
+        assert len(rows) == 1 and (candidate / ORDINARY_PROJECT_CLAIM).is_file()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Optional Linux ext4 evidence")
+@pytest.mark.parametrize(
+    "change", ["legacy", "corrupt", "wrong-view", "orphan", "unavailable", "tie"]
+)
+def test_missing_or_inconsistent_evidence_cannot_clear_collision(
+    project: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    birth: tuple[int, int] | None = (1, 100)
+
+    def read_birth(fd: int, key: tuple[int, int]) -> tuple[int, int] | None:
+        return birth
+
+    monkeypatch.setattr(project_namespace, "ext4_birth", read_birth)
+    saved = project_storage.reserve(project, "alpha")
+    root = Path(saved.workspace).parents[2]
+    (evidence,) = root.glob("allocation-*")
+    if change == "legacy":
+        evidence.unlink()
+        assert project_storage.reserve(project, "alpha") == saved
+        assert not evidence.exists()
+    elif change == "corrupt":
+        payload = json.loads(evidence.read_bytes())
+        payload["allocation"]["nanos"] = 1
+        evidence.write_text(json.dumps(payload))
+    elif change == "wrong-view":
+        other = project.with_name("other")
+        project_storage.reserve(other, "alpha")
+        (unrelated,) = set(root.glob("allocation-*")) - {evidence}
+        evidence.write_bytes(unrelated.read_bytes())
+    elif change == "orphan":
+        (slot,) = (root / "slots").iterdir()
+        shutil.rmtree(slot)
+    candidate = project.with_name("new-project")
+    project.rename(candidate)
+    for entry in candidate.iterdir():
+        shutil.rmtree(entry)
+    if change != "tie":
+        birth = None if change == "unavailable" else (2, 200)
+    for claim in (project_storage.reserve, project_storage.claim_ordinary_store):
+        with pytest.raises(project_storage.ProjectStorageError):
+            claim(candidate, "alpha")
+    assert not list(candidate.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Optional Linux ext4 evidence")
+def test_distinct_allocation_never_replaces_same_slot(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    birth = (1, 100)
+
+    def read_birth(fd: int, key: tuple[int, int]) -> tuple[int, int] | None:
+        return birth
+
+    monkeypatch.setattr(project_namespace, "ext4_birth", read_birth)
+    saved = project_storage.reserve(project, "alpha")
+    catalog = Path(saved.workspace)
+    catalog.mkdir()
+    project_storage.confirm_catalog(
+        project, "alpha", catalog, "alpha", "a" * 64, "b" * 64
+    )
+    birth = (2, 100)
+    with pytest.raises(project_storage.ProjectStorageError):
+        project_storage.reserve(project, "alpha")
+    with pytest.raises(project_storage.ProjectStorageError):
+        project_storage.select_catalog(project, "alpha")
+    moved = project.with_name("copy")
+    project.rename(moved)
+    with pytest.raises(project_storage.ProjectStorageError):
+        project_storage.attach(saved.original, moved, "alpha", expected_seal="a" * 64)
+    assert [r.original for r in project_storage.inventory()] == [saved.original]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Optional Linux ext4 evidence")
+@pytest.mark.parametrize("mode", ["reserve", "ordinary"])
+def test_missing_at_entry_checks_the_open_child_before_claim(
+    project: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    moved = project.with_name("moved")
+    project_storage.reserve(project, "alpha")
+    for entry in project.iterdir():
+        shutil.rmtree(entry)
+    make = project_namespace.make_directory
+
+    def substitute(fd: int, name: str) -> bool:
+        if name == moved.name:
+            project.rename(moved)
+            return False
+        return make(fd, name)
+
+    monkeypatch.setattr(project_namespace, "make_directory", substitute)
+    claim = (
+        project_storage.reserve
+        if mode == "reserve"
+        else project_storage.claim_ordinary_store
+    )
+    with pytest.raises(project_storage.ProjectStorageError, match="saved run list"):
+        claim(moved, "alpha")
+    assert not list(moved.iterdir())
+    assert len(project_storage.inventory()) == 1

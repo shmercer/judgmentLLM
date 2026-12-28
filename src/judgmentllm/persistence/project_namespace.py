@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
+import stat
+import struct
 import sys
 import unicodedata
 import uuid
@@ -11,7 +14,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from judgmentllm.persistence import _windows_project_namespace as windows
-from judgmentllm.persistence._authority_io import sync_file, verify_trusted_directory
+from judgmentllm.persistence._authority_io import (
+    linux_mount,
+    sync_file,
+    verify_trusted_directory,
+)
 from judgmentllm.persistence.namespace import apfs_volume_uuid, sync_directory
 
 
@@ -91,6 +98,50 @@ def directory_identity(descriptor: int) -> tuple[int, int]:
 def named_identity(path: Path) -> tuple[int, int]:
     with directory(path) as handle:
         return directory_identity(handle)
+
+
+def ext4_birth(descriptor: int, key: tuple[int, int]) -> tuple[int, int] | None:
+    """Optional allocation evidence from the same open project directory."""
+    if sys.platform != "linux":
+        return None
+    try:
+        mount = linux_mount(descriptor)
+        if mount is None or mount[0] != "ext4":
+            return None
+        statx = ctypes.CDLL(None, use_errno=True).statx
+    except (AttributeError, OSError):
+        return None
+    # Linux UAPI struct statx has a fixed 256-byte, native-endian layout.
+    # Request STATX_TYPE | STATX_INO | STATX_BTIME on the pinned descriptor.
+    requested = 0x001 | 0x100 | 0x800
+    buffer = (ctypes.c_uint64 * 32)()
+    statx.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.c_void_p,
+    ]
+    statx.restype = ctypes.c_int
+    if statx(descriptor, b"", 0x1000, requested, buffer) != 0:  # AT_EMPTY_PATH
+        return None
+    data = bytes(buffer)
+    (mask,) = struct.unpack_from("=I", data)
+    if mask & requested != requested:
+        return None
+    (mode,) = struct.unpack_from("=H", data, 28)
+    (inode,) = struct.unpack_from("=Q", data, 32)
+    major, minor = struct.unpack_from("=II", data, 136)
+    if not stat.S_ISDIR(mode) or (major, minor, inode) != (
+        os.major(key[0]),
+        os.minor(key[0]),
+        key[1],
+    ):
+        raise OSError("The project directory identity could not be verified.")
+    seconds, nanos = struct.unpack_from("=qI", data, 80)
+    if seconds <= 0 or nanos >= 1_000_000_000:
+        return None
+    return seconds, nanos
 
 
 def barrier(descriptor: int) -> None:

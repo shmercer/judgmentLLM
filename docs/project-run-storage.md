@@ -32,6 +32,13 @@ eligible ordinary run in a fresh location. A registered or unavailable project
 continues to require its original private storage. A failed lookup or a missing
 reference cannot turn it into a new direct run.
 
+After a folder is deleted, its filesystem number can be reused. On local
+Linux ext4, JudgmentLLM records the folder creation time privately when
+available so that an unrelated new location can be distinguished from a
+move. Older records may lack that information. If the location is ambiguous,
+check your saved runs before proceeding. Deleting a folder does not free
+its saved run ID at that location.
+
 Use `rubricLLM::list_scoring_runs()` or `pairwiseLLM::list_pairwise_runs()`
 to find originals, including ones outside the default study folder. An
 explicit `path` can select the former location of a missing project. The

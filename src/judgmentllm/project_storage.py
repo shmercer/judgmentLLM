@@ -15,9 +15,9 @@ from collections import Counter
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Literal, TypeVar, cast
+from typing import Literal, NamedTuple, TypeVar, cast
 
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import StrictModel
@@ -96,6 +96,26 @@ class Reservation(StrictModel):
     initial: Binding
     materialized: bool = False
     renewed_from: str | None = None
+
+
+class _Observation(NamedTuple):
+    key: tuple[int, int]
+    birth: tuple[int, int] | None
+
+
+class _Allocation(StrictModel):
+    version: Literal[1]
+    profile: str
+    original: str
+    view: str
+    directory: tuple[int, int]
+    seconds: int = Field(gt=0, le=2**63 - 1)
+    nanos: int = Field(ge=0, lt=1_000_000_000)
+
+
+class _AllocationRecord(StrictModel):
+    allocation: _Allocation
+    digest: str
 
 
 class Locator(StrictModel):
@@ -513,7 +533,7 @@ def _binding_for(
             return None
         if not repair or record.materialized:
             raise unavailable()
-        return path, _complete_reservation(path, record)
+        return path, _complete_reservation(active, path, record)
     if profile.roster_identity is not None and record is None:
         raise unavailable()
     try:
@@ -543,25 +563,116 @@ def _registered_project(active: tuple[Path, Profile], project: Path) -> bool:
     return False
 
 
-def _reject_moved_slot(active: tuple[Path, Profile], project: Path, slot: str) -> None:
+def _observe(directory: int) -> _Observation:
+    key = namespace.directory_identity(directory)
+    return _Observation(key, namespace.ext4_birth(directory, key))
+
+
+def _observation(project: Path) -> _Observation | None:
     try:
-        identity = namespace.named_identity(project)
+        with namespace.directory(project) as directory:
+            return _observe(directory)
     except FileNotFoundError:
+        return None
+
+
+def _allocation_name(binding: Binding) -> str:
+    # Keep companions outside slots and reservations. Historical readers scan
+    # both collections and parse every record as strict V1.
+    view = _slot_name(Path(binding.project), binding.slot)
+    return (
+        "allocation-"
+        + hashlib.sha256(os.fsencode(view + ":" + binding.identifier)).hexdigest()
+    )
+
+
+def _record_allocation(binding: Binding, seen: _Observation | None) -> None:
+    # Only a new view or its first directory creation can supply this evidence.
+    # Never derive an older record's birth time from today's public folder.
+    if seen is None or seen.birth is None:
         return
-    slots, profile = active
-    for path in _slot_paths(slots, profile):
-        saved = _read_binding(path, profile) if path.exists() else None
-        if saved is None and profile.roster_identity is not None:
+    allocation = _Allocation(
+        version=1,
+        profile=binding.profile,
+        original=binding.identifier,
+        view=_slot_name(Path(binding.project), binding.slot),
+        directory=seen.key,
+        seconds=seen.birth[0],
+        nanos=seen.birth[1],
+    )
+    record = _AllocationRecord(
+        allocation=allocation, digest=hashlib.sha256(_bytes(allocation)).hexdigest()
+    )
+    name = _allocation_name(binding)
+    with namespace.directory(_disk_root(_anchor()), writable=True) as directory:
+        try:
+            _write(directory, name, _bytes(record))
+        except FileExistsError:
+            if _read(directory, name, _AllocationRecord) != record:
+                raise conflicting() from None
+            namespace.barrier(directory)
+
+
+def _different_allocation(binding: Binding, seen: _Observation) -> bool:
+    if sys.platform != "linux":
+        return False
+    with namespace.directory(_disk_root(_anchor())) as directory:
+        try:
+            record = _read(directory, _allocation_name(binding), _AllocationRecord)
+        except FileNotFoundError:
+            return False
+    saved = record.allocation
+    if (
+        hashlib.sha256(_bytes(saved)).hexdigest() != record.digest
+        or saved.profile != binding.profile
+        or saved.original != binding.identifier
+        or saved.view != _slot_name(Path(binding.project), binding.slot)
+        or saved.directory != binding.directory
+        or seen.birth is None
+    ):
+        raise unavailable()
+    return (saved.seconds, saved.nanos) != seen.birth
+
+
+def _verify_allocation(binding: Binding, seen: _Observation) -> None:
+    if binding.directory != seen.key or _different_allocation(binding, seen):
+        raise conflicting()
+
+
+def _reject_moved_slot(
+    active: tuple[Path, Profile],
+    project: Path,
+    slot: str | None,
+    seen: _Observation | None,
+) -> None:
+    if seen is None:
+        return
+    for path, saved, materialized in _reservations(active):
+        if (
+            (slot is not None and saved.slot != slot)
+            or saved.directory != seen.key
+            or _same_path(Path(saved.project), project)
+        ):
+            continue
+        if _different_allocation(saved, seen):
+            # A stray companion cannot clear a collision. Require the matching
+            # reservation and never overlook a lost materialized slot.
             record = _read_reservation(path)
-            if record is None:
+            if (
+                record is None
+                or (record.materialized and not materialized)
+                or record.initial.identifier != saved.identifier
+                or record.initial.profile != active[1].generation
+                or record.initial.directory != saved.directory
+                or record.initial.project != saved.project
+                or record.initial.slot != saved.slot
+            ):
                 raise unavailable()
-            saved = record.initial
-        if saved is not None and saved.slot == slot and saved.directory == identity:
-            if not _same_path(Path(saved.project), project):
-                raise ProjectStorageError(
-                    "project_moved",
-                    "This folder belongs to a saved original. Attach that original at the new location.",
-                )
+            continue
+        raise ProjectStorageError(
+            "project_moved",
+            "This folder may belong to a saved run. Check the saved run list before preparing here.",
+        )
 
 
 def require_standalone_initialization(project: Path) -> None:
@@ -582,15 +693,7 @@ def _require_unbound(active: tuple[Path, Profile], project: Path) -> None:
             "project_run_selection_required",
             "Use the project reference and saved run ID to keep the original run.",
         )
-    try:
-        identity = namespace.named_identity(project)
-    except FileNotFoundError:
-        return
-    if any(binding.directory == identity for _, binding, _ in _reservations(active)):
-        raise ProjectStorageError(
-            "project_moved",
-            "This folder belongs to a saved original. Attach that original at the new location.",
-        )
+    _reject_moved_slot(active, project, None, _observation(project))
 
 
 def claim_ordinary_store(project: Path, slot: str, *, fresh: bool = False) -> Path:
@@ -626,6 +729,8 @@ def _claim_direct_store(project: Path, slot: str, mode: bytes, *, fresh: bool) -
             raise conflicting()
         try:
             with _project_directory(project, create=True) as directory:
+                if active is not None:
+                    _reject_moved_slot(active, project, None, _observe(directory))
                 _check_marker_version(directory)
                 entries = set(namespace.names(directory))
                 existing = _direct_destination_claim(directory)
@@ -774,13 +879,18 @@ def reserve(
                 or binding.owner != owner
             ):
                 raise conflicting()
+            if not existing_only and binding.seal is not None:
+                seen = _observation(project)
+                if seen is not None and binding.directory is not None:
+                    _verify_allocation(binding, seen)
             if existing_only:
                 if not binding.published or binding.seal is None:
                     raise unavailable()
                 _verify_project_reference(project, binding)
                 return _location(path, binding)
         else:
-            _reject_moved_slot(active, project, slot)
+            seen = _observation(project)
+            _reject_moved_slot(active, project, slot, seen)
             if existing_only:
                 if _registered_project(active, project) or _marker_present(project):
                     raise conflicting()
@@ -795,10 +905,7 @@ def reserve(
                 raise conflicting()
             slots, profile = active
             path = slots / _slot_name(project, slot)
-            try:
-                identity = namespace.named_identity(project)
-            except FileNotFoundError:
-                identity = None
+            identity = seen.key if seen else None
             binding = Binding(
                 project=str(project),
                 slot=slot,
@@ -809,13 +916,14 @@ def reserve(
                 directory=identity,
                 creating_directory=identity is None,
             )
+            _record_allocation(binding, seen)
             reservation = Reservation(initial=binding)
             _save_reservation(path, reservation)
-            binding = _complete_reservation(path, reservation)
+            binding = _complete_reservation(active, path, reservation)
         if not _same_path(_names(active, supplied, slot, register=True), project):
             raise conflicting()
         if found is not None and not binding.published and binding.seal is None:
-            binding = _protect_destination(path, binding)
+            binding = _protect_destination(active, path, binding)
         return _location(path, binding)
 
 
@@ -980,20 +1088,31 @@ def _direct_destination_claim(directory: int) -> bytes | None:
     return None
 
 
-def _complete_reservation(path: Path, reservation: Reservation) -> Binding:
+def _complete_reservation(
+    active: tuple[Path, Profile], path: Path, reservation: Reservation
+) -> Binding:
     binding = reservation.initial
     project = Path(binding.project)
     try:
         with _project_directory(
             project, create=binding.creating_directory
         ) as directory:
-            identity = namespace.directory_identity(directory)
-            if binding.directory is not None and binding.directory != identity:
-                raise conflicting()
-            if binding.directory is None:
+            seen = _observe(directory)
+            if binding.directory is not None:
+                _verify_allocation(binding, seen)
+            else:
+                try:
+                    _reject_moved_slot(active, project, binding.slot, seen)
+                except ProjectStorageError as error:
+                    if error.project_code == "project_moved":
+                        # No directory identity or public guard has been committed
+                        # for this intent. The observed child belongs to another.
+                        _discard_unmaterialized_reservation(path, reservation)
+                    raise
                 binding = binding.model_copy(
-                    update={"directory": identity, "creating_directory": False}
+                    update={"directory": seen.key, "creating_directory": False}
                 )
+                _record_allocation(binding, seen)
                 reservation = reservation.model_copy(update={"initial": binding})
                 _save_reservation(path, reservation, replace=True)
             _check_marker_version(directory)
@@ -1016,20 +1135,37 @@ def _complete_reservation(path: Path, reservation: Reservation) -> Binding:
     return binding
 
 
-def _protect_destination(path: Path, binding: Binding) -> Binding:
+def _bind_directory(
+    active: tuple[Path, Profile], path: Path, binding: Binding, directory: int
+) -> Binding:
+    seen = _observe(directory)
+    if binding.directory is not None:
+        _verify_allocation(binding, seen)
+        return binding
+    _reject_moved_slot(active, Path(binding.project), binding.slot, seen)
+    binding = binding.model_copy(
+        update={"directory": seen.key, "creating_directory": False}
+    )
+    _record_allocation(binding, seen)
+    record = _read_reservation(path)
+    if record is None or record.initial.identifier != binding.identifier:
+        raise unavailable()
+    _save_reservation(
+        path, record.model_copy(update={"initial": binding}), replace=True
+    )
+    _save_binding(path, binding)
+    return binding
+
+
+def _protect_destination(
+    active: tuple[Path, Profile], path: Path, binding: Binding
+) -> Binding:
     project = Path(binding.project)
     try:
         with _project_directory(
             project, create=binding.creating_directory
         ) as directory:
-            identity = namespace.directory_identity(directory)
-            if binding.directory is not None and binding.directory != identity:
-                raise conflicting()
-            if binding.directory is None:
-                binding = binding.model_copy(
-                    update={"directory": identity, "creating_directory": False}
-                )
-                _save_binding(path, binding)
+            binding = _bind_directory(active, path, binding, directory)
             _check_marker_version(directory)
             _guard(directory)
     except OSError as exc:
@@ -1068,17 +1204,12 @@ def _published_reference(binding: Binding, project: Path) -> None:
             _verify_destination(reference.parent, parent)
 
 
-def _publish(path: Path, binding: Binding) -> Binding:
+def _publish(active: tuple[Path, Profile], path: Path, binding: Binding) -> Binding:
     project = Path(binding.project)
     try:
         with _project_directory(project) as directory:
             _check_marker_version(directory)
-            identity = namespace.directory_identity(directory)
-            if binding.directory is not None and identity != binding.directory:
-                raise conflicting()
-            if binding.directory is None:
-                binding = binding.model_copy(update={"directory": identity})
-                _save_binding(path, binding)
+            binding = _bind_directory(active, path, binding, directory)
             _guard(directory)
             namespace.make_directory(directory, PROJECT_MARKER)
             with namespace.child_directory(
@@ -1165,15 +1296,14 @@ def confirm_catalog(
             _save_binding(path, binding)
         elif any(getattr(binding, key) != value for key, value in update.items()):
             raise conflicting()
-        return _location(path, _publish(path, binding))
+        return _location(path, _publish(active, path, binding))
 
 
 def _verify_project_reference(project: Path, binding: Binding) -> None:
     try:
         with namespace.directory(project) as directory:
             _check_marker_version(directory)
-            if namespace.directory_identity(directory) != binding.directory:
-                raise conflicting()
+            _verify_allocation(binding, _observe(directory))
             with (
                 namespace.child_directory(directory, _LEGACY_DATABASE),
                 namespace.child_directory(directory, "authority.lock"),
@@ -1509,13 +1639,13 @@ def attach(
                 sidecar is not None and os.path.lexists(sidecar)
             ):
                 raise conflicting()
-            moved_identity = None
+            seen = _observation(project)
             if _marker_present(project) and not _registered_project(active, project):
                 # A verified local selection can reattach the identical moved
                 # directory. A copied marker cannot establish directory identity.
-                moved_identity = namespace.named_identity(project)
-                if moved_identity != original_binding.directory:
+                if seen is None:
                     raise conflicting()
+                _verify_allocation(original_binding, seen)
             path = slots / _slot_name(project, slot)
             binding = original_binding.model_copy(
                 update={
@@ -1523,21 +1653,12 @@ def attach(
                     "slot": slot,
                     "original_slot": original_path.name,
                     "reference": str(sidecar) if sidecar is not None else None,
-                    "directory": moved_identity,
+                    "directory": seen.key if seen else None,
+                    "creating_directory": seen is None,
                     "published": False,
                 }
             )
-            if moved_identity is None:
-                try:
-                    moved_identity = namespace.named_identity(project)
-                except FileNotFoundError:
-                    pass
-                binding = binding.model_copy(
-                    update={
-                        "directory": moved_identity,
-                        "creating_directory": moved_identity is None,
-                    }
-                )
+            _record_allocation(binding, seen)
             _insert_binding(path, binding)
         else:
             path, binding = found
@@ -1550,8 +1671,8 @@ def attach(
             ):
                 raise conflicting()
         if not binding.published:
-            binding = _protect_destination(path, binding)
-        return _location(path, _publish(path, binding))
+            binding = _protect_destination(active, path, binding)
+        return _location(path, _publish(active, path, binding))
 
 
 def private_binding(path: Path) -> tuple[Path, Binding] | None:
@@ -1648,12 +1769,10 @@ def renew_retired_slot(identifier: str, expected_seal: str) -> ProjectLocation:
                 raise conflicting()
             if legacy_location(project):
                 raise conflicting()
-            try:
-                identity = namespace.named_identity(project)
-            except FileNotFoundError:
-                identity = None
-            if identity is not None and identity != previous.directory:
-                raise conflicting()
+            seen = _observation(project)
+            if seen is not None:
+                _verify_allocation(previous, seen)
+            identity = seen.key if seen else None
             upcoming = Binding(
                 profile=profile.generation,
                 identifier=uuid.uuid4().hex,
@@ -1664,6 +1783,7 @@ def renew_retired_slot(identifier: str, expected_seal: str) -> ProjectLocation:
                 directory=identity,
                 creating_directory=identity is None,
             )
+            _record_allocation(upcoming, seen)
             reservation = Reservation(initial=upcoming, renewed_from=identifier)
             _save_reservation(path, reservation, replace=True)
         if saved != previous:
