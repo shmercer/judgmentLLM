@@ -260,6 +260,67 @@ def private_directory() -> Iterator[Path]:
         yield Path(path)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX creation masks")
+@pytest.mark.parametrize("mask", [0o002, 0o022, 0o077])
+def test_private_decisions_destination_under_inherited_mask(
+    private_directory: Path, mask: int
+) -> None:
+    root = private_directory
+    catalog = ManagedCatalog(root / "active")
+    catalog.bootstrap()
+    run_id = "private-cut"
+    adapter = MockDecisionsAdapter(root / "mock-service.sqlite3")
+    with prepare_managed_decisions_run(
+        native_spec(root / "inputs"),
+        store=catalog.root,
+        run_id=run_id,
+        context=adapter.transport_context,
+    ):
+        pass
+
+    destination = root / "missing" / "result-cut"
+    with pytest.raises(LifecycleError, match="No Decisions cut is bound"):
+        publish_decisions_results(
+            run_id, store=catalog.root, destination=destination, recover=True
+        )
+    assert not destination.parent.exists()
+    previous = os.umask(mask)
+    try:
+        cut = publish_decisions_results(
+            run_id, store=catalog.root, destination=destination, snapshot=True
+        )
+    finally:
+        os.umask(previous)
+    for path in (destination.parent, destination):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
+    receipt = (destination / "handoff.json").read_bytes()
+    assert (
+        publish_decisions_results(
+            run_id, store=catalog.root, destination=destination, recover=True
+        )
+        == cut
+    )
+
+    # An already shared export is neither repaired nor silently replaced.
+    destination.chmod(0o775)
+    for recover in (True, False):
+        with pytest.raises(LifecycleError, match="Keep the original run"):
+            publish_decisions_results(
+                run_id,
+                store=catalog.root,
+                destination=destination,
+                recover=recover,
+                snapshot=not recover,
+            )
+        assert stat.S_IMODE(destination.stat().st_mode) == 0o775
+        assert (destination / "handoff.json").read_bytes() == receipt
+    with pytest.raises(LifecycleError, match="Keep the original run"):
+        publish_decisions_results(
+            run_id, store=catalog.root, destination=destination / "other", snapshot=True
+        )
+    assert not (destination / "other").exists()
+
+
 def test_earlier_cut_regenerates_after_result_and_usage_admission(
     private_directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

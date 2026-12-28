@@ -89,8 +89,24 @@ if (phase == "install") {
     stopifnot(rubricLLM::scoring_status(saved)$data$results == 0L)
     prepared <- pairwiseLLM::pairwise_decisions_status(choice)
     stopifnot(prepared$data$results == 0L)
-    first <- pairwiseLLM::publish_pairwise_decisions_result_cut(reference = choice)
-    again <- pairwiseLLM::import_pairwise_decisions_result_cut(choice)
+    checked_cut <- function(step, operation) {
+      # Retain diagnostic metadata without logging result paths or response text.
+      if (.Platform$OS.type == "unix") {
+        mode <- file.info(paste0(choice, ".result-cut"))$mode
+        cat(sprintf("Decisions %s, mask %04o, export mode %04o\n",
+                    step, as.integer(Sys.umask()), as.integer(mode)))
+      }
+      withCallingHandlers(operation, error = function(e) {
+        category <- e[["category"]]
+        if (!is.character(category) || length(category) != 1L ||
+            !category %in% c("validation", "execution", "not_found", "unsupported_capability")) {
+          category <- "other"
+        }
+        message("Decisions ", step, " failed (", category, ")")
+      })
+    }
+    first <- checked_cut("publish", pairwiseLLM::publish_pairwise_decisions_result_cut(reference = choice))
+    again <- checked_cut("recover", pairwiseLLM::import_pairwise_decisions_result_cut(choice))
     stopifnot(identical(first$scientific, again$scientific),
               identical(pairwiseLLM::pairwise_request_usage(first),
                         pairwiseLLM::pairwise_request_usage(again)))
