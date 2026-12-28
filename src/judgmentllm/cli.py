@@ -954,20 +954,23 @@ class OrdinaryProjectClaim(StrictModel):
 def claim_ordinary_project(
     store: Annotated[Path, typer.Option("--store", help="New ordinary run location.")],
     run: HandoffRunOption,
-    initialize_managed: Annotated[
-        bool, typer.Option("--initialize-managed", hidden=True)
+    existing_store: Annotated[
+        bool, typer.Option("--existing-store", hidden=True)
     ] = False,
     json_output: JsonOption = False,
 ) -> None:
     """Claim an ordinary destination before a compatible client stages inputs."""
 
-    def operation() -> OrdinaryProjectClaim:
-        catalog = project_storage.claim_ordinary_store(store, run, fresh=True)
-        if initialize_managed:
-            initialize_managed_store(store=catalog, claimed_ordinary=True)
-        return OrdinaryProjectClaim(store=str(catalog))
-
-    perform(operation, inspect_on_error=False)
+    perform(
+        lambda: OrdinaryProjectClaim(
+            store=str(
+                project_storage.claim_ordinary_store(
+                    store, run, fresh=not existing_store
+                )
+            )
+        ),
+        inspect_on_error=False,
+    )
 
 
 class ProjectRunPage(RunPage):
@@ -980,6 +983,9 @@ def reserve_project(
     store: Annotated[Path, typer.Option("--store")],
     run: HandoffRunOption,
     reference: Annotated[Path | None, typer.Option("--reference")] = None,
+    existing_only: Annotated[
+        bool, typer.Option("--existing-only", hidden=True)
+    ] = False,
     json_output: JsonOption = False,
 ) -> None:
     """Reserve private staging for a selected local project run."""
@@ -988,6 +994,7 @@ def reserve_project(
             store,
             run,
             reference=reference,
+            existing_only=existing_only,
             owner="rubric"
             if run == "rubric"
             else "pairwise"

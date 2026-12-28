@@ -1,5 +1,9 @@
 # Choose a run folder and reopen an original
 
+Install the current verified JudgmentLLM backend for new managed runs from R.
+When opening an earlier original, use the backend recorded with its saved
+reference. An upgrade does not reseal the original or authorize another send.
+
 With matching R packages and a JudgmentLLM backend that supports project
 references, select a writable run location in your project. You can keep
 authoring rubrics, criteria, responses and prompts in RStudio. Preparing a run

@@ -13,6 +13,7 @@ from functools import cache
 from pathlib import Path
 
 ORDINARY_PROJECT_CLAIM = ".judgmentllm-ordinary-claim-v1"
+STANDALONE_MANAGED_CLAIM = b"standalone-managed-v1\n"
 
 
 def native_io_path(path: Path) -> Path:

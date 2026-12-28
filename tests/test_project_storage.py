@@ -16,7 +16,18 @@ from typer.testing import CliRunner
 
 from judgmentllm import batch_job_plan, project_runs, project_storage
 from judgmentllm.cli import app
+from judgmentllm.lifecycle import initialize_managed_store
 from judgmentllm.persistence import project_namespace
+from judgmentllm.persistence.authority import ManagedCatalog
+from judgmentllm.persistence.authority_runtime import (
+    AuthorityRuntimeError,
+    require_authority_runtime,
+)
+from judgmentllm.persistence.namespace import (
+    ORDINARY_PROJECT_CLAIM,
+    STANDALONE_MANAGED_CLAIM,
+)
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 
 pytestmark = pytest.mark.skipif(
     not project_storage.supported(),
@@ -157,6 +168,120 @@ def test_managed_claim_interruption_preserves_one_reservation(
     assert (project / "registry.sqlite3").is_dir()
 
 
+@pytest.mark.parametrize("ordinary_first", [True, False])
+@pytest.mark.parametrize("run_id", ["standalone-managed", "another-run"])
+def test_direct_modes_exclude_each_other_before_catalog_activation(
+    project: Path, monkeypatch: pytest.MonkeyPatch, ordinary_first: bool, run_id: str
+) -> None:
+    try:
+        require_authority_runtime()
+    except AuthorityRuntimeError as error:
+        pytest.skip(str(error))
+    project.parent.chmod(0o700)
+    choice = Event()
+    complete = Event()
+    refused = Event()
+    return_error = Event()
+    original_write = project_storage._write  # pyright: ignore[reportPrivateUsage]
+    selected = b"" if ordinary_first else STANDALONE_MANAGED_CLAIM
+
+    def write(directory: int, name: str, data: bytes, *, replace: bool = False) -> None:
+        original_write(directory, name, data, replace=replace)
+        if name == ORDINARY_PROJECT_CLAIM and data == selected:
+            choice.set()
+            assert complete.wait(10)
+
+    def ordinary() -> None:
+        with (
+            project_runs.ordinary_preparation_store(project, run_id),
+            Repository(project),
+        ):
+            pass
+
+    def managed() -> None:
+        initialize_managed_store(store=project)
+
+    def lose() -> None:
+        with pytest.raises(project_storage.ProjectStorageError):
+            (managed if ordinary_first else ordinary)()
+        refused.set()
+        assert return_error.wait(10)
+
+    monkeypatch.setattr(project_storage, "_write", write)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        winner = workers.submit(ordinary if ordinary_first else managed)
+        try:
+            assert choice.wait(10)
+            loser = workers.submit(lose)
+            assert refused.wait(10)
+            complete.set()
+            winner.result(timeout=10)
+            if ordinary_first:
+                with ReadOnlyRepository(project) as original:
+                    assert original.schema_version > 0
+                assert not (project / "authority.lock").exists()
+            else:
+                assert ManagedCatalog(project).generation_digest()
+                assert (project / "registry.sqlite3").is_dir()
+        finally:
+            complete.set()
+            return_error.set()
+        loser.result(timeout=10)
+
+
+def test_interrupted_standalone_activation_blocks_other_modes(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        require_authority_runtime()
+    except AuthorityRuntimeError as error:
+        pytest.skip(str(error))
+    project.parent.chmod(0o700)
+
+    def interrupted(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ManagedCatalog, "_connect", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        initialize_managed_store(store=project)
+    assert (project / "authority.lock").is_file()
+    assert (project / "registry.sqlite3").is_dir()
+    assert not (project / "authority-v1.json").exists()
+    with pytest.raises(project_storage.ProjectStorageError):
+        project_storage.claim_ordinary_store(project, "other")
+    with pytest.raises(project_storage.ProjectStorageError):
+        project_storage.reserve(project, "other")
+    assert project_storage.inventory() == ()
+
+
+@pytest.mark.parametrize("standalone_first", [True, False])
+def test_standalone_and_protected_project_use_one_destination_choice(
+    project: Path, standalone_first: bool
+) -> None:
+    if standalone_first:
+        project_storage.claim_standalone_managed_store(project)
+        with pytest.raises(project_storage.ProjectStorageError):
+            project_storage.reserve(project, "different-slot")
+        assert project_storage.inventory() == ()
+        assert not (project / "authority.lock").exists()
+    else:
+        binding = project_storage.reserve(project, "alpha")
+        with pytest.raises(project_storage.ProjectStorageError):
+            project_storage.claim_standalone_managed_store(project)
+        assert project_storage.lookup(project, "alpha") == binding
+        assert (project / "authority.lock").is_dir()
+
+
+def test_existing_only_cannot_create_project_intent(project: Path) -> None:
+    with pytest.raises(project_storage.ProjectStorageError) as absent:
+        project_runs.reserve_preparation(
+            project, "alpha", reference=None, owner="cli", existing_only=True
+        )
+    assert absent.value.project_code == "project_no_saved_original"
+    assert not project.exists()
+    assert project_storage.inventory() == ()
+
+
 def test_ordinary_claim_interruption_does_not_grant_managed_preparation(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -253,9 +378,8 @@ def test_standalone_initializer_refuses_registered_project_addresses(
     assert not (unknown / "authority.sqlite3").exists()
 
 
-@pytest.mark.parametrize("initialize_managed", [False, True])
 def test_ordinary_claim_reports_refusal_at_a_former_project_address(
-    project: Path, initialize_managed: bool
+    project: Path,
 ) -> None:
     project_storage.reserve(project, "alpha")
     project.rename(project.with_name("moved"))
@@ -268,8 +392,6 @@ def test_ordinary_claim_reports_refusal_at_a_former_project_address(
         "alpha",
         "--json",
     ]
-    if initialize_managed:
-        args.append("--initialize-managed")
     reply = CliRunner().invoke(app, args)
     assert reply.exit_code != 0
     response = json.loads(reply.stdout)

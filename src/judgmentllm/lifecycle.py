@@ -142,7 +142,10 @@ from judgmentllm.persistence.authority_capacity import (
     AuthorityStorageReport,
     inspect_authority_storage,
 )
-from judgmentllm.persistence.authority_runtime import AuthorityRuntimeError
+from judgmentllm.persistence.authority_runtime import (
+    AuthorityRuntimeError,
+    require_authority_runtime,
+)
 from judgmentllm.persistence.models import (
     SHA256,
     IntegrityError,
@@ -2705,14 +2708,20 @@ def get_managed_storage(*, store: Path) -> AuthorityStorageReport:
         return inspect_authority_storage(ManagedCatalog(store))
 
 
-def initialize_managed_store(
-    *, store: Path, claimed_ordinary: bool = False
-) -> AuthorityStorageReport:
+def initialize_managed_store(*, store: Path) -> AuthorityStorageReport:
     """Initialize a new local store without opening historical execution authority."""
+    from judgmentllm.project_storage import claim_standalone_managed_store, private_path
+
+    standalone = not private_path(store.resolve())
+    if standalone:
+        with _errors(store=store):
+            require_authority_runtime()
+            qualify_volume(store.resolve().parent)
+        store = claim_standalone_managed_store(store)
     with _errors(store=store):
         catalog = ManagedCatalog(store)
         try:
-            catalog.bootstrap(claimed_ordinary=claimed_ordinary)
+            catalog.bootstrap(standalone=standalone)
         except AuthorityNotReady as error:
             raise LifecycleError("validation", str(error)) from None
         return inspect_authority_storage(catalog)

@@ -31,6 +31,7 @@ from judgmentllm.persistence._authority_io import (
 from judgmentllm.persistence.models import PersistenceError
 from judgmentllm.persistence.namespace import (
     ORDINARY_PROJECT_CLAIM,
+    STANDALONE_MANAGED_CLAIM,
     sync_directory_path,
 )
 
@@ -480,7 +481,11 @@ def _marker_present(project: Path) -> bool:
     if claim_mode is not None and not stat.S_ISREG(claim_mode):
         return True
     if (project / _LEGACY_DATABASE).is_dir() and not _legacy_store(project):
-        return True
+        if claim_mode is None:
+            return True
+        with namespace.directory(project) as directory:
+            if _direct_destination_claim(directory) != STANDALONE_MANAGED_CLAIM:
+                return True
     try:
         return any(
             entry.name.startswith(_PROJECT_MARKER_PREFIX) for entry in project.iterdir()
@@ -589,12 +594,24 @@ def _require_unbound(active: tuple[Path, Profile], project: Path) -> None:
 
 
 def claim_ordinary_store(project: Path, slot: str, *, fresh: bool = False) -> Path:
-    """Claim the same name that excludes a competing managed preparation."""
+    """Claim a destination for ordinary SQLite."""
+    return _claim_direct_store(project, slot, b"", fresh=fresh)
+
+
+def claim_standalone_managed_store(project: Path) -> Path:
+    """Claim an empty destination for explicit standalone managed initialization."""
+    return _claim_direct_store(
+        project, "standalone-managed", STANDALONE_MANAGED_CLAIM, fresh=False
+    )
+
+
+def _claim_direct_store(project: Path, slot: str, mode: bytes, *, fresh: bool) -> Path:
+    standalone = mode == STANDALONE_MANAGED_CLAIM
     if not supported():
-        if fresh:
+        if fresh or standalone:
             raise ProjectStorageError(
                 "project_publication_unsupported",
-                "This backend cannot safely claim a new ordinary destination on this platform.",
+                "This backend cannot safely claim the new run destination on this platform.",
             )
         return project
     with _profile(create=False) as active:
@@ -607,17 +624,42 @@ def claim_ordinary_store(project: Path, slot: str, *, fresh: bool = False) -> Pa
             raise unavailable()
         if fresh and os.path.lexists(project):
             raise conflicting()
-        if legacy_location(project):
-            return project
         try:
             with _project_directory(project, create=True) as directory:
                 _check_marker_version(directory)
-                if "authority.lock" in namespace.names(directory):
+                entries = set(namespace.names(directory))
+                existing = _direct_destination_claim(directory)
+                if standalone and entries:
+                    if existing == mode:
+                        raise ProjectStorageError(
+                            "project_preparation_incomplete",
+                            "Managed initialization already claimed this folder. Inspect the original store.",
+                        )
                     raise conflicting()
+                if ORDINARY_PROJECT_CLAIM in entries and existing != mode:
+                    raise conflicting()
+                if not standalone and (
+                    entries
+                    & {
+                        "authority.lock",
+                        "authority-v1.json",
+                        "authority.sqlite3",
+                        "authority.sqlite3-wal",
+                        "authority.sqlite3-shm",
+                    }
+                    or (project / "authority" / "authority.sqlite3").is_file()
+                ):
+                    raise conflicting()
+                if not standalone and _LEGACY_DATABASE in entries and existing is None:
+                    return project
                 try:
-                    _write(directory, ORDINARY_PROJECT_CLAIM, b"")
+                    _write(directory, ORDINARY_PROJECT_CLAIM, mode)
                 except FileExistsError:
-                    if fresh or not _ordinary_destination_claim(directory):
+                    if (
+                        fresh
+                        or standalone
+                        or _direct_destination_claim(directory) != mode
+                    ):
                         raise conflicting() from None
         except OSError as exc:
             raise _publication_error(exc) from exc
@@ -696,6 +738,7 @@ def reserve(
     *,
     reference: Path | None = None,
     owner: Literal["cli", "rubric", "pairwise"] = "cli",
+    existing_only: bool = False,
 ) -> ProjectLocation:
     if (
         private_path(project.resolve())
@@ -706,15 +749,16 @@ def reserve(
     requested = project.resolve()
     if not os.path.lexists(_anchor()) and _marker_present(requested):
         raise unavailable()
-    with _profile(create=True) as active:
-        assert active is not None
+    with _profile(create=not existing_only) as active:
+        if active is None:
+            raise _no_saved_original()
         sidecar = _reference_path(reference) if reference is not None else None
         _check_reference_claim(
             active, sidecar, active[0] / _slot_name(project.resolve(), slot)
         )
         supplied = project
         project = _names(active, supplied, slot)
-        found = _binding_for(active, project, slot, repair=True)
+        found = _binding_for(active, project, slot, repair=not existing_only)
         if found is not None:
             path, binding = found
             if (
@@ -730,8 +774,17 @@ def reserve(
                 or binding.owner != owner
             ):
                 raise conflicting()
+            if existing_only:
+                if not binding.published or binding.seal is None:
+                    raise unavailable()
+                _verify_project_reference(project, binding)
+                return _location(path, binding)
         else:
             _reject_moved_slot(active, project, slot)
+            if existing_only:
+                if _registered_project(active, project) or _marker_present(project):
+                    raise conflicting()
+                raise _no_saved_original()
             if legacy_location(project) or (
                 _marker_present(project) and not _registered_project(active, project)
             ):
@@ -764,6 +817,12 @@ def reserve(
         if found is not None and not binding.published and binding.seal is None:
             binding = _protect_destination(path, binding)
         return _location(path, binding)
+
+
+def _no_saved_original() -> ProjectStorageError:
+    return ProjectStorageError(
+        "project_no_saved_original", "There is no saved original for this project."
+    )
 
 
 def _location(path: Path, binding: Binding) -> ProjectLocation:
@@ -911,12 +970,14 @@ def _legacy_guard(directory: int) -> None:
         raise conflicting()
 
 
-def _ordinary_destination_claim(directory: int) -> bool:
+def _direct_destination_claim(directory: int) -> bytes | None:
     try:
         with namespace.read(directory, ORDINARY_PROJECT_CLAIM) as descriptor:
-            return stat.S_ISREG(os.fstat(descriptor).st_mode)
+            if stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return os.read(descriptor, len(STANDALONE_MANAGED_CLAIM) + 1)
     except OSError:
-        return False
+        pass
+    return None
 
 
 def _complete_reservation(path: Path, reservation: Reservation) -> Binding:
@@ -940,19 +1001,12 @@ def _complete_reservation(path: Path, reservation: Reservation) -> Binding:
                 _guard(directory)
             except (OSError, ProjectStorageError):
                 entries = set(namespace.names(directory))
-                if (
-                    not entries
-                    & {
-                        "authority",
-                        "authority.lock",
-                        "authority-v1.json",
-                        "authority.sqlite3",
-                    }
-                    and not any(
-                        name.startswith(_PROJECT_MARKER_PREFIX) for name in entries
-                    )
-                    and _ordinary_destination_claim(directory)
-                ):
+                if not any(
+                    name.startswith(_PROJECT_MARKER_PREFIX) for name in entries
+                ) and _direct_destination_claim(directory) in {
+                    b"",
+                    STANDALONE_MANAGED_CLAIM,
+                }:
                     _discard_unmaterialized_reservation(path, reservation)
                     raise conflicting() from None
                 raise

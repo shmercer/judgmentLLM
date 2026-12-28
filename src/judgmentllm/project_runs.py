@@ -335,10 +335,18 @@ def reserve_preparation(
     *,
     reference: Path | None,
     owner: Literal["cli", "rubric", "pairwise"],
+    existing_only: bool = False,
 ) -> ProjectLocation:
     with _locked_preparation(
-        reserve(project, slot, reference=reference, owner=owner)
-    ) as (location, _):
+        reserve(
+            project, slot, reference=reference, owner=owner, existing_only=existing_only
+        )
+    ) as (location, sealed):
+        if existing_only and sealed is None:
+            raise ProjectStorageError(
+                "project_preparation_incomplete",
+                "This original has no verified preparation seal. Use its saved preparation to recover it.",
+            )
         return location
 
 
@@ -390,12 +398,18 @@ def ordinary_preparation_store(store: Path, run_id: str | None) -> Generator[Pat
 def admit_ordinary_registry(root: Path) -> None:
     """Claim the selected store when the historical writer first opens it."""
     selection = _ordinary_selection.get()
-    if selection is not None:
+    if selection is None:
+        if private_path(root) or (root / "registry.sqlite3").is_file():
+            return
+        require_standalone_initialization(root)
+        root.parent.mkdir(parents=True, exist_ok=True)
+        requested, expected, slot = root, root, _DEFAULT_SLOT
+    else:
         requested, expected, slot = selection
-        if root != expected or requested.resolve() != expected:
-            raise conflicting()
-        if claim_ordinary_store(requested, slot) != root:
-            raise conflicting()
+    if root != expected or requested.resolve() != expected:
+        raise conflicting()
+    if claim_ordinary_store(requested, slot) != root:
+        raise conflicting()
 
 
 @contextmanager
