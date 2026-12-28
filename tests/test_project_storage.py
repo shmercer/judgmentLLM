@@ -8,6 +8,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 from typer.testing import CliRunner
@@ -74,6 +75,111 @@ def test_pending_comparisons_share_one_sidecar_claim(project: Path) -> None:
     assert claim(Path(original.project)) == original
 
 
+@pytest.mark.parametrize("ordinary_first", [True, False])
+def test_ordinary_and_managed_preparations_share_a_claim(
+    project: Path, monkeypatch: pytest.MonkeyPatch, ordinary_first: bool
+) -> None:
+    ordinary_ready = Event()
+    write_ordinary = Event()
+    ordinary_written = Event()
+    original_write = project_storage._write  # pyright: ignore[reportPrivateUsage]
+    original_guard = project_storage._guard  # pyright: ignore[reportPrivateUsage]
+
+    def write(directory: int, name: str, data: bytes, *, replace: bool = False) -> None:
+        if name == ".judgmentllm-ordinary-claim-v1":
+            ordinary_ready.set()
+            assert write_ordinary.wait(10)
+        original_write(directory, name, data, replace=replace)
+        if name == ".judgmentllm-ordinary-claim-v1":
+            ordinary_written.set()
+
+    def guard(directory: int) -> None:
+        if ordinary_first:
+            write_ordinary.set()
+            assert ordinary_written.wait(10)
+        original_guard(directory)
+
+    def claim_ordinary() -> Path | str:
+        try:
+            return project_storage.claim_ordinary_store(project, "alpha")
+        except project_storage.ProjectStorageError as error:
+            return error.project_code
+
+    monkeypatch.setattr(project_storage, "_write", write)
+    monkeypatch.setattr(project_storage, "_guard", guard)
+    managed = None
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        ordinary = worker.submit(claim_ordinary)
+        try:
+            assert ordinary_ready.wait(10)
+            if ordinary_first:
+                with pytest.raises(project_storage.ProjectStorageError) as failure:
+                    project_storage.reserve(project, "alpha")
+                assert failure.value.project_code == "project_binding_conflict"
+            else:
+                managed = project_storage.reserve(project, "alpha")
+        finally:
+            write_ordinary.set()
+        direct = ordinary.result(timeout=10)
+
+    if ordinary_first:
+        assert direct == project
+        assert (project / ".judgmentllm-ordinary-claim-v1").is_file()
+        assert not (project / "registry.sqlite3").exists()
+        assert project_storage.inventory(project) == ()
+    else:
+        assert managed is not None
+        assert direct == "project_binding_conflict"
+        assert (project / "registry.sqlite3").is_dir()
+        assert [item.original for item in project_storage.inventory(project)] == [
+            managed.original
+        ]
+
+
+def test_managed_claim_interruption_preserves_one_reservation(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    materialize = project_storage._insert_binding  # pyright: ignore[reportPrivateUsage]
+
+    def interrupted(path: Path, binding: project_storage.Binding) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(project_storage, "_insert_binding", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        project_storage.reserve(project, "alpha")
+    (pending,) = project_storage.inventory(project)
+    assert pending.state == "reserved"
+    with pytest.raises(project_storage.ProjectStorageError):
+        project_storage.claim_ordinary_store(project, "alpha")
+    monkeypatch.setattr(project_storage, "_insert_binding", materialize)
+    assert project_storage.reserve(project, "alpha").original == pending.original
+    assert (project / "registry.sqlite3").is_dir()
+
+
+def test_ordinary_claim_interruption_does_not_grant_managed_preparation(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_check = project_storage.require_standalone_initialization
+
+    def interrupted(path: Path) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        project_storage, "require_standalone_initialization", interrupted
+    )
+    with pytest.raises(KeyboardInterrupt):
+        project_storage.claim_ordinary_store(project, "alpha")
+    assert (project / ".judgmentllm-ordinary-claim-v1").is_file()
+    assert not (project / "registry.sqlite3").exists()
+    with pytest.raises(project_storage.ProjectStorageError):
+        project_storage.reserve(project, "alpha")
+    monkeypatch.setattr(
+        project_storage, "require_standalone_initialization", original_check
+    )
+    assert project_storage.claim_ordinary_store(project, "alpha") == project
+    assert project_storage.inventory(project) == ()
+
+
 def test_stale_profile_never_allocates_a_new_root(project: Path) -> None:
     first = project_storage.reserve(project, "alpha")
     profile = Path(first.workspace).parents[2]
@@ -132,6 +238,18 @@ def test_standalone_initializer_refuses_registered_project_addresses(
         assert reply.exit_code != 0
         assert json.loads(reply.stdout)["data"]["project_storage"]["code"] == code
         assert not (store / "authority.sqlite3").exists()
+
+    # A surviving unknown reference also blocks initialization after the
+    # account registers a different project.
+    unknown = project.with_name("unknown-reference")
+    unknown.mkdir()
+    (unknown / ".judgmentllm-project-v999").mkdir()
+    reply = CliRunner().invoke(app, ["runs", "init", "--store", str(unknown), "--json"])
+    assert reply.exit_code != 0
+    assert json.loads(reply.stdout)["data"]["project_storage"]["code"] == (
+        "project_authority_unavailable"
+    )
+    assert not (unknown / "authority.sqlite3").exists()
 
 
 def _directory_alias(alias: Path, target: Path) -> None:

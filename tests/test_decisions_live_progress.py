@@ -20,7 +20,7 @@ from test_openai_decisions_sdk import spec_for
 from typer.testing import CliRunner
 
 import judgmentllm
-from judgmentllm import get_run, storage
+from judgmentllm import get_run, project_storage, storage
 from judgmentllm._live_progress import LiveProgressReporter
 from judgmentllm.cli import app
 from judgmentllm.cli_controls import ControlEnvelope
@@ -513,6 +513,11 @@ def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
         "managed-decisions-retry-v1",
         "generative-original-live-v1",
         "managed-generative-live-retry-v1",
+        *(
+            ["private-project-storage-v1", "ordinary-project-claim-v1"]
+            if project_storage.supported()
+            else []
+        ),
     ]
     help_result = CliRunner().invoke(
         app, ["runs", "start", "--help"], terminal_width=120

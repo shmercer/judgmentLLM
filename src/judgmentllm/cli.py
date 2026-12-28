@@ -166,7 +166,12 @@ def main(
             )
         )
         if project_storage.supported():
-            protocols.append(project_storage.PROJECT_PROTOCOL)
+            protocols.extend(
+                (
+                    project_storage.PROJECT_PROTOCOL,
+                    project_storage.ORDINARY_PROJECT_CLAIM_PROTOCOL,
+                )
+            )
         typer.echo(json.dumps(protocols))
         raise typer.Exit()
     if ctx.invoked_subcommand is None:
@@ -368,7 +373,13 @@ def execution_capabilities(json_output: JsonOption = False) -> None:
         value = ExecutionCapabilitiesV1()
         if project_storage.supported():
             value = value.model_copy(
-                update={"features": (*value.features, project_storage.PROJECT_PROTOCOL)}
+                update={
+                    "features": (
+                        *value.features,
+                        project_storage.PROJECT_PROTOCOL,
+                        project_storage.ORDINARY_PROJECT_CLAIM_PROTOCOL,
+                    )
+                }
             )
         return value
 
@@ -528,11 +539,11 @@ def run_command(
             and mock_fixture is None
             and not mock_no_retrieval
             and not mock_no_reconciliation
-            and project_runs.uses_project_storage(public)
             and isinstance(spec, RunSpecV3)
             and (spec.provider, spec.endpoint) in ORIGINAL_LIVE_ROUTES
             and spec.execution.mode in {"live", "bulk_live"}
             and not spec.execution.original_only
+            and project_runs.uses_project_storage(public, ordinary_eligible=True)
         ):
             prepared = project_runs.prepare(
                 public,
@@ -570,7 +581,7 @@ def run_command(
             and mock_fixture is None
             and not mock_no_retrieval
             and not mock_no_reconciliation
-            and project_runs.uses_project_storage(public)
+            and project_runs.uses_project_storage(public, ordinary_eligible=True)
         ):
             if scoring_receipt and spec.task_kind != "rubric":
                 raise LifecycleError(
@@ -606,23 +617,24 @@ def run_command(
                     else None,
                 )
         project_runs.require_public_launch(public, run_id)
-        return _run_config(
-            config,
-            store=store,
-            progress=progress,
-            mock=_mock(
-                mock_ledger, mock_fixture, mock_no_retrieval, mock_no_reconciliation
-            ),
-            on_mode=on_mode,
-            progress_jsonl=live_progress
-            if terminal_progress_enabled()
-            or progress_jsonl
-            and (not scoring_receipt or os.name == "posix")
-            else None,
-            grouped_progress_only=scoring_receipt,
-            run_id=run_id,
-            decisions_progress=decisions_progress if progress_v2 else None,
-        )
+        with project_runs.ordinary_preparation_store(public, run_id) as selected:
+            return _run_config(
+                config,
+                store=selected,
+                progress=progress,
+                mock=_mock(
+                    mock_ledger, mock_fixture, mock_no_retrieval, mock_no_reconciliation
+                ),
+                on_mode=on_mode,
+                progress_jsonl=live_progress
+                if terminal_progress_enabled()
+                or progress_jsonl
+                and (not scoring_receipt or os.name == "posix")
+                else None,
+                grouped_progress_only=scoring_receipt,
+                run_id=run_id,
+                decisions_progress=decisions_progress if progress_v2 else None,
+            )
 
     perform(operation, processing=True)
 
@@ -874,50 +886,52 @@ def runs_prepare(
                         identifier, store=root, control_preflight=True
                     ),
                 )
-        if project_runs.uses_project_storage(store):
-            spec = load_run_spec(config)
-            if isinstance(spec, RunSpecV4) and spec.provider != "mock":
-                binding = (
-                    DecisionsPreparationBindingV1.model_validate(
-                        dict(
-                            provider=expect_provider,
-                            endpoint=expect_endpoint,
-                            config_sha256=expect_config_sha256,
-                        )
+        spec = load_run_spec(config)
+        if (
+            isinstance(spec, RunSpecV4)
+            and spec.provider != "mock"
+            and project_runs.uses_project_storage(store, ordinary_eligible=True)
+        ):
+            binding = (
+                DecisionsPreparationBindingV1.model_validate(
+                    dict(
+                        provider=expect_provider,
+                        endpoint=expect_endpoint,
+                        config_sha256=expect_config_sha256,
                     )
-                    if guarded
-                    else None
                 )
-                if automatic_retry:
-                    raise LifecycleError(
-                        "usage", "Automatic retry requires generative live preparation."
-                    )
-                if binding is not None and (
-                    binding.provider != spec.provider
-                    or binding.endpoint != spec.endpoint
-                ):
-                    raise LifecycleError(
-                        "validation",
-                        "The supplied configuration does not match its preparation binding.",
-                    )
-                return project_runs.prepare(
-                    store,
-                    run,
-                    config,
-                    _decisions_project_controls(preparation_identity, binding),
-                    expected_config_sha256=binding.config_sha256 if binding else None,
-                    build=lambda source, root, identifier: _build_project_decisions(
-                        source,
-                        root,
-                        identifier,
-                        identity=preparation_identity,
-                        expected=binding,
-                    ),
-                    reopen=lambda root, identifier: _get_run_status(
-                        identifier, store=root, control_preflight=True
-                    ),
+                if guarded
+                else None
+            )
+            if automatic_retry:
+                raise LifecycleError(
+                    "usage", "Automatic retry requires generative live preparation."
                 )
-        with project_runs.private_preparation_store(store, run) as catalog:
+            if binding is not None and (
+                binding.provider != spec.provider or binding.endpoint != spec.endpoint
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "The supplied configuration does not match its preparation binding.",
+                )
+            return project_runs.prepare(
+                store,
+                run,
+                config,
+                _decisions_project_controls(preparation_identity, binding),
+                expected_config_sha256=binding.config_sha256 if binding else None,
+                build=lambda source, root, identifier: _build_project_decisions(
+                    source,
+                    root,
+                    identifier,
+                    identity=preparation_identity,
+                    expected=binding,
+                ),
+                reopen=lambda root, identifier: _get_run_status(
+                    identifier, store=root, control_preflight=True
+                ),
+            )
+        with project_runs.ordinary_preparation_store(store, run) as catalog:
             return prepare_at(config, catalog, run)
 
     perform(operation, inspect_on_error=not guarded)
@@ -930,6 +944,25 @@ class ProjectFind(StrictModel):
 class ProjectList(StrictModel):
     runs: tuple[project_storage.ProjectLocation, ...]
     next_cursor: str | None = None
+
+
+class OrdinaryProjectClaim(StrictModel):
+    store: str
+
+
+@runs_app.command("project-claim-ordinary")
+def claim_ordinary_project(
+    store: Annotated[Path, typer.Option("--store", help="New ordinary run location.")],
+    run: HandoffRunOption,
+    json_output: JsonOption = False,
+) -> None:
+    """Claim an ordinary destination before a compatible client stages inputs."""
+    perform(
+        lambda: OrdinaryProjectClaim(
+            store=str(project_storage.claim_ordinary_store(store, run, fresh=True))
+        ),
+        inspect_on_error=False,
+    )
 
 
 class ProjectRunPage(RunPage):

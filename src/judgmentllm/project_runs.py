@@ -7,6 +7,7 @@ import json
 import os
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal, TypeVar
@@ -24,14 +25,19 @@ from judgmentllm.models import StrictModel
 from judgmentllm.persistence._authority_io import sync_file, verified_descriptor
 from judgmentllm.persistence.authority import directory_uses_authority
 from judgmentllm.persistence.authority_repository import AuthorityRepository
+from judgmentllm.persistence.authority_runtime import (
+    AuthorityRuntimeError,
+    managed_runtime_candidate,
+    require_authority_runtime,
+)
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import NotFoundError, PersistenceError
 from judgmentllm.persistence.namespace import sync_directory_path
 from judgmentllm.project_storage import (
-    PROJECT_MARKER,
     ProjectLocation,
     ProjectStorageError,
     attach,
+    claim_ordinary_store,
     confirm_catalog,
     conflicting,
     find_original,
@@ -51,6 +57,9 @@ from judgmentllm.project_storage import (
 
 _Result = TypeVar("_Result", bound=StrictModel)
 _DEFAULT_SLOT = "$default"
+_ordinary_selection: ContextVar[tuple[Path, Path, str] | None] = ContextVar(
+    "_ordinary_selection", default=None
+)
 
 
 def _copy_input(source: Path, target: Path) -> str:
@@ -265,15 +274,22 @@ def saved_directory_run(directory: Path, store: Path | None) -> tuple[Path, str]
     return catalog, identifier
 
 
-def uses_project_storage(project: Path) -> bool:
+def uses_project_storage(project: Path, *, ordinary_eligible: bool = False) -> bool:
     root = project.resolve()
     if private_path(root) and project.absolute() != root:
         raise conflicting()
     if not supported() or private_path(root):
         return False
-    if os.path.lexists(root / PROJECT_MARKER):
-        return True
-    return not legacy_location(root)
+    if legacy_location(root):
+        return False
+    return not ordinary_eligible or managed_runtime_candidate()
+
+
+def _require_project_runtime() -> None:
+    try:
+        require_authority_runtime()
+    except AuthorityRuntimeError as error:
+        raise LifecycleError("unsupported_capability", str(error)) from None
 
 
 def _sealed_preparation_catalog(
@@ -352,14 +368,50 @@ def private_preparation_store(store: Path, run_id: str | None) -> Generator[Path
 
 
 @contextmanager
+def ordinary_preparation_store(store: Path, run_id: str | None) -> Generator[Path]:
+    """Pin ordinary admission to the exact public store before local preparation."""
+    with private_preparation_store(store, run_id) as selected:
+        root = selected.resolve()
+        if private_path(root):
+            yield selected
+            return
+        require_standalone_initialization(root)
+        token = _ordinary_selection.set((selected, root, run_id or _DEFAULT_SLOT))
+        try:
+            yield selected
+        finally:
+            _ordinary_selection.reset(token)
+
+
+def admit_ordinary_registry(root: Path) -> None:
+    """Claim the selected store when the historical writer first opens it."""
+    selection = _ordinary_selection.get()
+    if selection is not None:
+        requested, expected, slot = selection
+        if root != expected or requested.resolve() != expected:
+            raise conflicting()
+        if claim_ordinary_store(requested, slot) != root:
+            raise conflicting()
+
+
+@contextmanager
 def preparation_identity_store(
     project: Path, slot: str
 ) -> Generator[tuple[Path, bool]]:
     """Select the original catalog before issuing a pre-prepare identity."""
-    if not uses_project_storage(project):
-        with private_preparation_store(project, slot) as store:
+    if not private_path(project.resolve()) and not legacy_location(project.resolve()):
+        existing = lookup(project, slot)
+        if existing is not None:
+            with _locked_preparation(existing) as (location, sealed):
+                if sealed is None:
+                    _require_project_runtime()
+                yield sealed or Path(location.workspace) / "catalog", sealed is None
+            return
+    if not uses_project_storage(project, ordinary_eligible=True):
+        with ordinary_preparation_store(project, slot) as store:
             yield store, False
         return
+    _require_project_runtime()
     with _locked_preparation(reserve(project, slot)) as (location, sealed):
         yield sealed or Path(location.workspace) / "catalog", sealed is None
 
@@ -425,6 +477,7 @@ def prepare(
     reopen: Callable[[Path, str], _Result],
     expected_config_sha256: str | None = None,
 ) -> _Result:
+    _require_project_runtime()
     slot = run_id if run_id is not None else _DEFAULT_SLOT
     with _stage_original(project, slot, config, controls, expected_config_sha256) as (
         location,

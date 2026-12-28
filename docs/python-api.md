@@ -557,6 +557,11 @@ capability restrictions. Changed generation settings or newly known incompatible
 capabilities block further preparation without rewriting original evidence.
 Matching generation settings alone do not authorize continuation.
 
+For a sealed managed run, pass the same project folder and run ID you used in
+the CLI. The returned session uses the verified original and is read-only.
+Close it when you finish inspecting the original. Frozen-snapshot authorization
+and recovery of unsealed preparations apply to direct stores.
+
 Full capture retains exact verified snapshots. Changed or missing originals block
 reopening by default; explicit `use_frozen_snapshot=True` authorizes the original
 verified snapshots and records that authorization in the audit trail. Missing or

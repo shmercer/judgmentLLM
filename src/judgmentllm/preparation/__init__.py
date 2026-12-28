@@ -1820,7 +1820,33 @@ def open_prepared_run(
     A registered prior authorization is evidence only. An unsealed published
     manifest can finish sealing only after full independent verification under
     ownership. Any earlier interrupted preparation requires a new run.
+
+    A managed project opens a sealed, read-only session. Close it or use it as
+    a context manager to release the original and its retained read scope.
     """
+    from judgmentllm._lifecycle_store import status_repository
+    from judgmentllm.persistence.authority import directory_uses_authority
+    from judgmentllm.project_runs import pinned_operation
+
+    with ExitStack() as opened:
+        root = opened.enter_context(pinned_operation(Path(store), run_id, sends=False))
+        if directory_uses_authority(root):
+            repository = opened.enter_context(status_repository(root))
+            prepared = _reopen_prepared_run(
+                repository,
+                run_id,
+                scope=None,
+                spec=spec,
+                capabilities=capabilities,
+                capability_resolver=capability_resolver,
+                use_frozen_snapshot=use_frozen_snapshot,
+                owner_token=owner_token,
+                transport_context=transport_context,
+                gemini_owner_token=_gemini_owner_token,
+                indexed_openai_batch=_indexed_openai_batch,
+            )
+            prepared._hold_original_scope(opened.pop_all())  # pyright: ignore[reportPrivateUsage]
+            return prepared
     with ReadOnlyRepository(store) as inspection:
         _preflight_v12_write(inspection, run_id)
         root = inspection.root

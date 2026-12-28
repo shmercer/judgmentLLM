@@ -23,6 +23,11 @@ The original remains in verified private local storage. For earlier versions
 that used a direct run store, keep its recorded location and matching
 installation.
 
+An ordinary backend without managed execution support can still prepare an
+eligible ordinary run in a fresh location. A registered or unavailable project
+continues to require its original private storage. A failed lookup or a missing
+reference cannot turn it into a new direct run.
+
 Use `rubricLLM::list_scoring_runs()` or `pairwiseLLM::list_pairwise_runs()`
 to find originals, including ones outside the default study folder. An
 explicit `path` can select the former location of a missing project. The
@@ -74,6 +79,12 @@ you intend to share. A verified detached export can be
 opened separately and does not carry permission to continue execution. A
 project reference is not a backup. If private records disappear, retain any
 surviving reference while diagnosing the loss.
+
+The software can detect prior work while any of its private records or durable
+project references survives. If all private and public records are permanently
+lost, it cannot establish whether that location was previously used. A new
+preparation in that situation may belong to an experiment that already incurred
+provider charges.
 
 To delete private captured evidence deliberately, first verify the original run
 and its seal. The CLI `runs project-delete` accepts the saved local original

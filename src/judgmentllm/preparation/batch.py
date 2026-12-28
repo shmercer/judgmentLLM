@@ -9,7 +9,7 @@ from hashlib import sha256
 from io import BytesIO
 from itertools import islice
 from tempfile import TemporaryFile
-from typing import TYPE_CHECKING, Any, BinaryIO, Literal, TypeGuard
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, TypeGuard, cast
 
 from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
 from judgmentllm.batch_models import (
@@ -34,6 +34,7 @@ from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ResponseItem
 from judgmentllm.output_commitments import SchemaSelectionV2
 from judgmentllm.persistence.artifacts import open_regular_file
+from judgmentllm.persistence.authority_content import ManagedReceiptStore
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -165,7 +166,7 @@ def _row_fingerprint(
 
 
 def verified_shard_rows(
-    store: ArtifactStore,
+    store: ArtifactStore | ManagedReceiptStore,
     shard: BatchShardV1,
     members: Iterable[BatchMemberV1],
     *,
@@ -175,9 +176,6 @@ def verified_shard_rows(
     prefix, separator, suffix, media = shard_framing(shard.context)
     if shard.input.media_type != media:
         raise IntegrityError("Batch input media type differs from its framing")
-    path = store.verify(shard.input)
-    if path is None:
-        raise IntegrityError("Batch shard input was not retained")
 
     fingerprints: list[tuple[int, str]] = []
     digest = sha256()
@@ -188,7 +186,14 @@ def verified_shard_rows(
         if copy_chunk is not None:
             copy_chunk(chunk)
 
-    with open_regular_file(path, byte_length=remaining) as stream:
+    if isinstance(store, ManagedReceiptStore):
+        source = store.open_verified(shard.input, max_bytes=remaining)
+    else:
+        path = store.verify(shard.input)
+        if path is None:
+            raise IntegrityError("Batch shard input was not retained")
+        source = open_regular_file(path, byte_length=remaining)
+    with source as stream:
         for position, member in enumerate(members):
             frame = separator if position else prefix
             if stream.read(len(frame)) != frame:
@@ -196,7 +201,10 @@ def verified_shard_rows(
             observe(frame)
             remaining -= len(frame)
             size, row_sha256 = _row_fingerprint(
-                stream, remaining, observe, jsonl=media == "application/x-ndjson"
+                cast("BufferedReader", stream),
+                remaining,
+                observe,
+                jsonl=media == "application/x-ndjson",
             )
             if (size, row_sha256) != (member.row_bytes, member.row_sha256):
                 raise IntegrityError(

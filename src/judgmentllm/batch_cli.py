@@ -835,7 +835,9 @@ def register_commands(app: typer.Typer) -> None:
                     ("anthropic", "messages"),
                     ("gemini", "models.generate_content"),
                 }
-                and project_runs.uses_project_storage(project)
+                and project_runs.uses_project_storage(
+                    project, ordinary_eligible=not automatic_retry
+                )
             ):
 
                 def build(
@@ -861,8 +863,8 @@ def register_commands(app: typer.Typer) -> None:
                         identifier, store=catalog
                     ),
                 )
-            with project_runs.private_preparation_store(project, run):
-                return prepare_at(config, store, run)
+            with project_runs.ordinary_preparation_store(project, run) as selected:
+                return prepare_at(config, selected, run)
 
         perform(operation)
 

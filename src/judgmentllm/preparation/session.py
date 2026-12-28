@@ -225,6 +225,7 @@ class PreparedRun:
         self._context: _VerifiedContext | None = None
         self._handles: dict[str, BinaryIO] = {}
         self._detached_sources: dict[str, BinaryIO] = {}
+        self._original_scope = ExitStack()
         self._by_id = {s.source_id: s for s in manifest.sources}
         self._closed = False
         self._authorized_sources = authorized_sources
@@ -289,11 +290,15 @@ class PreparedRun:
         # ExitStack runs every closer even when an earlier descriptor close
         # fails. The repository must outlive, then close after, all source files.
         with ExitStack() as cleanup:
+            cleanup.callback(self._original_scope.close)
             cleanup.callback(self.repository.close)
             for stream in self._detached_sources.values():
                 cleanup.callback(stream.close)
             self._detached_sources.clear()
             self._close_source_handles()
+
+    def _hold_original_scope(self, scope: ExitStack) -> None:
+        self._original_scope.enter_context(scope)
 
     def __enter__(self) -> PreparedRun:
         return self

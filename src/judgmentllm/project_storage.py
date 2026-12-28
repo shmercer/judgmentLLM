@@ -32,8 +32,10 @@ from judgmentllm.persistence.models import PersistenceError
 from judgmentllm.persistence.namespace import sync_directory_path
 
 PROJECT_PROTOCOL = "private-project-storage-v1"
+ORDINARY_PROJECT_CLAIM_PROTOCOL = "ordinary-project-claim-v1"
 PROJECT_MARKER = ".judgmentllm-project-v1"
 _PROJECT_MARKER_PREFIX = ".judgmentllm-project-"
+_ORDINARY_CLAIM = ".judgmentllm-ordinary-claim-v1"
 _LEGACY_MARKER = "authority-v1.json"
 _LEGACY_DATABASE = "registry.sqlite3"
 _RECORD_LIMIT = 32_768
@@ -221,7 +223,13 @@ def _profile(*, create: bool) -> Generator[tuple[Path, Profile] | None]:
         return
     anchor = _anchor()
     try:
-        if not os.path.lexists(anchor):
+        try:
+            anchor.lstat()
+        except FileNotFoundError:
+            # A missing or inaccessible account home does not establish that
+            # the account has never had a private profile.
+            with namespace.directory(anchor.parent):
+                pass
             if not create:
                 yield None
                 return
@@ -353,6 +361,20 @@ def _save_reservation(
         _write(directory, path.name, _bytes(reservation), replace=replace)
 
 
+def _discard_unmaterialized_reservation(path: Path, reservation: Reservation) -> None:
+    if (
+        reservation.materialized
+        or os.path.lexists(path)
+        or _read_reservation(path) != reservation
+    ):
+        raise unavailable()
+    with namespace.directory(
+        path.parent.parent / "reservations", writable=True
+    ) as directory:
+        namespace.unlink(directory, path.name)
+        namespace.barrier(directory)
+
+
 def _slot_paths(slots: Path, profile: Profile) -> list[Path]:
     visible = {p for p in slots.iterdir() if not p.name.startswith("alias-")}
     if profile.roster_identity is None:
@@ -427,19 +449,34 @@ def _legacy_store(project: Path) -> bool:
     )
 
 
+def _ordinary_claim_mode(project: Path) -> int | None:
+    try:
+        return (project / _ORDINARY_CLAIM).lstat().st_mode
+    except FileNotFoundError:
+        return None
+
+
 def legacy_location(project: Path) -> bool:
     if _marker_present(project):
         return False
-    return _legacy_store(project) or any(
-        (directory / "authority.lock").is_file()
-        or (directory / "authority-v1.json").is_file()
-        for directory in (project, project / "authority")
+    claim_mode = _ordinary_claim_mode(project)
+    return (
+        (claim_mode is not None and stat.S_ISREG(claim_mode))
+        or _legacy_store(project)
+        or any(
+            (directory / "authority.lock").is_file()
+            or (directory / "authority-v1.json").is_file()
+            for directory in (project, project / "authority")
+        )
     )
 
 
 def _marker_present(project: Path) -> bool:
     # An original legacy managed catalog also carries its historical guard.
     # Its existing reader still verifies the catalog and its generation.
+    claim_mode = _ordinary_claim_mode(project)
+    if claim_mode is not None and not stat.S_ISREG(claim_mode):
+        return True
     if (project / _LEGACY_DATABASE).is_dir() and not _legacy_store(project):
         return True
     try:
@@ -469,8 +506,7 @@ def _binding_for(
             return None
         if not repair or record.materialized:
             raise unavailable()
-        _insert_binding(path, record.initial)
-        return path, record.initial
+        return path, _complete_reservation(path, record)
     if profile.roster_identity is not None and record is None:
         raise unavailable()
     try:
@@ -527,24 +563,66 @@ def require_standalone_initialization(project: Path) -> None:
         return
     project = project.resolve()
     with _profile(create=False) as active:
-        if active is None:
-            return
-        if _registered_project(active, project):
+        if active is not None:
+            _require_unbound(active, project)
+        if _marker_present(project):
+            raise unavailable()
+
+
+def _require_unbound(active: tuple[Path, Profile], project: Path) -> None:
+    if _registered_project(active, project):
+        raise ProjectStorageError(
+            "project_run_selection_required",
+            "Use the project reference and saved run ID to keep the original run.",
+        )
+    try:
+        identity = namespace.named_identity(project)
+    except FileNotFoundError:
+        return
+    if any(binding.directory == identity for _, binding, _ in _reservations(active)):
+        raise ProjectStorageError(
+            "project_moved",
+            "This folder belongs to a saved original. Attach that original at the new location.",
+        )
+
+
+def claim_ordinary_store(project: Path, slot: str, *, fresh: bool = False) -> Path:
+    """Claim the same name that excludes a competing managed preparation."""
+    if not supported():
+        if fresh:
             raise ProjectStorageError(
-                "project_run_selection_required",
-                "Use the project reference and saved run ID to keep the original run.",
+                "project_publication_unsupported",
+                "This backend cannot safely claim a new ordinary destination on this platform.",
             )
+        return project
+    with _profile(create=False) as active:
+        project = (
+            _names(active, project, slot) if active is not None else project.resolve()
+        )
+        if active is not None:
+            _require_unbound(active, project)
+        if _marker_present(project) or private_path(project):
+            raise unavailable()
+        if fresh and os.path.lexists(project):
+            raise conflicting()
+        if legacy_location(project):
+            return project
         try:
-            identity = namespace.named_identity(project)
-        except FileNotFoundError:
-            return
-        if any(
-            binding.directory == identity for _, binding, _ in _reservations(active)
-        ):
-            raise ProjectStorageError(
-                "project_moved",
-                "This folder belongs to a saved original. Attach that original at the new location.",
-            )
+            with _project_directory(project, create=True) as directory:
+                _check_marker_version(directory)
+                if "authority.lock" in namespace.names(directory):
+                    raise conflicting()
+                try:
+                    _write(directory, _ORDINARY_CLAIM, b"")
+                except FileExistsError:
+                    if fresh or not _ordinary_destination_claim(directory):
+                        raise conflicting() from None
+        except OSError as exc:
+            raise _publication_error(exc) from exc
+    # The first managed profile can have been provisioned concurrently before
+    # the ordinary catalog claimed its public name.
+    require_standalone_initialization(project)
+    return project
 
 
 def _names(
@@ -632,7 +710,8 @@ def reserve(
         _check_reference_claim(
             active, sidecar, active[0] / _slot_name(project.resolve(), slot)
         )
-        project = _names(active, project, slot, register=True)
+        supplied = project
+        project = _names(active, supplied, slot)
         found = _binding_for(active, project, slot, repair=True)
         if found is not None:
             path, binding = found
@@ -675,8 +754,12 @@ def reserve(
                 directory=identity,
                 creating_directory=identity is None,
             )
-            _insert_binding(path, binding)
-        if not binding.published and binding.seal is None:
+            reservation = Reservation(initial=binding)
+            _save_reservation(path, reservation)
+            binding = _complete_reservation(path, reservation)
+        if not _same_path(_names(active, supplied, slot, register=True), project):
+            raise conflicting()
+        if found is not None and not binding.published and binding.seal is None:
             binding = _protect_destination(path, binding)
         return _location(path, binding)
 
@@ -818,12 +901,63 @@ def _legacy_in_progress(directory: int) -> bool:
 def _legacy_guard(directory: int) -> None:
     if _legacy_in_progress(directory):
         raise conflicting()
-    for name in ("authority.lock", _LEGACY_DATABASE):
+    for name in (_ORDINARY_CLAIM, _LEGACY_DATABASE, "authority.lock"):
         namespace.make_directory(directory, name)
         with namespace.child_directory(directory, name):
             pass
     if _legacy_in_progress(directory):
         raise conflicting()
+
+
+def _ordinary_destination_claim(directory: int) -> bool:
+    try:
+        with namespace.read(directory, _ORDINARY_CLAIM) as descriptor:
+            return stat.S_ISREG(os.fstat(descriptor).st_mode)
+    except OSError:
+        return False
+
+
+def _complete_reservation(path: Path, reservation: Reservation) -> Binding:
+    binding = reservation.initial
+    project = Path(binding.project)
+    try:
+        with _project_directory(
+            project, create=binding.creating_directory
+        ) as directory:
+            identity = namespace.directory_identity(directory)
+            if binding.directory is not None and binding.directory != identity:
+                raise conflicting()
+            if binding.directory is None:
+                binding = binding.model_copy(
+                    update={"directory": identity, "creating_directory": False}
+                )
+                reservation = reservation.model_copy(update={"initial": binding})
+                _save_reservation(path, reservation, replace=True)
+            _check_marker_version(directory)
+            try:
+                _guard(directory)
+            except (OSError, ProjectStorageError):
+                entries = set(namespace.names(directory))
+                if (
+                    not entries
+                    & {
+                        "authority",
+                        "authority.lock",
+                        "authority-v1.json",
+                        "authority.sqlite3",
+                    }
+                    and not any(
+                        name.startswith(_PROJECT_MARKER_PREFIX) for name in entries
+                    )
+                    and _ordinary_destination_claim(directory)
+                ):
+                    _discard_unmaterialized_reservation(path, reservation)
+                    raise conflicting() from None
+                raise
+    except OSError as exc:
+        raise _publication_error(exc) from exc
+    _insert_binding(path, binding)
+    return binding
 
 
 def _protect_destination(path: Path, binding: Binding) -> Binding:

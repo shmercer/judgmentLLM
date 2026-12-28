@@ -245,7 +245,9 @@ def test_receipt_projection_validates_selected_fields_and_keeps_diagnostics_priv
 
 @pytest.mark.parametrize("failure", ["execution", "interrupt"])
 def test_failure_is_original_and_never_polls_status(
-    monkeypatch: pytest.MonkeyPatch, failure: Literal["execution", "interrupt"]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure: Literal["execution", "interrupt"],
 ) -> None:
     def fail_service(*args: object, **kwargs: object) -> None:
         if failure == "interrupt":
@@ -261,8 +263,10 @@ def test_failure_is_original_and_never_polls_status(
 
     monkeypatch.setattr(cli, "_run_config", fail_service)
     monkeypatch.setattr(cli_controls, "_get_run_status", no_status)
+    config = configuration(tmp_path)
     observed = receipt(
-        ["run", "--config", "unused"], 130 if failure == "interrupt" else 1
+        ["run", "--config", str(config), "--store", str(tmp_path / "store")],
+        130 if failure == "interrupt" else 1,
     )
     assert observed.status == "error"
     assert observed.run_id is None and observed.run_status is None
