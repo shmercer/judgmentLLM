@@ -17,9 +17,9 @@ rubric=$(realpath -e "$2") || fail 'rubricLLM checkout path is unavailable'
 pairwise=$(realpath -e "$3") || fail 'pairwiseLLM checkout path is unavailable'
 test "$(git -C "$producer" rev-parse HEAD)" = 4d03baa5428ba4c5bdcfe7de747e52a13f0b597d ||
   fail 'producer checkout does not match its exact commit'
-test "$(git -C "$rubric" rev-parse HEAD)" = dbc255397fab5c77f398038a7499b9d4a7860319 ||
+test "$(git -C "$rubric" rev-parse HEAD)" = f390618fdbcb014160e724a95a09acdbb7e3263f ||
   fail 'rubricLLM checkout does not match its exact commit'
-test "$(git -C "$pairwise" rev-parse HEAD)" = 7615705bc6102faf24d81282f68e37ecb11d5f1d ||
+test "$(git -C "$pairwise" rev-parse HEAD)" = 166db2d20c712af6d579dbbb22c3cd2e68571c14 ||
   fail 'pairwiseLLM checkout does not match its exact commit'
 test "$(git -C "$producer" show -s --format=%ct HEAD)" = 1798431209 ||
   fail 'producer commit timestamp does not match the reviewed build epoch'

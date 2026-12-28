@@ -82,13 +82,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: shmercer/rubricLLM
-          ref: dbc255397fab5c77f398038a7499b9d4a7860319
+          ref: f390618fdbcb014160e724a95a09acdbb7e3263f
           path: rubricllm
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: shmercer/pairwiseLLM
-          ref: 7615705bc6102faf24d81282f68e37ecb11d5f1d
+          ref: 166db2d20c712af6d579dbbb22c3cd2e68571c14
           path: pairwisellm
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
