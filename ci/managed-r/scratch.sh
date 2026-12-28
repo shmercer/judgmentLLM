@@ -55,6 +55,16 @@ prepare_project_profile() {
   printf 'mounted-profile=%s\n' "$anchor" >> "$GITHUB_OUTPUT"
   findmnt -n -o TARGET,FSTYPE,OPTIONS -T "$anchor"
   is_qualified "$anchor"
+  # Standard has already synced its CLI. The managed R job provisions
+  # this same empty mount later, with its own verified installation.
+  if [[ -n "${2:-}" ]]; then
+    mountpoint -q "$anchor"
+    local contents
+    contents=$(ls -A -- "$anchor")
+    [[ -z "$contents" ]]
+    "$2" runs project-reserve --store "$1/profile-bootstrap" \
+      --run ci-profile-bootstrap --json
+  fi
 }
 
 scratch=$(select_scratch)
@@ -62,5 +72,5 @@ findmnt -n -o TARGET,FSTYPE,OPTIONS -T "$scratch"
 is_qualified "$scratch"
 printf 'directory=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
 if [[ "${1:-}" == --project-profile ]]; then
-  prepare_project_profile "$scratch"
+  prepare_project_profile "$scratch" "${2:-}"
 fi

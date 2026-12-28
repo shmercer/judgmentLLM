@@ -43,7 +43,7 @@ jobs:
       - &managed-scratch
         name: Select qualified ext4 scratch for local project tests
         id: managed-scratch
-        run: bash ci/managed-r/scratch.sh --project-profile
+        run: bash ci/managed-r/scratch.sh --project-profile .venv/bin/judgmentllm
       - env:
           ORDINARY_SHARD: ${{ matrix.shard }}
           TMPDIR: ${{ steps.managed-scratch.outputs.directory }}

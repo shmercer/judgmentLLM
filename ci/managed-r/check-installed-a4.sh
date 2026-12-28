@@ -17,9 +17,9 @@ rubric=$(realpath -e "$2") || fail 'rubricLLM checkout path is unavailable'
 pairwise=$(realpath -e "$3") || fail 'pairwiseLLM checkout path is unavailable'
 test "$(git -C "$producer" rev-parse HEAD)" = 4d03baa5428ba4c5bdcfe7de747e52a13f0b597d ||
   fail 'producer checkout does not match its exact commit'
-test "$(git -C "$rubric" rev-parse HEAD)" = f390618fdbcb014160e724a95a09acdbb7e3263f ||
+test "$(git -C "$rubric" rev-parse HEAD)" = d0ae5471b3a1178aa9530442e7bd06e4dd8c09f1 ||
   fail 'rubricLLM checkout does not match its exact commit'
-test "$(git -C "$pairwise" rev-parse HEAD)" = 166db2d20c712af6d579dbbb22c3cd2e68571c14 ||
+test "$(git -C "$pairwise" rev-parse HEAD)" = de9e0aeb65eb6a07fdd5987b6a3cd986fea3f6d8 ||
   fail 'pairwiseLLM checkout does not match its exact commit'
 test "$(git -C "$producer" show -s --format=%ct HEAD)" = 1798431209 ||
   fail 'producer commit timestamp does not match the reviewed build epoch'
@@ -117,7 +117,13 @@ sudo -n install -m 0700 -o "$account" -g "$account" "$(command -v uv)" "$home/to
 r=$(realpath "$(command -v R)")
 rscript=$(realpath "$(command -v Rscript)")
 run_as_witness() {
-    sudo -n -u "$account" env -i HOME="$home" USER="$account"         PATH="$home/tools:$(dirname "$r"):/usr/bin:/bin"         TMPDIR="$home/temp" LANG=C.UTF-8         R_PROFILE_USER=/dev/null R_ENVIRON_USER=/dev/null         R_LIBS_USER="$home/library:$home/dependencies" "$@"
+    # The restricted account cannot traverse the runner checkout.
+    sudo -n -u "$account" env -i HOME="$home" USER="$account" \
+        PATH="$home/tools:$(dirname "$r"):/usr/bin:/bin" \
+        TMPDIR="$home/temp" LANG=C.UTF-8 \
+        R_PROFILE_USER=/dev/null R_ENVIRON_USER=/dev/null \
+        R_LIBS_USER="$home/library:$home/dependencies" \
+        /bin/bash -c 'cd -- "$HOME" && exec "$@"' witness "$@"
 }
 # Bundle only Git objects for the exact producer. Checkout credentials never enter the home.
 bundle=$(mktemp -d "$RUNNER_TEMP/a4-object-bundle.XXXXXXXX")
