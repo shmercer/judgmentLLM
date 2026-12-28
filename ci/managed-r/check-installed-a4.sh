@@ -2,36 +2,107 @@
 # Run the versioned offline release witness in a disposable OS account.
 set -euo pipefail
 umask 077
-[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]
 
-producer=$(realpath "$1")
-rubric=$(realpath "$2")
-pairwise=$(realpath "$3")
-test "$(git -C "$producer" rev-parse HEAD)" = bab249445c594a9909366b3603e034bad53691d2
-test "$(git -C "$rubric" rev-parse HEAD)" = 700baf2cad27bd1dbd677ba874a3598d2637abaf
-test "$(git -C "$pairwise" rev-parse HEAD)" = 452d8521726dcaa7c59f3860e25404c92c6c5820
-test "$(git -C "$producer" show -s --format=%ct HEAD)" = 1798406796
-cmp "$rubric/inst/backend-release.json" "$pairwise/inst/backend-release.json"
+fail() {
+  printf 'Installed a4 CI preflight: %s\n' "$*" >&2
+  exit 1
+}
+
+[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] ||
+  fail 'requires a GitHub-hosted Actions runner'
+[[ "$#" == 3 ]] || fail 'expected the producer, rubricLLM and pairwiseLLM checkout paths'
+
+producer=$(realpath -e "$1") || fail 'producer checkout path is unavailable'
+rubric=$(realpath -e "$2") || fail 'rubricLLM checkout path is unavailable'
+pairwise=$(realpath -e "$3") || fail 'pairwiseLLM checkout path is unavailable'
+test "$(git -C "$producer" rev-parse HEAD)" = 4d03baa5428ba4c5bdcfe7de747e52a13f0b597d ||
+  fail 'producer checkout does not match its exact commit'
+test "$(git -C "$rubric" rev-parse HEAD)" = dbc255397fab5c77f398038a7499b9d4a7860319 ||
+  fail 'rubricLLM checkout does not match its exact commit'
+test "$(git -C "$pairwise" rev-parse HEAD)" = 7615705bc6102faf24d81282f68e37ecb11d5f1d ||
+  fail 'pairwiseLLM checkout does not match its exact commit'
+test "$(git -C "$producer" show -s --format=%ct HEAD)" = 1798431209 ||
+  fail 'producer commit timestamp does not match the reviewed build epoch'
+cmp -s "$rubric/inst/backend-release.json" "$pairwise/inst/backend-release.json" ||
+  fail 'the exact R backend release manifests differ or are unavailable'
 
 pin_role=managed_project_storage_candidate
 pin_fields='.[$role] | {commit, tree, version, uv_lock_sha256, wheel, wheel_sha256, package_payload_sha256}'
-cmp <(jq -Se --arg role "$pin_role" "$pin_fields" "$rubric/inst/compatibility.json")     <(jq -Se --arg role "$pin_role" "$pin_fields" "$pairwise/inst/judgmentllm-compatibility.json")
+rubric_pin=$(jq -Se --arg role "$pin_role" "$pin_fields" "$rubric/inst/compatibility.json") ||
+  fail 'could not read the rubricLLM producer pin'
+pairwise_pin=$(jq -Se --arg role "$pin_role" "$pin_fields" "$pairwise/inst/judgmentllm-compatibility.json") ||
+  fail 'could not read the pairwiseLLM producer pin'
+[[ "$rubric_pin" == "$pairwise_pin" ]] || fail 'the two exact R producer pins differ'
+printf 'Verified the three exact checkouts, shared pin and producer epoch.\n'
 
-# Use a root-owned ancestry so the account's authority can qualify the volume.
-read -r filesystem options < <(findmnt -n -o FSTYPE,OPTIONS -T /var/tmp)
-[[ "$filesystem" == ext4 ]]
-case ",$options," in *,ro,*|*,nobarrier,*|*,barrier=0,*) exit 1 ;; esac
-test "$(df -Pk /var/tmp | awk 'END {print $4}')" -ge 8388608
-base=$(sudo -n mktemp -d /var/tmp/jllm-a4-ci.XXXXXXXX)
-sudo -n chmod 0711 "$base"
+barrier_ext4() {
+  local filesystem options
+  read -r filesystem options <<< "$1"
+  [[ "$filesystem" == ext4 ]] || return 1
+  case ",$options," in
+    *,ro,*|*,nobarrier,*|*,barrier=0,*) return 1 ;;
+  esac
+}
+
+require_headroom() {
+  local free_kib
+  free_kib=$(df -Pk "$1" | awk 'END {print $4}') ||
+    fail "could not determine free space at $1"
+  [[ "$free_kib" =~ ^[0-9]+$ ]] && ((free_kib >= 8388608)) ||
+    fail "expected at least 8 GiB free at $1, got ${free_kib:-unknown} KiB"
+}
+
+# Keep the disposable account beneath root-owned ancestry. A hosted root with
+# disabled barriers uses a private ext4 fixture, as in the standard CI job.
+root_mount=$(findmnt -n -o FSTYPE,OPTIONS -T /var/tmp) || fail 'could not identify the /var/tmp mount'
+require_headroom /var/tmp
+printf 'Host /var/tmp mount: %s\n' "$root_mount"
+base=$(sudo -n mktemp -d /var/tmp/jllm-a4-ci.XXXXXXXX) || fail 'could not create root-owned scratch'
+sudo -n chmod 0711 "$base" || fail 'could not protect root-owned scratch'
+mounted=
+account=
+cleanup() {
+  local status=$?
+  trap - EXIT
+  if [[ -n "$account" ]] && ! sudo -n userdel "$account"; then
+    printf 'Installed a4 CI cleanup: could not remove the disposable account.\n' >&2
+    ((status != 0)) || status=1
+  fi
+  if [[ -n "$mounted" ]] && ! sudo -n umount "$mounted"; then
+    printf 'Installed a4 CI cleanup: could not unmount the ext4 fixture.\n' >&2
+    ((status != 0)) || status=1
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+
+fixture="$base"
+if ! barrier_ext4 "$root_mount"; then
+  image="$base/fixture.ext4"
+  fixture="$base/scratch"
+  sudo -n install -m 0600 /dev/null "$image" || fail 'could not create the private fixture image'
+  sudo -n truncate -s 16G "$image" || fail 'could not size the private fixture image'
+  sudo -n mkfs.ext4 -q -F -m 0 "$image" || fail 'could not format the private ext4 fixture'
+  sudo -n mkdir "$fixture" || fail 'could not create the fixture mount point'
+  sudo -n mount -t ext4 -o loop,nodev,nosuid,barrier=1 "$image" "$fixture" ||
+    fail 'could not mount the private barrier-enabled ext4 fixture'
+  mounted="$fixture"
+  sudo -n chmod 0711 "$fixture" || fail 'could not protect the mounted fixture'
+fi
+fixture_mount=$(findmnt -n -o FSTYPE,OPTIONS -T "$fixture") || fail 'could not identify the authority fixture mount'
+printf 'Authority fixture mount: %s\n' "$fixture_mount"
+barrier_ext4 "$fixture_mount" || fail 'authority fixture must be writable ext4 with barriers enabled'
+require_headroom "$fixture"
+
 suffix=$(printf '%s' "${base##*.}" | tr '[:upper:]' '[:lower:]')
-account="jllma4-$suffix"
-home="$base/home"
-sudo -n useradd --no-create-home --home-dir "$home" --user-group     --shell /usr/sbin/nologin "$account"
-trap 'sudo -n userdel "$account"' EXIT
+test_account="jllma4-$suffix"
+home="$fixture/home"
+sudo -n useradd --no-create-home --home-dir "$home" --user-group --shell /usr/sbin/nologin "$test_account" ||
+  fail 'could not create the disposable OS account'
+account="$test_account"
 sudo -n install -d -m 0700 -o "$account" -g "$account"     "$home" "$home/tools" "$home/src-rubric" "$home/src-pairwise" "$home/stage"     "$home/library" "$home/dependencies" "$home/temp" "$home/projects"
 sudo -n chmod 0775 "$home/projects"
-test "$(getent passwd "$account" | cut -d: -f6)" = "$home"
+test "$(getent passwd "$account" | cut -d: -f6)" = "$home" || fail 'isolated account home differs from the verified fixture'
 printf 'Isolated OS account %s with ext4 home %s\n' "$account" "$home"
 
 # R setup resolves dependencies before the network-denied install and witness.
@@ -53,13 +124,18 @@ bundle=$(mktemp -d "$RUNNER_TEMP/a4-object-bundle.XXXXXXXX")
 git -C "$producer" bundle create "$bundle/producer.bundle" HEAD
 sudo -n install -m 0600 -o "$account" -g "$account" "$bundle/producer.bundle" "$home/producer.bundle"
 run_as_witness git clone --no-checkout "$home/producer.bundle" "$home/producer"
-run_as_witness git -C "$home/producer" checkout --detach bab249445c594a9909366b3603e034bad53691d2
+# Git bundles transfer the shallow commit, but omit the checkout's shallow boundary.
+shallow_boundary=$(git -C "$producer" rev-parse --path-format=absolute --git-path shallow)
+if [[ -f "$shallow_boundary" ]]; then
+  run_as_witness tee "$home/producer/.git/shallow" <"$shallow_boundary" >/dev/null
+fi
+run_as_witness git -C "$home/producer" checkout --detach 4d03baa5428ba4c5bdcfe7de747e52a13f0b597d
 git -C "$rubric" archive HEAD | run_as_witness tar -xf - -C "$home/src-rubric"
 git -C "$pairwise" archive HEAD | run_as_witness tar -xf - -C "$home/src-pairwise"
 run_as_witness bash "$home/producer/ci/managed-r/install.sh"     "$home/src-rubric/inst/compatibility.json" "$home/producer" "$home/stage" study-batch "$pin_role"
 sudo -n cat "$home/stage/installed-identity.json" > "$RUNNER_TEMP/installed-r-a4-identity.json"
 jq -e '.data.package_version == "0.1.0a4" and
-       .data.package_payload_sha256 == "37a97250a7572d06ea096c2c45b00a08e17835725121fd5c9bb580f59a62c830"'    "$RUNNER_TEMP/installed-r-a4-identity.json" >/dev/null
+       .data.package_payload_sha256 == "23fe5cef46d0a66999e4664018ee156be9f4f56f59d965c8ba6924ca67148c7a"'    "$RUNNER_TEMP/installed-r-a4-identity.json" >/dev/null
 
 run_as_witness "$home/stage/backend/bin/python" -IB - "$home" "$r" "$rscript" <<'PY'
 import os
