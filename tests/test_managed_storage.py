@@ -19,7 +19,7 @@ from judgmentllm import storage
 from judgmentllm.cli import app
 from judgmentllm.execution import native_batch as batch_engine
 from judgmentllm.native_batch import collect_batch, get_batch_status, submit_batch
-from judgmentllm.persistence import authority
+from judgmentllm.persistence import authority, project_namespace
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_capacity import reserve_evidence_capacity
 from judgmentllm.persistence.authority_repository import (
@@ -44,6 +44,9 @@ def test_ordinary_batch_storage_advisory_and_recovery(
     explanations: bool,
 ) -> None:
     root = private_directory
+    # The filesystem can reuse a deleted test project's directory identity.
+    # Keep the registry lifetime equal to this temporary original's lifetime.
+    monkeypatch.setattr(project_namespace, "default_base", lambda: root)
     catalog = ManagedCatalog(root / "active")
     catalog.bootstrap()
     spec = specification(root, responses=5, explanations=explanations)

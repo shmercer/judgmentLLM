@@ -96,13 +96,15 @@ if (phase == "install") {
         cat(sprintf("Decisions %s, mask %04o, export mode %04o\n",
                     step, as.integer(Sys.umask()), as.integer(mode)))
       }
-      withCallingHandlers(operation, error = function(e) {
+      tryCatch(operation, error = function(e) {
         category <- e[["category"]]
         if (!is.character(category) || length(category) != 1L ||
             !category %in% c("validation", "execution", "not_found", "unsupported_capability")) {
           category <- "other"
         }
         message("Decisions ", step, " failed (", category, ")")
+        # Do not let Rscript print the original condition or its call.
+        quit(save = "no", status = 1L, runLast = FALSE)
       })
     }
     first <- checked_cut("publish", pairwiseLLM::publish_pairwise_decisions_result_cut(reference = choice))

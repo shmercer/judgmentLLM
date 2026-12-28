@@ -260,6 +260,36 @@ def private_directory() -> Iterator[Path]:
         yield Path(path)
 
 
+@pytest.mark.r_interop
+@pytest.mark.serial
+def test_installed_cut_error_stays_private_at_rscript_exit(tmp_path: Path) -> None:
+    # Exercise the real diagnostic without an outer R handler that could hide
+    # Rscript's default uncaught-condition printer.
+    driver = (
+        Path(__file__).resolve().parents[1] / "scripts/r-release/verify-installed.R"
+    )
+    source = driver.read_text(encoding="utf-8")
+    start = source.index("    checked_cut <- function")
+    end = source.index("    first <- checked_cut(", start)
+    probe = tmp_path / "diagnostic.R"
+    probe.write_text(
+        source[start:end]
+        + 'choice <- "/private/synthetic-destination"\n'
+        + 'checked_cut("recover", stop(errorCondition(choice, category = "execution")))\n',
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["Rscript", "--vanilla", str(probe)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert "Decisions recover failed (execution)" in result.stdout
+    assert "synthetic-destination" not in result.stdout
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX creation masks")
 @pytest.mark.parametrize("mask", [0o002, 0o022, 0o077])
 def test_private_decisions_destination_under_inherited_mask(
@@ -284,10 +314,12 @@ def test_private_decisions_destination_under_inherited_mask(
             run_id, store=catalog.root, destination=destination, recover=True
         )
     assert not destination.parent.exists()
+    # A POSIX double slash must use the same verified parent and binding.
+    requested = Path("/" + str(destination)) if mask == 0o002 else destination
     previous = os.umask(mask)
     try:
         cut = publish_decisions_results(
-            run_id, store=catalog.root, destination=destination, snapshot=True
+            run_id, store=catalog.root, destination=requested, snapshot=True
         )
     finally:
         os.umask(previous)
@@ -301,6 +333,8 @@ def test_private_decisions_destination_under_inherited_mask(
         == cut
     )
 
+    assert (destination / "handoff.json").read_bytes() == receipt
+
     # An already shared export is neither repaired nor silently replaced.
     destination.chmod(0o775)
     for recover in (True, False):
@@ -308,7 +342,7 @@ def test_private_decisions_destination_under_inherited_mask(
             publish_decisions_results(
                 run_id,
                 store=catalog.root,
-                destination=destination,
+                destination=requested,
                 recover=recover,
                 snapshot=not recover,
             )

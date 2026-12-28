@@ -767,6 +767,11 @@ def publish_managed_decisions_handoff(
     """Publish or recover the immutable selection for this original and destination."""
     require_separate_output(catalog.root, destination)
     destination = Path(os.path.abspath(destination))
+    # On POSIX abspath can retain // while resolve uses /. Use the same
+    # anchor for the verified ancestor and the bound export without following
+    # any links before the trust check. Leave Windows UNC paths untouched.
+    if os.name == "posix" and destination.anchor == "//":
+        destination = Path("/", *destination.parts[1:])
     existing = destination
     while not existing.exists() and not existing.is_symlink():
         existing = existing.parent

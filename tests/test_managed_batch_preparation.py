@@ -35,6 +35,7 @@ from judgmentllm.native_batch import (
     submit_batch,
 )
 from judgmentllm.openai_batch_transport import batch_context as openai_context
+from judgmentllm.persistence import project_namespace
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_execution import managed_executor
 from judgmentllm.persistence.authority_repository import authority_repository
@@ -56,17 +57,25 @@ from scripts.gemini_batch_fixture import write_case as gemini_case
 
 
 def test_public_managed_store_initialization_requires_an_empty_directory(
-    private_directory: Path,
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(project_namespace, "default_base", lambda: private_directory)
     root = private_directory / "active"
     runner = CliRunner()
     initialized = runner.invoke(app, ["runs", "init", "--store", str(root), "--json"])
     assert initialized.exit_code == 0, initialized.output
     data = json.loads(initialized.stdout)["data"]
     assert data["database_bytes"] > 0 and data["reserved_bytes"] == 0
+    activation = root / "authority-v1.json"
+    original = activation.read_bytes()
     repeated = runner.invoke(app, ["runs", "init", "--store", str(root), "--json"])
-    assert repeated.exit_code != 0
-    assert "empty local directory" in json.loads(repeated.stdout)["error"]["message"]
+    assert repeated.exit_code == 1
+    refusal = json.loads(repeated.stdout)
+    assert (
+        refusal["data"]["project_storage"]["code"] == "project_preparation_incomplete"
+    )
+    assert "already claimed this folder" in refusal["error"]["message"]
+    assert activation.read_bytes() == original
     assert list(root.glob("authority*"))
 
 
