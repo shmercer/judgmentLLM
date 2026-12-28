@@ -58,7 +58,9 @@ root_mount=$(findmnt -n -o FSTYPE,OPTIONS -T /var/tmp) || fail 'could not identi
 require_headroom /var/tmp
 printf 'Host /var/tmp mount: %s\n' "$root_mount"
 base=$(sudo -n mktemp -d /var/tmp/jllm-a4-ci.XXXXXXXX) || fail 'could not create root-owned scratch'
-sudo -n chmod 0711 "$base" || fail 'could not protect root-owned scratch'
+# The witness opens each ancestor as a read-only directory. Keep writes
+# root-only here and restrict the account home and its authority to 0700.
+sudo -n chmod 0755 "$base" || fail 'could not protect root-owned scratch'
 mounted=
 account=
 cleanup() {
@@ -87,7 +89,7 @@ if ! barrier_ext4 "$root_mount"; then
   sudo -n mount -t ext4 -o loop,nodev,nosuid,barrier=1 "$image" "$fixture" ||
     fail 'could not mount the private barrier-enabled ext4 fixture'
   mounted="$fixture"
-  sudo -n chmod 0711 "$fixture" || fail 'could not protect the mounted fixture'
+  sudo -n chmod 0755 "$fixture" || fail 'could not protect the mounted fixture'
 fi
 fixture_mount=$(findmnt -n -o FSTYPE,OPTIONS -T "$fixture") || fail 'could not identify the authority fixture mount'
 printf 'Authority fixture mount: %s\n' "$fixture_mount"
@@ -143,20 +145,45 @@ sudo -n cat "$home/stage/installed-identity.json" > "$RUNNER_TEMP/installed-r-a4
 jq -e '.data.package_version == "0.1.0a4" and
        .data.package_payload_sha256 == "23fe5cef46d0a66999e4664018ee156be9f4f56f59d965c8ba6924ca67148c7a"'    "$RUNNER_TEMP/installed-r-a4-identity.json" >/dev/null
 
-run_as_witness "$home/stage/backend/bin/python" -IB - "$home" "$r" "$rscript" <<'PY'
+run_as_witness "$home/stage/backend/bin/python" -IB - "$base" "$home" "$r" "$rscript" <<'PY'
 import os
 from pathlib import Path
 import pwd
 import runpy
+import stat
 import subprocess
 import sys
 
-home, r, rscript = map(Path, sys.argv[1:])
-assert Path(pwd.getpwuid(os.geteuid()).pw_dir) == home
-assert not (home / ".judgmentllm-projects").exists()
+base, home, r, rscript = map(Path, sys.argv[1:])
+uid = os.geteuid()
+assert uid != 0 and Path(pwd.getpwuid(uid).pw_dir) == home
+authority = home / ".judgmentllm-projects"
+assert not os.path.lexists(authority)
 socket_filter = home / "src-rubric/scripts/check-installed-backend.py"
 runpy.run_path(str(socket_filter))["block_sockets"](allow_unix=True)
 
+def check_directory(path, owner, mode):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        assert (info.st_uid, stat.S_IMODE(info.st_mode)) == (owner, mode), (
+            f"{path}: expected uid {owner} mode {mode:04o}, "
+            f"got uid {info.st_uid} mode {stat.S_IMODE(info.st_mode):04o}"
+        )
+    finally:
+        os.close(fd)
+
+
+def check_layout():
+    for ancestor in {base, home.parent}:
+        check_directory(ancestor, 0, 0o755)
+        assert not os.access(ancestor, os.W_OK), f"Writable fixture ancestor: {ancestor}"
+    check_directory(home, uid, 0o700)
+    check_directory(home / "projects", uid, 0o775)
+
+
+check_layout()
+print("Verified readable root-owned fixture, private home and group-writable projects", flush=True)
 for source in ("src-rubric", "src-pairwise"):
     subprocess.run([r, "CMD", "INSTALL", "--clean", f"--library={home / 'library'}",
                     home / source], cwd=home, check=True, timeout=420)
@@ -166,6 +193,9 @@ driver = home / "producer/scripts/r-release/verify-installed.R"
 for phase in ("prepare", "reopen"):
     subprocess.run([rscript, "--vanilla", driver, phase], cwd=home / "projects",
                    env=environment, check=True, timeout=900)
+    check_layout()
+    check_directory(authority, uid, 0o700)
+    check_directory(authority / "storage", uid, 0o700)
     print(f"Installed a4 walkthrough {phase} passed", flush=True)
-assert (home / ".judgmentllm-projects/profile.json").is_file()
+assert (authority / "profile.json").is_file()
 PY
