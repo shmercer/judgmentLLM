@@ -954,15 +954,20 @@ class OrdinaryProjectClaim(StrictModel):
 def claim_ordinary_project(
     store: Annotated[Path, typer.Option("--store", help="New ordinary run location.")],
     run: HandoffRunOption,
+    initialize_managed: Annotated[
+        bool, typer.Option("--initialize-managed", hidden=True)
+    ] = False,
     json_output: JsonOption = False,
 ) -> None:
     """Claim an ordinary destination before a compatible client stages inputs."""
-    perform(
-        lambda: OrdinaryProjectClaim(
-            store=str(project_storage.claim_ordinary_store(store, run, fresh=True))
-        ),
-        inspect_on_error=False,
-    )
+
+    def operation() -> OrdinaryProjectClaim:
+        catalog = project_storage.claim_ordinary_store(store, run, fresh=True)
+        if initialize_managed:
+            initialize_managed_store(store=catalog, claimed_ordinary=True)
+        return OrdinaryProjectClaim(store=str(catalog))
+
+    perform(operation, inspect_on_error=False)
 
 
 class ProjectRunPage(RunPage):

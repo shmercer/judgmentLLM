@@ -29,13 +29,15 @@ from judgmentllm.persistence._authority_io import (
     verified_descriptor,
 )
 from judgmentllm.persistence.models import PersistenceError
-from judgmentllm.persistence.namespace import sync_directory_path
+from judgmentllm.persistence.namespace import (
+    ORDINARY_PROJECT_CLAIM,
+    sync_directory_path,
+)
 
 PROJECT_PROTOCOL = "private-project-storage-v1"
 ORDINARY_PROJECT_CLAIM_PROTOCOL = "ordinary-project-claim-v1"
 PROJECT_MARKER = ".judgmentllm-project-v1"
 _PROJECT_MARKER_PREFIX = ".judgmentllm-project-"
-_ORDINARY_CLAIM = ".judgmentllm-ordinary-claim-v1"
 _LEGACY_MARKER = "authority-v1.json"
 _LEGACY_DATABASE = "registry.sqlite3"
 _RECORD_LIMIT = 32_768
@@ -451,7 +453,7 @@ def _legacy_store(project: Path) -> bool:
 
 def _ordinary_claim_mode(project: Path) -> int | None:
     try:
-        return (project / _ORDINARY_CLAIM).lstat().st_mode
+        return (project / ORDINARY_PROJECT_CLAIM).lstat().st_mode
     except FileNotFoundError:
         return None
 
@@ -613,7 +615,7 @@ def claim_ordinary_store(project: Path, slot: str, *, fresh: bool = False) -> Pa
                 if "authority.lock" in namespace.names(directory):
                     raise conflicting()
                 try:
-                    _write(directory, _ORDINARY_CLAIM, b"")
+                    _write(directory, ORDINARY_PROJECT_CLAIM, b"")
                 except FileExistsError:
                     if fresh or not _ordinary_destination_claim(directory):
                         raise conflicting() from None
@@ -901,7 +903,7 @@ def _legacy_in_progress(directory: int) -> bool:
 def _legacy_guard(directory: int) -> None:
     if _legacy_in_progress(directory):
         raise conflicting()
-    for name in (_ORDINARY_CLAIM, _LEGACY_DATABASE, "authority.lock"):
+    for name in (ORDINARY_PROJECT_CLAIM, _LEGACY_DATABASE, "authority.lock"):
         namespace.make_directory(directory, name)
         with namespace.child_directory(directory, name):
             pass
@@ -911,7 +913,7 @@ def _legacy_guard(directory: int) -> None:
 
 def _ordinary_destination_claim(directory: int) -> bool:
     try:
-        with namespace.read(directory, _ORDINARY_CLAIM) as descriptor:
+        with namespace.read(directory, ORDINARY_PROJECT_CLAIM) as descriptor:
             return stat.S_ISREG(os.fstat(descriptor).st_mode)
     except OSError:
         return False

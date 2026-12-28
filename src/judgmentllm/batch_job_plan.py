@@ -426,11 +426,9 @@ def _planning_repository(
     run_id: str | Path, store: str | Path | None, scratch_directory: Path | None
 ) -> Generator[tuple[str, Repository]]:
     directory = Path(run_id)
-    default_root = discover_store(store)
+    default_root = discover_store(store, resolve_path=False)
     selected = (
-        saved_directory_run(
-            directory.resolve(), Path(store) if store is not None else None
-        )
+        saved_directory_run(directory, Path(store) if store is not None else None)
         if directory.is_absolute()
         else None
     )

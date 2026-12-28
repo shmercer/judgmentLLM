@@ -187,6 +187,7 @@ def _command_name(args: Sequence[str]) -> str:
             ("providers", "models"),
             ("runs", "list"),
             ("runs", "prepare"),
+            ("runs", "project-claim-ordinary"),
             ("runs", "project-reserve"),
             ("runs", "project-renew"),
             ("runs", "project-find"),

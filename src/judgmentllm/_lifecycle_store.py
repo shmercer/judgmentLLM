@@ -55,15 +55,20 @@ class _Cursor(VersionedModel):
 
 
 def discover_store(
-    store: str | Path | None, spec: RunSpecification | None = None
+    store: str | Path | None,
+    spec: RunSpecification | None = None,
+    *,
+    resolve_path: bool = True,
 ) -> Path:
     """Explicit argument, environment, configuration, then the local default."""
-    if store is not None:
-        return Path(store).resolve()
     environment = os.environ.get("JUDGMENTLLM_RUN_HOME")
-    if environment:
-        return Path(environment).resolve()
-    return (spec.output_path if spec is not None else Path("run-data")).resolve()
+    selected = (
+        store
+        if store is not None
+        else environment or (spec.output_path if spec is not None else Path("run-data"))
+    )
+    path = Path(selected)
+    return path.resolve() if resolve_path else path.absolute()
 
 
 def require_store(store: Path) -> None:

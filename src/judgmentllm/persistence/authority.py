@@ -35,7 +35,10 @@ from judgmentllm.persistence.models import (
     OwnershipError,
     PersistenceError,
 )
-from judgmentllm.persistence.namespace import sync_directory_path
+from judgmentllm.persistence.namespace import (
+    ORDINARY_PROJECT_CLAIM,
+    sync_directory_path,
+)
 from judgmentllm.persistence.schema import (
     initialize_authority_schema,
     verify_authority_schema,
@@ -316,7 +319,7 @@ class ManagedCatalog:
         """Identify the named store for binding records without granting execution."""
         return _digest(self._read_binding())
 
-    def bootstrap(self) -> None:
+    def bootstrap(self, *, claimed_ordinary: bool = False) -> None:
         """Create an explicitly selected fresh store and establish checked activation.
 
         Incomplete stores are recognizable and never implicitly initialized.
@@ -325,7 +328,8 @@ class ManagedCatalog:
         qualify_volume(self.root.parent)
         self.root.mkdir(mode=0o700, exist_ok=True)
         qualify_volume(self.root)
-        if any(self.root.iterdir()):
+        expected: set[str] = {ORDINARY_PROJECT_CLAIM} if claimed_ordinary else set()
+        if {entry.name for entry in self.root.iterdir()} != expected:
             raise AuthorityNotReady(
                 "Choose an empty local directory for a new managed store."
             )
@@ -336,10 +340,18 @@ class ManagedCatalog:
                 lock.flush()
                 sync_file(lock.fileno())
             with verified_descriptor(path) as lock_fd, catalog_lock(lock_fd):
-                if {entry.name for entry in self.root.iterdir()} != {_LOCK}:
+                if {entry.name for entry in self.root.iterdir()} != expected | {_LOCK}:
                     raise AuthorityNotReady(
                         "Managed store destination changed during creation."
                     )
+                if claimed_ordinary:
+                    with verified_descriptor(
+                        self.root / ORDINARY_PROJECT_CLAIM, writable=False
+                    ) as claim_fd:
+                        if os.fstat(claim_fd).st_size != 0:
+                            raise AuthorityNotReady(
+                                "Managed store destination changed during creation."
+                            )
                 # Historical clients use this SQLite filename. A directory keeps
                 # an older executable from creating an independent registry here.
                 (self.root / _LEGACY).mkdir(mode=0o700)

@@ -259,6 +259,10 @@ def store_operation(project: Path, run_id: str | None = None) -> Generator[Path]
 
 
 def saved_directory_run(directory: Path, store: Path | None) -> tuple[Path, str] | None:
+    resolved = directory.resolve()
+    if private_path(resolved) and directory != resolved:
+        raise conflicting()
+    directory = resolved
     if directory.parent.name != "runs":
         return None
     catalog = directory.parent.parent

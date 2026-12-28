@@ -7,13 +7,14 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 
 import pytest
 from typer.testing import CliRunner
 
-from judgmentllm import project_storage
+from judgmentllm import batch_job_plan, project_runs, project_storage
 from judgmentllm.cli import app
 from judgmentllm.persistence import project_namespace
 
@@ -252,6 +253,33 @@ def test_standalone_initializer_refuses_registered_project_addresses(
     assert not (unknown / "authority.sqlite3").exists()
 
 
+@pytest.mark.parametrize("initialize_managed", [False, True])
+def test_ordinary_claim_reports_refusal_at_a_former_project_address(
+    project: Path, initialize_managed: bool
+) -> None:
+    project_storage.reserve(project, "alpha")
+    project.rename(project.with_name("moved"))
+    args = [
+        "runs",
+        "project-claim-ordinary",
+        "--store",
+        str(project),
+        "--run",
+        "alpha",
+        "--json",
+    ]
+    if initialize_managed:
+        args.append("--initialize-managed")
+    reply = CliRunner().invoke(app, args)
+    assert reply.exit_code != 0
+    response = json.loads(reply.stdout)
+    assert response["command"] == "runs project-claim-ordinary"
+    assert (
+        response["data"]["project_storage"]["code"] == "project_run_selection_required"
+    )
+    assert not project.exists()
+
+
 def _directory_alias(alias: Path, target: Path) -> None:
     if sys.platform == "win32":
         subprocess.run(
@@ -279,6 +307,63 @@ def test_registered_alias_cannot_retarget_a_slot(project: Path) -> None:
         project_storage.reserve(alias / "run", "alpha")
     assert mismatch.value.project_code == "project_binding_conflict"
     assert not (second_target / "run").exists()
+
+
+@pytest.mark.parametrize("explicit_store", [True, False])
+def test_batch_planner_rejects_retargeted_alias_to_another_sealed_original(
+    project: Path, monkeypatch: pytest.MonkeyPatch, explicit_store: bool
+) -> None:
+    alias = project.parent.parent / "alias"
+    _directory_alias(alias, project.parent)
+    supplied = alias / project.name
+    other_parent = project.parent.with_name("other")
+    other_parent.mkdir()
+    other = other_parent / project.name
+    run_id = "same-id"
+    originals: dict[Path, tuple[str, str]] = {}
+    for address, seal in ((supplied, "a" * 64), (other, "c" * 64)):
+        reservation = project_storage.reserve(address, run_id)
+        catalog = Path(reservation.workspace) / "catalog"
+        catalog.mkdir(mode=0o700, parents=True)
+        originals[catalog] = seal, "b" * 64
+        project_storage.confirm_catalog(
+            address, run_id, catalog, run_id, *originals[catalog]
+        )
+    first, second = originals
+
+    def verified_identity(root: Path, _identifier: str) -> tuple[str, str]:
+        return originals[root]
+
+    monkeypatch.setattr(project_runs, "_verified_identity", verified_identity)
+    monkeypatch.setattr(
+        batch_job_plan, "directory_uses_authority", originals.__contains__
+    )
+    monkeypatch.setattr(batch_job_plan, "status_repository", nullcontext)
+    if not explicit_store:
+        monkeypatch.setenv("JUDGMENTLLM_RUN_HOME", str(supplied))
+    plan_from = batch_job_plan._planning_repository  # pyright: ignore[reportPrivateUsage]
+    store = supplied if explicit_store else None
+    with plan_from(run_id, store, None) as selected:
+        assert selected == (run_id, first)
+    if sys.platform == "win32":
+        alias.rmdir()
+    else:
+        alias.unlink()
+    _directory_alias(alias, other_parent)
+    try:
+        with plan_from(run_id, other, None) as selected:
+            assert selected == (run_id, second)
+        with pytest.raises(project_storage.ProjectStorageError) as mismatch:
+            with plan_from(run_id, store, None):
+                pytest.fail(
+                    "The planner opened a different original through the old alias."
+                )
+        assert mismatch.value.project_code == "project_binding_conflict"
+    finally:
+        if sys.platform == "win32":
+            alias.rmdir()
+        else:
+            alias.unlink()
 
 
 def test_publication_recovers_missing_locator_but_rejects_replacement(

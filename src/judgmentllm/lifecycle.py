@@ -2705,12 +2705,14 @@ def get_managed_storage(*, store: Path) -> AuthorityStorageReport:
         return inspect_authority_storage(ManagedCatalog(store))
 
 
-def initialize_managed_store(*, store: Path) -> AuthorityStorageReport:
+def initialize_managed_store(
+    *, store: Path, claimed_ordinary: bool = False
+) -> AuthorityStorageReport:
     """Initialize a new local store without opening historical execution authority."""
     with _errors(store=store):
         catalog = ManagedCatalog(store)
         try:
-            catalog.bootstrap()
+            catalog.bootstrap(claimed_ordinary=claimed_ordinary)
         except AuthorityNotReady as error:
             raise LifecycleError("validation", str(error)) from None
         return inspect_authority_storage(catalog)
