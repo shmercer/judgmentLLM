@@ -904,3 +904,134 @@ def test_missing_at_entry_checks_the_open_child_before_claim(
         claim(moved, "alpha")
     assert not list(moved.iterdir())
     assert len(project_storage.inventory()) == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Optional Linux ext4 evidence")
+@pytest.mark.parametrize(
+    "point", ["companion", "acknowledgement", "attachment", "roster", "renewal", "view"]
+)
+def test_interrupted_directory_claim_requires_logged_identity_before_writes(
+    project: Path, monkeypatch: pytest.MonkeyPatch, point: str
+) -> None:
+    birth: tuple[int, int] | None = None if point == "roster" else (1, 100)
+
+    def read_birth(fd: int, key: tuple[int, int]) -> tuple[int, int] | None:
+        return birth
+
+    monkeypatch.setattr(project_namespace, "ext4_birth", read_birth)
+    seal = "a" * 64
+    identifier = ""
+    if point == "view":
+        project.mkdir()
+    if point in {"attachment", "roster", "renewal", "view"}:
+        first = project if point == "renewal" else project.with_name("source")
+        original = project_storage.reserve(first, "alpha")
+        identifier = original.original
+        catalog = Path(original.workspace)
+        catalog.mkdir(mode=0o700)
+        project_storage.confirm_catalog(
+            first, "alpha", catalog, "alpha", seal, "b" * 64
+        )
+        if point == "renewal":
+            project_storage.retire_original(identifier, expected_seal=seal)
+            next((project / project_storage.PROJECT_MARKER).iterdir()).unlink()
+
+    def resume() -> project_storage.ProjectLocation:
+        if point in {"attachment", "roster", "view"}:
+            return project_storage.attach(
+                identifier, project, "alpha", expected_seal=seal
+            )
+        if point == "renewal":
+            return project_storage.renew_retired_slot(identifier, seal)
+        return project_storage.reserve(project, "alpha")
+
+    save = project_storage._save_reservation  # pyright: ignore[reportPrivateUsage]
+    bind = project_storage._save_binding  # pyright: ignore[reportPrivateUsage]
+
+    def stop_reservation(
+        path: Path, record: project_storage.Reservation, *, replace: bool = False
+    ) -> None:
+        if (
+            point == "view"
+            or replace
+            and record.initial.directory is not None
+            and (
+                point in {"companion", "attachment"}
+                or (point == "acknowledgement" and record.materialized)
+            )
+        ):
+            raise KeyboardInterrupt
+        save(path, record, replace=replace)
+
+    def stop_binding(
+        path: Path, value: project_storage.Binding, *, replace: bool = True
+    ) -> None:
+        if replace and point in {"roster", "renewal"}:
+            raise KeyboardInterrupt
+        bind(path, value, replace=replace)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_storage, "_save_reservation", stop_reservation)
+        patch.setattr(project_storage, "_save_binding", stop_binding)
+        with pytest.raises(KeyboardInterrupt):
+            resume()
+
+    root = project.parents[1] / "home" / ".judgmentllm-projects" / "storage"
+    records = [
+        project_storage.Reservation.model_validate_json(path.read_bytes())
+        for path in (root / "reservations").iterdir()
+    ]
+    claims = [r for r in records if r.initial.project == str(project)]
+    if point == "view":
+        assert not claims and len(list(root.glob("allocation-*"))) == 2
+        expected = identifier
+    else:
+        (claim,) = claims
+        assert (claim.initial.directory is None) == (
+            point in {"companion", "attachment"}
+        )
+        assert claim.materialized == (point in {"attachment", "roster"})
+        expected = claim.initial.identifier
+
+    def snapshot() -> dict[Path, tuple[int, int, bytes | None]]:
+        return {
+            path: (
+                path.stat().st_ino,
+                path.stat().st_mtime_ns,
+                path.read_bytes() if path.is_file() else None,
+            )
+            for parent in (root, project.parent)
+            for path in (parent, *parent.rglob("*"))
+        }
+
+    def refused() -> None:
+        before = snapshot()
+        with pytest.raises(project_storage.ProjectStorageError):
+            resume()
+        assert snapshot() == before
+
+    saved = project.rename(project.with_name("paused"))
+    refused()
+    assert not project.exists()
+    if point in {"companion", "attachment", "roster"}:
+        with pytest.raises(project_storage.ProjectStorageError):
+            project_storage.claim_ordinary_store(saved, "alpha")
+        assert not list(saved.iterdir())
+    project.mkdir()
+    birth = None
+    refused()
+    birth = (1, 100)
+    refused()
+    project.rmdir()
+    saved.rename(project)
+    if point != "roster":
+        birth = None
+        refused()
+        birth = (2, 101)
+        refused()
+        birth = (1, 100)
+    recovered = resume()
+    assert recovered.original == expected
+    assert resume() == recovered
+    if point == "roster":
+        assert not list(root.glob("allocation-*"))

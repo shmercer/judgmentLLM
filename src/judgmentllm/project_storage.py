@@ -531,7 +531,13 @@ def _binding_for(
     if not os.path.lexists(path):
         if record is None:
             return None
-        if not repair or record.materialized:
+        if (
+            not repair
+            or record.materialized
+            or record.initial.profile != profile.generation
+            or record.initial.slot != slot
+            or not _same_path(Path(record.initial.project), project)
+        ):
             raise unavailable()
         return path, _complete_reservation(active, path, record)
     if profile.roster_identity is not None and record is None:
@@ -541,8 +547,9 @@ def _binding_for(
     except FileNotFoundError:
         raise unavailable() from None
     if record is not None:
-        if value.identifier != record.initial.identifier:
-            raise unavailable()
+        _check_reservation(value, record)
+        if repair and (not record.materialized or value.directory is None):
+            _verify_resume(value, record)
         if repair and not record.materialized:
             _save_reservation(
                 path, record.model_copy(update={"materialized": True}), replace=True
@@ -589,6 +596,15 @@ def _allocation_name(binding: Binding) -> str:
 def _record_allocation(binding: Binding, seen: _Observation | None) -> None:
     # Only a new view or its first directory creation can supply this evidence.
     # Never derive an older record's birth time from today's public folder.
+    saved = _read_allocation(binding)
+    if saved is not None:
+        if seen is None or seen.birth is None:
+            raise unavailable()
+        if saved.directory != seen.key or (saved.seconds, saved.nanos) != seen.birth:
+            raise conflicting()
+        with namespace.directory(_disk_root(_anchor()), writable=True) as directory:
+            namespace.barrier(directory)
+        return
     if seen is None or seen.birth is None:
         return
     allocation = _Allocation(
@@ -605,33 +621,80 @@ def _record_allocation(binding: Binding, seen: _Observation | None) -> None:
     )
     name = _allocation_name(binding)
     with namespace.directory(_disk_root(_anchor()), writable=True) as directory:
-        try:
-            _write(directory, name, _bytes(record))
-        except FileExistsError:
-            if _read(directory, name, _AllocationRecord) != record:
-                raise conflicting() from None
-            namespace.barrier(directory)
+        _write(directory, name, _bytes(record))
 
 
-def _different_allocation(binding: Binding, seen: _Observation) -> bool:
+def _read_allocation(binding: Binding) -> _Allocation | None:
     if sys.platform != "linux":
-        return False
+        return None
     with namespace.directory(_disk_root(_anchor())) as directory:
         try:
             record = _read(directory, _allocation_name(binding), _AllocationRecord)
         except FileNotFoundError:
-            return False
+            return None
     saved = record.allocation
     if (
         hashlib.sha256(_bytes(saved)).hexdigest() != record.digest
         or saved.profile != binding.profile
         or saved.original != binding.identifier
         or saved.view != _slot_name(Path(binding.project), binding.slot)
-        or saved.directory != binding.directory
-        or seen.birth is None
+        or (binding.directory is not None and saved.directory != binding.directory)
     ):
         raise unavailable()
+    return saved
+
+
+def _different_allocation(binding: Binding, seen: _Observation) -> bool:
+    saved = _read_allocation(binding)
+    if saved is None:
+        return False
+    if saved.directory != seen.key or seen.birth is None:
+        raise unavailable()
     return (saved.seconds, saved.nanos) != seen.birth
+
+
+def _check_reservation(binding: Binding, record: Reservation) -> None:
+    initial = record.initial
+    if (
+        initial.identifier != binding.identifier
+        or initial.profile != binding.profile
+        or initial.project != binding.project
+        or initial.slot != binding.slot
+        or (
+            initial.directory is not None
+            and binding.directory is not None
+            and initial.directory != binding.directory
+        )
+    ):
+        raise unavailable()
+
+
+def _logged_view(binding: Binding, record: Reservation) -> Binding:
+    # A crash can leave the companion ahead of the V1 reservation, or the
+    # reservation ahead of the slot. Neither gap authorizes a new directory.
+    _check_reservation(binding, record)
+    if binding.directory is not None:
+        return binding
+    key = record.initial.directory
+    if key is None:
+        saved = _read_allocation(binding)
+        if saved is None:
+            return binding
+        key = saved.directory
+    return binding.model_copy(update={"directory": key, "creating_directory": False})
+
+
+def _verify_resume(binding: Binding, record: Reservation) -> None:
+    logged = _logged_view(binding, record)
+    if logged.directory is not None:
+        _verify_project_allocation(logged)
+
+
+def _verify_project_allocation(binding: Binding) -> None:
+    seen = _observation(Path(binding.project))
+    if seen is None:
+        raise unavailable()
+    _verify_allocation(binding, seen)
 
 
 def _verify_allocation(binding: Binding, seen: _Observation) -> None:
@@ -648,11 +711,16 @@ def _reject_moved_slot(
     if seen is None:
         return
     for path, saved, materialized in _reservations(active):
-        if (
-            (slot is not None and saved.slot != slot)
-            or saved.directory != seen.key
-            or _same_path(Path(saved.project), project)
+        if (slot is not None and saved.slot != slot) or _same_path(
+            Path(saved.project), project
         ):
+            continue
+        if saved.directory is None and active[1].roster_identity is not None:
+            pending = _read_reservation(path)
+            if pending is None:
+                raise unavailable()
+            saved = _logged_view(saved, pending)
+        if saved.directory != seen.key:
             continue
         if _different_allocation(saved, seen):
             # A stray companion cannot clear a collision. Require the matching
@@ -920,10 +988,10 @@ def reserve(
             reservation = Reservation(initial=binding)
             _save_reservation(path, reservation)
             binding = _complete_reservation(active, path, reservation)
-        if not _same_path(_names(active, supplied, slot, register=True), project):
-            raise conflicting()
         if found is not None and not binding.published and binding.seal is None:
             binding = _protect_destination(active, path, binding)
+        if not _same_path(_names(active, supplied, slot, register=True), project):
+            raise conflicting()
         return _location(path, binding)
 
 
@@ -1091,11 +1159,11 @@ def _direct_destination_claim(directory: int) -> bytes | None:
 def _complete_reservation(
     active: tuple[Path, Profile], path: Path, reservation: Reservation
 ) -> Binding:
-    binding = reservation.initial
+    binding = _logged_view(reservation.initial, reservation)
     project = Path(binding.project)
     try:
         with _project_directory(
-            project, create=binding.creating_directory
+            project, create=binding.creating_directory and binding.directory is None
         ) as directory:
             seen = _observe(directory)
             if binding.directory is not None:
@@ -1112,6 +1180,7 @@ def _complete_reservation(
                 binding = binding.model_copy(
                     update={"directory": seen.key, "creating_directory": False}
                 )
+            if reservation.initial.directory is None:
                 _record_allocation(binding, seen)
                 reservation = reservation.model_copy(update={"initial": binding})
                 _save_reservation(path, reservation, replace=True)
@@ -1142,17 +1211,22 @@ def _bind_directory(
     if binding.directory is not None:
         _verify_allocation(binding, seen)
         return binding
-    _reject_moved_slot(active, Path(binding.project), binding.slot, seen)
-    binding = binding.model_copy(
-        update={"directory": seen.key, "creating_directory": False}
-    )
-    _record_allocation(binding, seen)
     record = _read_reservation(path)
-    if record is None or record.initial.identifier != binding.identifier:
+    if record is None:
         raise unavailable()
-    _save_reservation(
-        path, record.model_copy(update={"initial": binding}), replace=True
-    )
+    binding = _logged_view(binding, record)
+    if binding.directory is not None:
+        _verify_allocation(binding, seen)
+    else:
+        _reject_moved_slot(active, Path(binding.project), binding.slot, seen)
+        binding = binding.model_copy(
+            update={"directory": seen.key, "creating_directory": False}
+        )
+    if record.initial.directory is None:
+        _record_allocation(binding, seen)
+        _save_reservation(
+            path, record.model_copy(update={"initial": binding}), replace=True
+        )
     _save_binding(path, binding)
     return binding
 
@@ -1161,10 +1235,14 @@ def _protect_destination(
     active: tuple[Path, Profile], path: Path, binding: Binding
 ) -> Binding:
     project = Path(binding.project)
+    create = False
+    if binding.creating_directory:
+        record = _read_reservation(path)
+        if record is None:
+            raise unavailable()
+        create = _logged_view(binding, record).directory is None
     try:
-        with _project_directory(
-            project, create=binding.creating_directory
-        ) as directory:
+        with _project_directory(project, create=create) as directory:
             binding = _bind_directory(active, path, binding, directory)
             _check_marker_version(directory)
             _guard(directory)
@@ -1292,6 +1370,12 @@ def confirm_catalog(
             "seal": seal,
         }
         if binding.seal is None:
+            if active[1].roster_identity is not None:
+                record = _read_reservation(path)
+                if record is None:
+                    raise unavailable()
+                if not record.materialized or binding.directory is None:
+                    _verify_resume(binding, record)
             binding = binding.model_copy(update=update)
             _save_binding(path, binding)
         elif any(getattr(binding, key) != value for key, value in update.items()):
@@ -1613,7 +1697,8 @@ def attach(
         _check_reference_claim(
             active, sidecar, slots / _slot_name(project.resolve(), slot)
         )
-        project = _names(active, project, slot, register=True)
+        supplied = project
+        project = _names(active, supplied, slot)
         if private_path(project) or (sidecar is not None and private_path(sidecar)):
             raise conflicting()
         original_path: Path | None = None
@@ -1672,6 +1757,10 @@ def attach(
                 raise conflicting()
         if not binding.published:
             binding = _protect_destination(active, path, binding)
+        else:
+            _verify_project_allocation(binding)
+        if not _same_path(_names(active, supplied, slot, register=True), project):
+            raise conflicting()
         return _location(path, _publish(active, path, binding))
 
 
@@ -1758,12 +1847,14 @@ def renew_retired_slot(identifier: str, expected_seal: str) -> ProjectLocation:
             upcoming = reservation.initial
             if saved.identifier == upcoming.identifier:
                 if not reservation.materialized:
+                    _verify_resume(saved, reservation)
                     _save_reservation(
                         path,
                         reservation.model_copy(update={"materialized": True}),
                         replace=True,
                     )
                 return _location(path, saved)
+            _verify_resume(upcoming, reservation)
         else:
             if saved != previous:
                 raise conflicting()
