@@ -15,13 +15,13 @@ fail() {
 producer=$(realpath -e "$1") || fail 'producer checkout path is unavailable'
 rubric=$(realpath -e "$2") || fail 'rubricLLM checkout path is unavailable'
 pairwise=$(realpath -e "$3") || fail 'pairwiseLLM checkout path is unavailable'
-test "$(git -C "$producer" rev-parse HEAD)" = 4d03baa5428ba4c5bdcfe7de747e52a13f0b597d ||
+test "$(git -C "$producer" rev-parse HEAD)" = 84dc12a01889a5db3ec65ca11bbdac5fcb0ca146 ||
   fail 'producer checkout does not match its exact commit'
-test "$(git -C "$rubric" rev-parse HEAD)" = d0ae5471b3a1178aa9530442e7bd06e4dd8c09f1 ||
+test "$(git -C "$rubric" rev-parse HEAD)" = 956794e5152a5b5f4b3b96b064f90410ea2f19dd ||
   fail 'rubricLLM checkout does not match its exact commit'
-test "$(git -C "$pairwise" rev-parse HEAD)" = de9e0aeb65eb6a07fdd5987b6a3cd986fea3f6d8 ||
+test "$(git -C "$pairwise" rev-parse HEAD)" = ff425c1f709b4fd4eba688c35d57be1b3a0cc2fb ||
   fail 'pairwiseLLM checkout does not match its exact commit'
-test "$(git -C "$producer" show -s --format=%ct HEAD)" = 1798431209 ||
+test "$(git -C "$producer" show -s --format=%ct HEAD)" = 1798477322 ||
   fail 'producer commit timestamp does not match the reviewed build epoch'
 cmp -s "$rubric/inst/backend-release.json" "$pairwise/inst/backend-release.json" ||
   fail 'the exact R backend release manifests differ or are unavailable'
@@ -137,13 +137,13 @@ shallow_boundary=$(git -C "$producer" rev-parse --path-format=absolute --git-pat
 if [[ -f "$shallow_boundary" ]]; then
   run_as_witness tee "$home/producer/.git/shallow" <"$shallow_boundary" >/dev/null
 fi
-run_as_witness git -C "$home/producer" checkout --detach 4d03baa5428ba4c5bdcfe7de747e52a13f0b597d
+run_as_witness git -C "$home/producer" checkout --detach 84dc12a01889a5db3ec65ca11bbdac5fcb0ca146
 git -C "$rubric" archive HEAD | run_as_witness tar -xf - -C "$home/src-rubric"
 git -C "$pairwise" archive HEAD | run_as_witness tar -xf - -C "$home/src-pairwise"
 run_as_witness bash "$home/producer/ci/managed-r/install.sh"     "$home/src-rubric/inst/compatibility.json" "$home/producer" "$home/stage" study-batch "$pin_role"
 sudo -n cat "$home/stage/installed-identity.json" > "$RUNNER_TEMP/installed-r-a4-identity.json"
 jq -e '.data.package_version == "0.1.0a4" and
-       .data.package_payload_sha256 == "23fe5cef46d0a66999e4664018ee156be9f4f56f59d965c8ba6924ca67148c7a"'    "$RUNNER_TEMP/installed-r-a4-identity.json" >/dev/null
+       .data.package_payload_sha256 == "6dbcebca21af1f70e030a5f7b590bc648d26706545e616415a333649d1ea589d"'    "$RUNNER_TEMP/installed-r-a4-identity.json" >/dev/null
 
 run_as_witness "$home/stage/backend/bin/python" -IB - "$base" "$home" "$r" "$rscript" <<'PY'
 import os
