@@ -1,12 +1,13 @@
 """Offline job sizing and input-token estimates over sealed Batch members."""
 
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Literal, overload
 
 from pydantic import ConfigDict, Field, field_validator
 
-from judgmentllm._lifecycle_store import resolve_run
+from judgmentllm._lifecycle_store import discover_store, resolve_run, status_repository
 from judgmentllm.anthropic_batch_transport import (
     ORDINARY_COMPARATIVE_MAX_MEMBERS,
     ORDINARY_MAX_INPUT_BYTES,
@@ -23,6 +24,8 @@ from judgmentllm.lifecycle import _errors  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID, StrictModel, VersionedModel
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority import directory_uses_authority
+from judgmentllm.persistence.authority_content import ManagedReceiptStore
 from judgmentllm.persistence.models import SHA256, IntegrityError
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
@@ -44,6 +47,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV21,
     NativeBatchManifest,
 )
+from judgmentllm.project_runs import pinned_operation, saved_directory_run
 
 
 class BatchJobSizeV1(StrictModel):
@@ -300,9 +304,16 @@ def _plan_jobs(
         )
     prefix, separator, suffix, _ = shard_framing(manifest.batch_context)
     overhead = len(prefix) + len(suffix)
-    store = ArtifactStore(
-        repository.run_directory(manifest.run_id), create=False, bounded_reads=True
-    )
+    if repository.managed_authority:
+        store = repository.receipt_store(manifest.run_id)
+        if not isinstance(store, ManagedReceiptStore):
+            raise IntegrityError(
+                "Batch plan requires the checked managed content reader"
+            )
+    else:
+        store = ArtifactStore(
+            repository.run_directory(manifest.run_id), create=False, bounded_reads=True
+        )
     jobs: list[BatchPlannedJobV1] = []
     job_members: list[BatchJobMemberV1] = []
     size = overhead
@@ -410,6 +421,37 @@ def plan_batch_jobs(
     )
 
 
+@contextmanager
+def _planning_repository(
+    run_id: str | Path, store: str | Path | None, scratch_directory: Path | None
+) -> Generator[tuple[str, Repository]]:
+    directory = Path(run_id)
+    default_root = discover_store(store, resolve_path=False)
+    selected = (
+        saved_directory_run(directory, Path(store) if store is not None else None)
+        if directory.is_absolute()
+        else None
+    )
+    public, identifier = selected or (default_root, str(run_id))
+    with pinned_operation(public, identifier, sends=False) as root:
+        if directory_uses_authority(root):
+            with status_repository(root) as repository:
+                yield identifier, repository
+            return
+    identifier, root = resolve_run(
+        run_id,
+        store,
+        allow_v12_posix_read=True,
+        preserve_files=True,
+        scratch_directory=scratch_directory,
+    )
+    with ReadOnlyRepository(
+        root, preserve_files=True, scratch_directory=scratch_directory
+    ) as repository:
+        repository.connection.execute("BEGIN")
+        yield identifier, repository
+
+
 def _plan_batch_jobs(
     run_id: str | Path,
     store: str | Path | None,
@@ -420,26 +462,18 @@ def _plan_batch_jobs(
     scratch_directory: Path | None,
 ) -> BatchJobPlanV1 | BatchJobPlanV2:
     bounded = scratch_directory is not None
-    with _errors():
-        identifier, root = resolve_run(
-            run_id,
-            store,
-            allow_v12_posix_read=True,
-            preserve_files=True,
-            scratch_directory=scratch_directory,
-        )
+    with (
+        _errors(),
+        _planning_repository(run_id, store, scratch_directory) as (
+            identifier,
+            repository,
+        ),
+    ):
         targets = BatchJobSizeV1.model_validate(targets)
         if type(schema_version) is not int or schema_version not in (1, 2):
             raise LifecycleError(
                 "validation", "Batch job plan schema_version must be 1 or 2"
             )
-    with (
-        _errors(identifier, root),
-        ReadOnlyRepository(
-            root, preserve_files=True, scratch_directory=scratch_directory
-        ) as repository,
-    ):
-        repository.connection.execute("BEGIN")
         manifest = _load_manifest(
             repository,
             identifier,

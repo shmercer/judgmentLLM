@@ -9,7 +9,9 @@ native scopes in the [Anthropic route contract](#anthropic-messages-batch-m5-pr4
 ## Offline Batch job sizing (issue #114)
 
 After `prepare_batch` or `batch prepare`, use the Python API to size candidate
-jobs for the original physical requests in a sealed run.
+jobs for the original physical requests in a sealed run. For a managed run,
+pass the same project folder and run ID as on the CLI. The planner reads the
+verified original without submitting jobs.
 
 ```python
 from judgmentllm import BatchJobSizeV1, plan_batch_jobs

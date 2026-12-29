@@ -6,13 +6,31 @@ stopifnot(.Platform$OS.type != "windows", length(args) == 2L,
 package <- args[[1L]]
 inherited_umask <- as.octmode(args[[2L]])
 stopifnot(identical(Sys.umask(), inherited_umask))
-bundle <- normalizePath(Sys.getenv("PACKAGE_H_BUNDLE"), mustWork = TRUE)
+bundle <- normalizePath(Sys.getenv("JUDGMENTLLM_BACKEND_BUNDLE", unset = Sys.getenv("PACKAGE_H_BUNDLE")),
+                        mustWork = TRUE)
 data <- tools::R_user_dir("judgmentllm", "data")
 root <- file.path(data, "installations")
 stopifnot(!dir.exists(root) || !length(list.files(root, all.files = TRUE, no.. = TRUE)))
 installer <- getExportedValue(package, "install_backend")
 manifest <- jsonlite::read_json(system.file("backend-release.json", package = package,
                                           mustWork = TRUE))
+
+check_researcher_data_parent <- function() {
+  previous <- Sys.getenv("R_USER_DATA_DIR", unset = NA_character_)
+  on.exit(if (is.na(previous)) Sys.unsetenv("R_USER_DATA_DIR") else
+    Sys.setenv(R_USER_DATA_DIR = previous))
+  shared <- tempfile("shared-r-parent-", tmpdir = normalizePath(tempdir()))
+  stopifnot(dir.create(shared, mode = "0700"), Sys.chmod(shared, "0775", use_umask = FALSE))
+  on.exit(unlink(shared, recursive = TRUE), add = TRUE)
+  data <- file.path(shared, "researcher-data")
+  Sys.setenv(R_USER_DATA_DIR = data)
+  failure <- tryCatch(installer(bundle = bundle), error = identity)
+  stopifnot(inherits(failure, "error"), grepl(shared, conditionMessage(failure), fixed = TRUE),
+            grepl("R_USER_DATA_DIR", conditionMessage(failure), fixed = TRUE),
+            !file.exists(data), file.info(shared)$mode == as.octmode("0775"),
+            identical(Sys.umask(), inherited_umask))
+}
+check_researcher_data_parent()
 
 corrupted <- tempfile(fileext = ".zip")
 stopifnot(file.copy(bundle, corrupted))

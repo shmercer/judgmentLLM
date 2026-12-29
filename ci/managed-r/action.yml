@@ -57,7 +57,14 @@ runs:
     - name: Provision private barrier-enabled ext4 for managed fixtures
       id: scratch
       shell: bash
-      run: bash "$GITHUB_ACTION_PATH/scratch.sh"
+      env:
+        PIN_ROLE: ${{ inputs.pin-role }}
+      run: |
+        if [[ "$PIN_ROLE" == managed_project_storage_candidate ]]; then
+          bash "$GITHUB_ACTION_PATH/scratch.sh" --project-profile
+        else
+          bash "$GITHUB_ACTION_PATH/scratch.sh"
+        fi
     - name: Rebuild and install the verified backend and runtime
       id: install
       shell: bash
@@ -78,6 +85,7 @@ runs:
         CHECKOUT: ${{ inputs.checkout }}
         DRIVER: ${{ inputs.driver }}
         FILTER: ${{ inputs.socket-filter }}
+        MOUNTED_PROFILE: ${{ steps.scratch.outputs.mounted-profile }}
         REQUIRE_PUBLIC_GENERATIVE: ${{ inputs.require-public-generative }}
         REQUIRE_BATCH_SCHEDULING: ${{ inputs.require-batch-scheduling }}
       run: |
@@ -89,6 +97,9 @@ runs:
         fi
         if [[ "$REQUIRE_BATCH_SCHEDULING" == true ]]; then
           flags+=(--require-batch-scheduling)
+        fi
+        if [[ -n "$MOUNTED_PROFILE" ]]; then
+          flags+=(--mounted-profile "$MOUNTED_PROFILE")
         fi
         "$STAGE/backend/bin/python" -IB "$GITHUB_ACTION_PATH/run.py" "$PACKAGE" "$CHECKOUT" \
           "$STAGE" "$SCRATCH" "$DRIVER" "$FILTER" "${flags[@]}" 2>&1 | tee "$STAGE/managed-r.log"
@@ -104,8 +115,16 @@ runs:
         retention-days: 30
         if-no-files-found: warn
     - name: Release the managed fixture filesystem
-      if: ${{ always() && steps.scratch.outputs.mounted-directory != '' }}
+      if: ${{ always() && (steps.scratch.outputs.mounted-directory != '' || steps.scratch.outputs.mounted-profile != '') }}
       shell: bash
       env:
         MOUNTED_SCRATCH: ${{ steps.scratch.outputs.mounted-directory }}
-      run: sudo -n umount "$MOUNTED_SCRATCH"
+        MOUNTED_PROFILE: ${{ steps.scratch.outputs.mounted-profile }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$MOUNTED_PROFILE" ]]; then
+          sudo -n umount "$MOUNTED_PROFILE"
+        fi
+        if [[ -n "$MOUNTED_SCRATCH" ]]; then
+          sudo -n umount "$MOUNTED_SCRATCH"
+        fi

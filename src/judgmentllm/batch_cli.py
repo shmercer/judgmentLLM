@@ -23,6 +23,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.cli_controls import (
     LifecycleGroup,
+    ProjectRunCommand,
     batch_progress,
     diagnostic,
     fail,
@@ -187,7 +188,7 @@ def register_commands(app: typer.Typer) -> None:
     )
     app.add_typer(group, name="batch")
 
-    @group.command("verify-gemini-preparation")
+    @group.command("verify-gemini-preparation", cls=ProjectRunCommand)
     def verify_gemini_preparation(
         run: Annotated[str, typer.Option("--run")],
         store: Annotated[Path, typer.Option("--store")],
@@ -205,7 +206,7 @@ def register_commands(app: typer.Typer) -> None:
             inspect_on_error=False,
         )
 
-    @group.command("create-proof")
+    @group.command("create-proof", cls=ProjectRunCommand)
     def create_proof(
         run: Annotated[str, typer.Option("--run")],
         store: Annotated[Path, typer.Option("--store")],
@@ -230,7 +231,7 @@ def register_commands(app: typer.Typer) -> None:
             inspect_on_error=False,
         )
 
-    @group.command("retry")
+    @group.command("retry", cls=ProjectRunCommand)
     def retry_batch(
         run: Annotated[str, typer.Option("--run")],
         store: Annotated[Path, typer.Option("--store")],
@@ -515,7 +516,7 @@ def register_commands(app: typer.Typer) -> None:
 
         perform(dispatch, processing=True, inspect_on_error=False)
 
-    @group.command("crosswalk")
+    @group.command("crosswalk", cls=ProjectRunCommand)
     def crosswalk(
         run: Annotated[str, typer.Option("--run")],
         store: Annotated[Path | None, typer.Option()] = None,
@@ -549,7 +550,7 @@ def register_commands(app: typer.Typer) -> None:
         else:
             perform(lambda: get_batch_crosswalk(run, store=store))
 
-    @group.command("result-cut")
+    @group.command("result-cut", cls=ProjectRunCommand)
     def result_cut(
         run: Annotated[str, typer.Option("--run")],
         store: Annotated[Path, typer.Option("--store")],
@@ -609,7 +610,7 @@ def register_commands(app: typer.Typer) -> None:
             inspect_on_error=False,
         )
 
-    @group.command("terminal-outcomes")
+    @group.command("terminal-outcomes", cls=ProjectRunCommand)
     def terminal_outcomes(
         run: Annotated[str, typer.Option("--run")],
         store: Annotated[Path, typer.Option("--store")],
@@ -643,7 +644,7 @@ def register_commands(app: typer.Typer) -> None:
             inspect_on_error=False,
         )
 
-    @group.command("rubric-schedule")
+    @group.command("rubric-schedule", cls=ProjectRunCommand)
     def rubric_schedule(
         run: Annotated[str, typer.Option("--run")],
         store: Annotated[Path, typer.Option("--store")],
@@ -787,11 +788,14 @@ def register_commands(app: typer.Typer) -> None:
             and queue_utilization_percent is None
             else None
         )
-        perform(
-            lambda: prepare_batch(
-                config,
-                store=store,
-                run_id=run,
+
+        def prepare_at(
+            source: Path, catalog: Path | None, identifier: str | None
+        ) -> BatchRunStatusV1:
+            return prepare_batch(
+                source,
+                store=catalog,
+                run_id=identifier,
                 enable_remote=enable_remote,
                 gemini_expanded_result_file=gemini_expanded_result_file,
                 gemini_stream_result_file=gemini_stream_result_file,
@@ -811,10 +815,62 @@ def register_commands(app: typer.Typer) -> None:
                 if _mock_supplied(ctx)
                 else None,
             )
-        )
+
+        def operation() -> BatchRunStatusV1:
+            from judgmentllm import project_runs
+            from judgmentllm._lifecycle_store import discover_store
+            from judgmentllm.config import RunSpecV3, load_run_spec
+            from judgmentllm.lifecycle import initialize_managed_store
+            from judgmentllm.persistence.authority import directory_uses_authority
+
+            spec = load_run_spec(config)
+            project = store if store is not None else discover_store(None, spec)
+            if (
+                not _mock_supplied(ctx)
+                and isinstance(spec, RunSpecV3)
+                and spec.prompt.structured_output == "native"
+                and (spec.provider, spec.endpoint)
+                in {
+                    ("openai", "responses"),
+                    ("anthropic", "messages"),
+                    ("gemini", "models.generate_content"),
+                }
+                and project_runs.uses_project_storage(
+                    project, ordinary_eligible=not automatic_retry
+                )
+            ):
+
+                def build(
+                    source: Path, catalog: Path, identifier: str
+                ) -> BatchRunStatusV1:
+                    if not directory_uses_authority(catalog):
+                        initialize_managed_store(store=catalog)
+                    return prepare_at(source, catalog, identifier)
+
+                return project_runs.prepare(
+                    project,
+                    run,
+                    config,
+                    {
+                        "job": job_values,
+                        "remote": enable_remote,
+                        "expanded": gemini_expanded_result_file,
+                        "stream": gemini_stream_result_file,
+                        "retry": automatic_retry,
+                    },
+                    build=build,
+                    reopen=lambda catalog, identifier: get_batch_status(
+                        identifier, store=catalog
+                    ),
+                )
+            with project_runs.ordinary_preparation_store(project, run) as selected:
+                return prepare_at(config, selected, run)
+
+        perform(operation)
 
     @group.command(
         "approve-gemini-submit",
+        cls=ProjectRunCommand,
         help="Record owner approval for one sealed Gemini V16 submit using Linux GNOME Keyring.",
     )
     def approve_gemini_submit(
@@ -841,6 +897,7 @@ def register_commands(app: typer.Typer) -> None:
 
     @group.command(
         "approve-anthropic-submit",
+        cls=ProjectRunCommand,
         help="Approve one sealed Anthropic study job under local policy (synthetic qualification only).",
     )
     def approve_anthropic_submit(
@@ -860,6 +917,7 @@ def register_commands(app: typer.Typer) -> None:
 
     @group.command(
         "approve-openai-submit",
+        cls=ProjectRunCommand,
         help="Record owner approval for one sealed OpenAI Responses study job.",
     )
     def approve_openai_submit(
@@ -1323,7 +1381,7 @@ def register_commands(app: typer.Typer) -> None:
         )
 
     for name in ("submit", "status", "collect", "resume", "cancel", "stop"):
-        group.command(name)(control)
+        group.command(name, cls=ProjectRunCommand)(control)
 
 
 def _batch_status_summary(status: BatchRunStatusV1) -> tuple[str, ...]:

@@ -36,13 +36,18 @@ from judgmentllm.decisions.provenance import (
 )
 from judgmentllm.io import write_results_jsonl
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence import project_namespace
 from judgmentllm.persistence._authority_io import (
     identity,
     named_identity,
     require_separate_output,
     verify_trusted_directory,
 )
-from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
+from judgmentllm.persistence.artifacts import (
+    ArtifactStore,
+    _fsync_directory,  # pyright: ignore[reportPrivateUsage]
+    open_regular_file,
+)
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_content import ManagedContent, copy_verified
 from judgmentllm.persistence.authority_cuts import (
@@ -722,6 +727,34 @@ def _publication_cut(
             return selected
 
 
+def _check_export_directory(path: Path) -> None:
+    try:
+        verify_trusted_directory(path)
+    except IntegrityError as error:
+        raise LifecycleError(
+            "validation",
+            "Decisions export directory is not trusted. Keep the original run and "
+            "receipt. Use a private destination for a new export or contact support "
+            "to recover the saved cut.",
+        ) from error
+
+
+def _publication_store(destination: Path, existing: Path) -> ArtifactStore:
+    if os.name == "nt":
+        return ArtifactStore(destination, bounded_reads=True)
+
+    # Recovery verifies the destination itself. Create every missing component
+    # privately even with a group-writable umask. Never chmod an existing name.
+    parent = existing
+    for name in destination.relative_to(existing).parts:
+        with project_namespace.directory(parent) as descriptor:
+            if project_namespace.make_directory(descriptor, name):
+                _fsync_directory(parent)
+        parent = parent / name
+        _check_export_directory(parent)
+    return ArtifactStore(destination, create=False, bounded_reads=True)
+
+
 def publish_managed_decisions_handoff(
     catalog: ManagedCatalog,
     run_id: str,
@@ -734,10 +767,15 @@ def publish_managed_decisions_handoff(
     """Publish or recover the immutable selection for this original and destination."""
     require_separate_output(catalog.root, destination)
     destination = Path(os.path.abspath(destination))
+    # On POSIX abspath can retain // while resolve uses /. Use the same
+    # anchor for the verified ancestor and the bound export without following
+    # any links before the trust check. Leave Windows UNC paths untouched.
+    if os.name == "posix" and destination.anchor == "//":
+        destination = Path("/", *destination.parts[1:])
     existing = destination
     while not existing.exists() and not existing.is_symlink():
         existing = existing.parent
-    verify_trusted_directory(existing)
+    _check_export_directory(existing)
     destination = destination.resolve()
     bound = _publication_cut(catalog, run_id, destination)
     if bound is not None:
@@ -809,7 +847,7 @@ def publish_managed_decisions_handoff(
         cut_id = chosen.cut_id
     try:
         with storage_write(_PUBLICATION_PHASE, destination):
-            output = ArtifactStore(destination, bounded_reads=True)
+            output = _publication_store(destination, existing)
         frozen, bundle = materialize_decisions_cut(catalog, run_id, cut_id, output)
         selection = frozen.selection
         receipt = DecisionsHandoffV5(

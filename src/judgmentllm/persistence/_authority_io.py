@@ -71,7 +71,7 @@ def verify_trusted_directory(path: Path) -> None:
             )
 
 
-def _require_ext4(fd: int) -> None:
+def linux_mount(fd: int) -> tuple[str, set[str]] | None:
     # mountinfo can distinguish ext4 from ext2/ext3 and identify bind mounts.
     # The fdinfo mount ID binds the classification to the opened directory.
     with Path(f"/proc/self/fdinfo/{fd}").open(encoding="ascii") as info:
@@ -89,13 +89,18 @@ def _require_ext4(fd: int) -> None:
             filesystem, _, options = right.rstrip("\n").partition(" ")
             super_options = options.rsplit(" ", 1)[-1]
             mount_options = set(fields[5].split(",")) | set(super_options.split(","))
-            if filesystem == "ext4" and not mount_options & {
-                "ro",
-                "nobarrier",
-                "barrier=0",
-            }:
-                return
-            break
+            return filesystem, mount_options
+    return None
+
+
+def _require_ext4(fd: int) -> None:
+    mount = linux_mount(fd)
+    if (
+        mount is not None
+        and mount[0] == "ext4"
+        and not mount[1] & {"ro", "nobarrier", "barrier=0"}
+    ):
+        return
     raise OSError(
         errno.ENOTSUP, "Managed run storage requires writable ext4 with barriers."
     )

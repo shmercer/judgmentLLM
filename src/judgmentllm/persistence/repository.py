@@ -121,6 +121,9 @@ class Repository:
             raise AuthorityNotReady(
                 "Open this managed store through the qualified authority reader."
             )
+        from judgmentllm.project_runs import admit_ordinary_registry
+
+        admit_ordinary_registry(self.root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(
             self.root / "registry.sqlite3",

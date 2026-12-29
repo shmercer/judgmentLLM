@@ -7,6 +7,7 @@ import csv
 import hashlib
 import json
 import os
+import pwd
 import runpy
 import shlex
 import socket
@@ -896,6 +897,7 @@ def main() -> None:
     parser.add_argument("--require-batch-scheduling", action="store_true")
     parser.add_argument("--require-g2-ordinary", action="store_true")
     parser.add_argument("--only-g2-ordinary", action="store_true")
+    parser.add_argument("--mounted-profile", type=Path)
     parser.add_argument(
         "--batch-study-scale", choices=["openai", "anthropic", "gemini"]
     )
@@ -956,6 +958,31 @@ def main() -> None:
     }
     block_sockets = runpy.run_path(str(options.socket_filter))["block_sockets"]
     block_sockets(allow_unix=True)
+    if options.mounted_profile is not None:
+        profile = Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".judgmentllm-projects"
+        if (
+            options.mounted_profile != profile
+            or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or not profile.is_mount()
+            or any(profile.iterdir())
+        ):
+            raise RuntimeError("Expected the new empty mounted CI project profile.")
+        # A bind mount needs an anchor before the application can create its
+        # profile. Provision only that fresh fixture through normal reservation.
+        execute(
+            console,
+            "runs",
+            "project-reserve",
+            "--store",
+            scratch / "profile-bootstrap",
+            "--run",
+            "ci-profile-bootstrap",
+            "--json",
+            cwd=scratch,
+            env=env,
+            timeout=60,
+        )
 
     r, rscript = (
         os.environ.get("MANAGED_R", "R"),

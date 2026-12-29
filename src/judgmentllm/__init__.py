@@ -1,6 +1,6 @@
 """Provider-independent assessment contracts, normalization, and offline prompts."""
 
-__version__ = "0.1.0a3"
+__version__ = "0.1.0a4"
 
 from judgmentllm.auth import CredentialStatus, CredentialStatusV2, credential_status
 

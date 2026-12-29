@@ -3,7 +3,8 @@
 phase <- commandArgs(TRUE)
 stopifnot(length(phase) == 1L)
 if (phase == "install") {
-  installed <- rubricLLM::install_backend(bundle = Sys.getenv("PACKAGE_H_BUNDLE"))
+  bundle <- Sys.getenv("JUDGMENTLLM_BACKEND_BUNDLE", unset = Sys.getenv("PACKAGE_H_BUNDLE"))
+  installed <- rubricLLM::install_backend(bundle = bundle)
   stopifnot(installed$status %in% c("reused", "installed"))
 } else if (phase == "windows-launch-chain") {
   stopifnot(.Platform$OS.type == "windows")
@@ -77,7 +78,8 @@ if (phase == "install") {
     batch <- pairwiseLLM::prepare_pairwise_batch(comparative, pairwise$schedule, store = "comparison-batch")
     stopifnot(batch$data$batch$accepted_jobs == 0L)
     saveRDS(batch$reference, "batch-reference-expectation.rds")
-    stopifnot(file.rename("comparison-batch/pairwise-batch.json", "interrupted-batch-reference.json"))
+    stopifnot(file.rename(file.path(batch$reference$store, "pairwise-batch.json"),
+                          "interrupted-batch-reference.json"))
   } else if (phase == "reopen") {
     choice <- readLines("choice-location.txt")
     scoring <- rubricLLM::list_scoring_runs(path = "rubric-pilot")
@@ -87,8 +89,26 @@ if (phase == "install") {
     stopifnot(rubricLLM::scoring_status(saved)$data$results == 0L)
     prepared <- pairwiseLLM::pairwise_decisions_status(choice)
     stopifnot(prepared$data$results == 0L)
-    first <- pairwiseLLM::publish_pairwise_decisions_result_cut(reference = choice)
-    again <- pairwiseLLM::import_pairwise_decisions_result_cut(choice)
+    checked_cut <- function(step, operation) {
+      # Retain diagnostic metadata without logging result paths or response text.
+      if (.Platform$OS.type == "unix") {
+        mode <- file.info(paste0(choice, ".result-cut"))$mode
+        cat(sprintf("Decisions %s, mask %04o, export mode %04o\n",
+                    step, as.integer(Sys.umask()), as.integer(mode)))
+      }
+      tryCatch(operation, error = function(e) {
+        category <- e[["category"]]
+        if (!is.character(category) || length(category) != 1L ||
+            !category %in% c("validation", "execution", "not_found", "unsupported_capability")) {
+          category <- "other"
+        }
+        message("Decisions ", step, " failed (", category, ")")
+        # Do not let Rscript print the original condition or its call.
+        quit(save = "no", status = 1L, runLast = FALSE)
+      })
+    }
+    first <- checked_cut("publish", pairwiseLLM::publish_pairwise_decisions_result_cut(reference = choice))
+    again <- checked_cut("recover", pairwiseLLM::import_pairwise_decisions_result_cut(choice))
     stopifnot(identical(first$scientific, again$scientific),
               identical(pairwiseLLM::pairwise_request_usage(first),
                         pairwiseLLM::pairwise_request_usage(again)))

@@ -40,8 +40,13 @@ jobs:
           enable-cache: false
       - &sync
         run: uv sync --locked --all-extras --group dev --python 3.11
+      - &managed-scratch
+        name: Select qualified ext4 scratch for local project tests
+        id: managed-scratch
+        run: bash ci/managed-r/scratch.sh --project-profile .venv/bin/judgmentllm
       - env:
           ORDINARY_SHARD: ${{ matrix.shard }}
+          TMPDIR: ${{ steps.managed-scratch.outputs.directory }}
         run: |
           uv run --offline --no-sync python ci/verify.py ordinary --workers 4 \
             --shard "$ORDINARY_SHARD" --coverage-file "$RUNNER_TEMP/coverage-ordinary-$ORDINARY_SHARD.data"
@@ -52,6 +57,21 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           overwrite: true
+      - &release-scratch
+        name: Release local project fixture mounts
+        if: ${{ always() }}
+        env:
+          MOUNTED_PROFILE: ${{ steps.managed-scratch.outputs.mounted-profile }}
+          MOUNTED_SCRATCH: ${{ steps.managed-scratch.outputs.mounted-directory }}
+        run: |
+          status=0
+          if [[ -n "$MOUNTED_PROFILE" ]]; then
+            sudo -n umount "$MOUNTED_PROFILE" || status=1
+          fi
+          if [[ -n "$MOUNTED_SCRATCH" ]]; then
+            sudo -n umount "$MOUNTED_SCRATCH" || status=1
+          fi
+          exit "$status"
 
   serial:
     name: Standard serial tests
@@ -62,10 +82,10 @@ jobs:
       - *python
       - *uv
       - *sync
-      - name: Select private ext4 scratch for managed tests
-        id: managed-scratch
-        run: bash ci/managed-r/scratch.sh
-      - run: uv run --offline --no-sync python ci/verify.py serial --coverage-file "$RUNNER_TEMP/coverage-serial.data"
+      - *managed-scratch
+      - env:
+          TMPDIR: ${{ steps.managed-scratch.outputs.directory }}
+        run: uv run --offline --no-sync python ci/verify.py serial --coverage-file "$RUNNER_TEMP/coverage-serial.data"
       - name: Measure managed branch coverage on the qualified Linux runtime
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/managed-venv
@@ -88,11 +108,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           overwrite: true
-      - name: Release the managed fixture filesystem
-        if: ${{ always() && steps.managed-scratch.outputs.mounted-directory != '' }}
-        env:
-          MOUNTED_SCRATCH: ${{ steps.managed-scratch.outputs.mounted-directory }}
-        run: sudo -n umount "$MOUNTED_SCRATCH"
+      - *release-scratch
 
   standard:
     name: Standard verification

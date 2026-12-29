@@ -36,14 +36,17 @@ if (phase == "prepare") {
   prepared <- tryCatch(prepare_pairwise_decisions_run(spec, "luna-choice", "store",
                                              reference = reference, progress = FALSE), error = identity)
   if (lost) {
-    stopifnot(inherits(prepared, "error"), file.exists("lost-luna-preparation"),
-              file.exists("prepared.json.prepare.json"), !file.exists(reference))
+    stopifnot(inherits(prepared, "pairwisellm_decisions_prepare_response_lost"),
+              file.exists("lost-luna-preparation"),
+              file.exists(paste0(prepared$reference, ".prepare.json")), !file.exists(reference))
+    saveRDS(spec, "original-spec.rds")
   } else {
     stopifnot(prepared$status$run_status == "submitted", prepared$status$data$planned_requests == 8L)
     save_expected_occurrences(prepared)
   }
 } else if (phase == "recover") {
-  prepared <- recover_pairwise_decisions_preparation(reference)
+  prepared <- prepare_pairwise_decisions_run(readRDS("original-spec.rds"), "luna-choice",
+                                             "store", reference = reference, progress = FALSE)
   stopifnot(file.exists(reference), prepared$status$run_status == "submitted",
             prepared$status$data$planned_requests == 8L, !file.exists("wire.jsonl"))
   save_expected_occurrences(prepared)

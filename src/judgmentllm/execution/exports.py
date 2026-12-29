@@ -25,6 +25,7 @@ from judgmentllm.persistence.models import (
     RunState,
     utc_now,
 )
+from judgmentllm.persistence.namespace import native_io_path
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.preparation import preflight_run_write  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.r_exports import (
@@ -169,7 +170,9 @@ def export_run(
 
             # Writers use their existing schemas, coding and missing-value rules.
             # Temporary bytes contain only authorized normalized result data.
-            with tempfile.TemporaryDirectory(prefix=".export-", dir=root) as temporary:
+            with tempfile.TemporaryDirectory(
+                prefix=".export-", dir=native_io_path(root)
+            ) as temporary:
                 path = Path(temporary) / "results"
                 count = _serialize(
                     path, records(), format, view, run.task_kind, na_string
@@ -366,7 +369,7 @@ def _export_managed(
             with (
                 storage_write("staging the managed result export", projection.root),
                 tempfile.TemporaryDirectory(
-                    prefix=".export-", dir=projection.root
+                    prefix=".export-", dir=native_io_path(projection.root)
                 ) as staging,
             ):
                 path = Path(staging) / "results"

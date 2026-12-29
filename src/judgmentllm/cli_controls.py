@@ -187,6 +187,15 @@ def _command_name(args: Sequence[str]) -> str:
             ("providers", "models"),
             ("runs", "list"),
             ("runs", "prepare"),
+            ("runs", "project-claim-ordinary"),
+            ("runs", "project-reserve"),
+            ("runs", "project-renew"),
+            ("runs", "project-find"),
+            ("runs", "project-reference"),
+            ("runs", "project-publish"),
+            ("runs", "project-attach"),
+            ("runs", "project-delete"),
+            ("runs", "project-list"),
             ("runs", "preview"),
             ("runs", "prepare-identity"),
             ("runs", "preparation-proof"),
@@ -481,6 +490,7 @@ def fail(
     retryable: bool = False,
     code: int | None = None,
     storage_failure: StorageWriteError | None = None,
+    project_code: str | None = None,
 ) -> None:
     invocation = _current()
     exit_code = code if code is not None else (2 if category in _USAGE else 1)
@@ -532,6 +542,8 @@ def fail(
             # Failure to inspect an interrupted/unsealed store cannot conceal the
             # original command error or cause a second control object.
             pass
+    if project_code is not None:
+        data["project_storage"] = {"code": project_code, "version": 1}
     if storage_failure is not None:
         jobs: list[str] | None = None
         truncated = False
@@ -762,6 +774,7 @@ def perform(
             error.message,
             retryable=error.retryable,
             storage_failure=error.storage_failure,
+            project_code=getattr(error, "project_code", None),
         )
         return
     except StorageWriteError as error:
@@ -876,6 +889,67 @@ def perform(
         human=(lambda: typer.echo("\n".join(lines))) if lines else None,
         max_response_bytes=max_response_bytes,
     )
+
+
+class ProjectRunCommand(TyperCommand):
+    """Resolve and pin the original before entering an existing run command."""
+
+    def invoke(self, ctx: _click.Context) -> Any:
+        from judgmentllm._lifecycle_store import discover_store
+        from judgmentllm.project_runs import pinned_operation, saved_directory_run
+
+        run_parameter = "run" if "run" in ctx.params else "run_id"
+        run_id = ctx.params.get(run_parameter)
+        if not isinstance(run_id, str) or "store" not in ctx.params:
+            return super().invoke(ctx)
+        store = ctx.params["store"]
+        if (
+            store is None
+            and ctx.info_name in {"open-decisions", "read-decisions"}
+            and ctx.params.get("destination") is not None
+        ):
+            return super().invoke(ctx)
+        project = Path(store) if store is not None else discover_store(None)
+        try:
+            reference = Path(run_id)
+            if reference.is_absolute():
+                saved = saved_directory_run(
+                    reference, Path(store) if store is not None else None
+                )
+                if saved is None:
+                    return super().invoke(ctx)
+                project, identifier = saved
+            else:
+                identifier = run_id
+            with pinned_operation(
+                project,
+                identifier,
+                sends=ctx.info_name
+                in {
+                    "start",
+                    "run",
+                    "resume",
+                    "retry",
+                    "retry-decisions",
+                    "live-retry",
+                    "submit",
+                }
+                or (
+                    ctx.info_name == "collect" and bool(ctx.params.get("advance_waves"))
+                ),
+            ) as target:
+                if target != project or reference.is_absolute():
+                    ctx.params["store"] = target
+                ctx.params[run_parameter] = identifier
+                return super().invoke(ctx)
+        except LifecycleError as error:
+            fail(
+                error.category,
+                error.message,
+                retryable=error.retryable,
+                project_code=getattr(error, "project_code", None),
+            )
+            return None
 
 
 class LifecycleGroup(TyperGroup):

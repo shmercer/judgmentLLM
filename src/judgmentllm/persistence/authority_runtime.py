@@ -308,12 +308,27 @@ def _require_compatible_runtime() -> CompatibleAuthorityRuntime:
     )
 
 
+def _exact_runtime_version() -> bool:
+    return (
+        sys.version_info[:3] == _EXACT_PYTHON
+        and sqlite3.sqlite_version_info == _EXACT_SQLITE
+    )
+
+
+def managed_runtime_candidate() -> bool:
+    """Select the managed path by published version range, before qualification."""
+    if _exact_runtime_version():
+        return True
+    policy = _COMPATIBLE_PROFILES.get((sys.platform, platform.machine().lower()))
+    return policy is not None and (
+        policy.minimum_python <= sys.version_info[:3] < policy.maximum_python
+        and policy.minimum_sqlite <= sqlite3.sqlite_version_info < policy.maximum_sqlite
+    )
+
+
 @cache
 def require_authority_runtime() -> AuthorityRuntime | CompatibleAuthorityRuntime:
     """Verify the loaded runtime before contacting any active database."""
-    if (
-        sys.version_info[:3] == _EXACT_PYTHON
-        and sqlite3.sqlite_version_info == _EXACT_SQLITE
-    ):
+    if _exact_runtime_version():
         return _require_exact_runtime()
     return _require_compatible_runtime()

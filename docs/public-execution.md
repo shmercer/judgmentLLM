@@ -55,7 +55,7 @@ execute under that limit when a required bound is unavailable. Provider-reported
 usage and estimated charges have separate meanings. Missing evidence remains
 unavailable.
 
-The private Package G candidate adds documented native support for these
+The coordinated backend includes documented native support for these
 ordinary V3 routes in `live` and `bulk_live`:
 
 | Route and model | SDK and API | Native request field |

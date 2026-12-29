@@ -35,7 +35,11 @@ from judgmentllm.persistence.models import (
     OwnershipError,
     PersistenceError,
 )
-from judgmentllm.persistence.namespace import sync_directory_path
+from judgmentllm.persistence.namespace import (
+    ORDINARY_PROJECT_CLAIM,
+    STANDALONE_MANAGED_CLAIM,
+    sync_directory_path,
+)
 from judgmentllm.persistence.schema import (
     initialize_authority_schema,
     verify_authority_schema,
@@ -316,7 +320,7 @@ class ManagedCatalog:
         """Identify the named store for binding records without granting execution."""
         return _digest(self._read_binding())
 
-    def bootstrap(self) -> None:
+    def bootstrap(self, *, standalone: bool = False) -> None:
         """Create an explicitly selected fresh store and establish checked activation.
 
         Incomplete stores are recognizable and never implicitly initialized.
@@ -325,24 +329,42 @@ class ManagedCatalog:
         qualify_volume(self.root.parent)
         self.root.mkdir(mode=0o700, exist_ok=True)
         qualify_volume(self.root)
-        if any(self.root.iterdir()):
+        expected: set[str] = {ORDINARY_PROJECT_CLAIM} if standalone else set()
+        if {entry.name for entry in self.root.iterdir()} != expected:
             raise AuthorityNotReady(
                 "Choose an empty local directory for a new managed store."
             )
         path = self.root / _LOCK
         try:
+            if standalone:
+                with verified_descriptor(
+                    self.root / ORDINARY_PROJECT_CLAIM, writable=False
+                ) as claim_fd:
+                    if (
+                        os.read(claim_fd, len(STANDALONE_MANAGED_CLAIM) + 1)
+                        != STANDALONE_MANAGED_CLAIM
+                    ):
+                        raise AuthorityNotReady(
+                            "Managed store destination changed during creation."
+                        )
+                # Fence earlier SQLite readers before publishing any managed
+                # activation files at the original public store address.
+                (self.root / _LEGACY).mkdir(mode=0o700)
+                sync_directory_path(self.root)
+                expected.add(_LEGACY)
             with path.open("xb") as lock:
                 lock.write(b"\0")
                 lock.flush()
                 sync_file(lock.fileno())
             with verified_descriptor(path) as lock_fd, catalog_lock(lock_fd):
-                if {entry.name for entry in self.root.iterdir()} != {_LOCK}:
+                if {entry.name for entry in self.root.iterdir()} != expected | {_LOCK}:
                     raise AuthorityNotReady(
                         "Managed store destination changed during creation."
                     )
                 # Historical clients use this SQLite filename. A directory keeps
                 # an older executable from creating an independent registry here.
-                (self.root / _LEGACY).mkdir(mode=0o700)
+                if not standalone:
+                    (self.root / _LEGACY).mkdir(mode=0o700)
                 with closing(self._connect(runtime, "rwc")) as connection:
                     connection.execute(
                         "CREATE TABLE _authority_activation(digest TEXT PRIMARY KEY) STRICT"

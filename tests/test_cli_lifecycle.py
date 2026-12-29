@@ -272,13 +272,14 @@ def test_unexpected_and_local_errors_never_serialize_exception_input(
 
 
 def test_typed_service_error_preserves_safe_category(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def fail_service(*_args: object, **_kwargs: object) -> None:
         raise LifecycleError("execution", "Execution is unavailable.", retryable=True)
 
     monkeypatch.setattr(cli, "_run_config", fail_service)
-    envelope, _ = control(["run", "--config", "unused"], 1)
+    envelope, _ = control(["run", "--config", str(configuration(tmp_path))], 1)
     assert envelope["error"] == {
         "category": "execution",
         "message": "Execution is unavailable.",
@@ -298,7 +299,7 @@ def test_interrupted_operation_emits_130_and_observed_run_id(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(cli, "_run_config", interrupted)
-    envelope, _ = control(["run", "--config", "unused"], 130)
+    envelope, _ = control(["run", "--config", str(configuration(tmp_path))], 130)
     assert envelope["run_id"] == "run-interrupted"
     assert envelope["error"]["category"] == "interrupted"
 

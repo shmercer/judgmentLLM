@@ -1,4 +1,4 @@
-"""A genuine baseline-produced store remains immutable across a2 to a3 reuse."""
+"""A genuine baseline-produced store remains immutable in a newer release."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def old_store(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
     assert archive["producer"]["commit"] == BASELINE
     assert archive["producer"]["package_version"] == "0.1.0a2"
     assert archive["producer"]["producer_helper_sha256"]
-    assert judgmentllm.__version__ == "0.1.0a3"
+    assert judgmentllm.__version__ == "0.1.0a4"
     return root, archive
 
 
@@ -125,8 +125,11 @@ def test_actual_a2_state_can_be_inspected_retried_and_exported(
         ("0.1.0a3", "0.1.0a2", False),
         ("0.1.0a1", "0.1.0a3", False),
         ("0.1.0a4", "0.1.0a3", False),
-        ("0.1.0a2", "0.1.0a4", False),
-        ("0.1.0a4", "0.1.0a4", False),
+        ("0.1.0a2", "0.1.0a4", True),
+        ("0.1.0a3", "0.1.0a4", True),
+        ("0.1.0a4", "0.1.0a4", True),
+        ("0.1.0a1", "0.1.0a4", False),
+        ("0.1.0a5", "0.1.0a4", False),
         ("unknown", "0.1.0a3", False),
     ],
 )
@@ -140,7 +143,7 @@ def test_unknown_consumer_cannot_read_old_state(
     old_store: tuple[Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root, archive = old_store
-    monkeypatch.setattr(preparation, "__version__", "0.1.0a4")
+    monkeypatch.setattr(preparation, "__version__", "0.1.0a5")
     with pytest.raises(LifecycleError):
         get_run(archive["producer"]["run_id"], store=root / "store")
 
