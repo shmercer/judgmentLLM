@@ -892,12 +892,16 @@ def test_wait_recovers_after_expiry_and_original_receipt_checkpoint(
     service.set("initial_status", "in_progress")
     invoke = partial(cli, tmp_path, "batch", study=True)
     wait = ("collect", *selection, "--wait", "--advance-waves")
-    pending = invoke(*wait, "--wait-seconds", "2", exit_code=3)
+    pending = invoke(
+        *wait, "--wait-seconds", "2", cut="original_wait_clock", exit_code=3
+    )
     assert pending["batch"]["accepted_jobs"] == 1
     original = pending["original_jobs"][0]["acceptance"]
     assert original["create_receipt"]["remote_id"] == "batch_1"
     assert posts(service) == POSTS
-    assert ("GET", "/v1/batches/batch_1") in service.events()
+    events = service.events()
+    assert ("GET", "/v1/batches/batch_1") in events
+    assert sum(float(duration) for method, duration in events if method == "SLEEP") == 2
 
     with service.connect() as db:
         db.execute(
