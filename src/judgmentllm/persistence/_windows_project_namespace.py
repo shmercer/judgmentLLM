@@ -383,11 +383,39 @@ def lock_file(parent: int, name: str) -> Generator[int]:
         yield descriptor
 
 
+def _rename_child(handle: int, parent: int, name: str, *, replace: bool) -> None:
+    _component(name)
+    target = name.encode("utf-16-le")
+    information = ctypes.create_string_buffer(
+        ctypes.sizeof(_RenameHeader) + len(target)
+    )
+    header = _RenameHeader.from_buffer(information)
+    header.replace, header.root, header.length = replace, parent, len(target)
+    offset = _RenameHeader.length.offset + ctypes.sizeof(_U32)
+    information[offset : offset + len(target)] = target
+    status = _IoStatus()
+    _from_status(
+        _native().NtSetInformationFile(
+            handle,
+            ctypes.byref(status),
+            information,
+            len(information),
+            10,  # FileRenameInformation
+        )
+    )
+
+
+def rename_directory_exclusive(parent: int, source: str, destination: str) -> None:
+    handle, _ = _open(source, root=parent, directory=True, access=_DELETE)
+    try:
+        _rename_child(handle, parent, destination, replace=False)
+    finally:
+        _kernel().CloseHandle(handle)
+
+
 def publish(
     parent: int, temporary: str, name: str, data: bytes, *, replace: bool
 ) -> None:
-    import msvcrt
-
     _component(name)
     handle, _ = _open(
         temporary, root=parent, access=_GENERIC_WRITE | _DELETE, disposition=_CREATE
@@ -399,24 +427,7 @@ def publish(
                 output.write(data)
                 output.flush()
                 os.fsync(descriptor)
-            target = name.encode("utf-16-le")
-            information = ctypes.create_string_buffer(
-                ctypes.sizeof(_RenameHeader) + len(target)
-            )
-            header = _RenameHeader.from_buffer(information)
-            header.replace, header.root, header.length = replace, parent, len(target)
-            offset = _RenameHeader.length.offset + ctypes.sizeof(_U32)
-            information[offset : offset + len(target)] = target
-            status = _IoStatus()
-            _from_status(
-                _native().NtSetInformationFile(
-                    msvcrt.get_osfhandle(descriptor),  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-                    ctypes.byref(status),
-                    information,
-                    len(information),
-                    10,  # FileRenameInformation
-                )
-            )
+            _rename_child(handle, parent, name, replace=replace)
             published = True
             sync_directory(parent)
         finally:

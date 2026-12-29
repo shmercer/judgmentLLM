@@ -31,6 +31,10 @@ class PreparationError(IntegrityError):
     """Safe preparation diagnostic, deliberately excluding source content."""
 
 
+class AuthoredInputInvalid(PreparationError):
+    """An authored response or pair input could not be parsed."""
+
+
 class FileSignature(ExecutionModel):
     """File identity/generation metadata, never an exact content identity.
 

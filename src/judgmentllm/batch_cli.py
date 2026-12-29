@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -44,6 +45,7 @@ from judgmentllm.native_batch import (
     _approve_openai_study_submit,  # pyright: ignore[reportPrivateUsage]
     _gemini_study_retry_backend,  # pyright: ignore[reportPrivateUsage]
     _is_anthropic_retry,  # pyright: ignore[reportPrivateUsage]
+    _prepare_batch,  # pyright: ignore[reportPrivateUsage]
     _study_retry_selection_limit,  # pyright: ignore[reportPrivateUsage]
     cancel_batch,
     collect_batch,
@@ -764,6 +766,16 @@ def register_commands(app: typer.Typer) -> None:
             ),
         ] = False,
         automatic_retry: Annotated[bool, typer.Option("--automatic-retry")] = False,
+        project_slot: Annotated[
+            Literal["rubric", "pairwise"] | None,
+            typer.Option("--reserve-project-slot", hidden=True),
+        ] = None,
+        project_selection: Annotated[
+            str | None, typer.Option("--project-selection", hidden=True)
+        ] = None,
+        project_pairs_sha256: Annotated[
+            str | None, typer.Option("--project-pairs-sha256", hidden=True)
+        ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         if progress_jsonl and not json_output:
@@ -790,9 +802,19 @@ def register_commands(app: typer.Typer) -> None:
         )
 
         def prepare_at(
-            source: Path, catalog: Path | None, identifier: str | None
+            source: Path,
+            catalog: Path | None,
+            identifier: str | None,
+            *,
+            report_progress: bool = True,
+            before_seal: Callable[[], None] | None = None,
         ) -> BatchRunStatusV1:
-            return prepare_batch(
+            compile_batch = (
+                prepare_batch
+                if before_seal is None
+                else partial(_prepare_batch, _before_seal=before_seal)
+            )
+            return compile_batch(
                 source,
                 store=catalog,
                 run_id=identifier,
@@ -805,7 +827,7 @@ def register_commands(app: typer.Typer) -> None:
                 if job_values and job_size is None
                 else None,
                 progress=batch_progress
-                if progress_jsonl or terminal_progress_enabled()
+                if report_progress and (progress_jsonl or terminal_progress_enabled())
                 else None,
                 mock=BatchMockOptions(
                     ledger_path=mock_ledger,
@@ -816,14 +838,80 @@ def register_commands(app: typer.Typer) -> None:
                 else None,
             )
 
-        def operation() -> BatchRunStatusV1:
+        def operation() -> StrictModel:
             from judgmentllm import project_runs
             from judgmentllm._lifecycle_store import discover_store
-            from judgmentllm.config import RunSpecV3, load_run_spec
+            from judgmentllm.config import (
+                ConfigurationError,
+                RunSpecV3,
+                _load_run_spec,  # pyright: ignore[reportPrivateUsage]
+                parse_document,
+                read_document,
+            )
             from judgmentllm.lifecycle import initialize_managed_store
-            from judgmentllm.persistence.authority import directory_uses_authority
+            from judgmentllm.persistence.authority import (
+                ManagedCatalog,
+                directory_uses_authority,
+            )
+            from judgmentllm.persistence.hashing import bytes_digest
 
-            spec = load_run_spec(config)
+            controls = {
+                "job": job_values,
+                "remote": enable_remote,
+                "expanded": gemini_expanded_result_file,
+                "stream": gemini_stream_result_file,
+                "retry": automatic_retry,
+            }
+            origin = config.resolve()
+            try:
+                selection_bytes = origin.read_bytes()
+            except OSError as exc:
+                raise ConfigurationError(
+                    "The selected configuration is unreadable."
+                ) from exc
+
+            def validate_fresh(source: Path, catalog: Path, identifier: str) -> None:
+                ManagedCatalog(catalog).bootstrap()
+                prepare_at(source, catalog, identifier, report_progress=False)
+
+            digest = bytes_digest(selection_bytes)
+            if (
+                project_slot is not None
+                or project_selection is not None
+                or project_pairs_sha256 is not None
+            ):
+                if (
+                    project_slot is None
+                    or project_selection is None
+                    or store is None
+                    or run is None
+                    or _mock_supplied(ctx)
+                    or (project_slot == "pairwise")
+                    != (project_pairs_sha256 is not None)
+                ):
+                    raise LifecycleError(
+                        "validation",
+                        "Project Batch reservation requires a store, run and fresh selection.",
+                    )
+                return project_runs.reserve_validated_batch(
+                    store,
+                    project_slot,
+                    project_selection,
+                    run,
+                    config,
+                    controls,
+                    digest,
+                    origin,
+                    validate_fresh,
+                    project_pairs_sha256,
+                )
+
+            def selection_document(path: Path) -> object:
+                if path == origin:
+                    return parse_document(selection_bytes.decode("utf-8"), origin)
+                return read_document(path)
+
+            spec = _load_run_spec(origin, document_reader=selection_document)
             project = store if store is not None else discover_store(None, spec)
             if (
                 not _mock_supplied(ctx)
@@ -851,20 +939,27 @@ def register_commands(app: typer.Typer) -> None:
                     project,
                     run,
                     config,
-                    {
-                        "job": job_values,
-                        "remote": enable_remote,
-                        "expanded": gemini_expanded_result_file,
-                        "stream": gemini_stream_result_file,
-                        "retry": automatic_retry,
-                    },
+                    controls,
                     build=build,
                     reopen=lambda catalog, identifier: get_batch_status(
                         identifier, store=catalog
                     ),
+                    expected_config_origin=origin,
+                    expected_config_sha256=digest,
+                    validate_fresh=validate_fresh,
                 )
-            with project_runs.ordinary_preparation_store(project, run) as selected:
-                return prepare_at(config, selected, run)
+            with project_runs.ordinary_preparation_store(
+                project, run, batch=True
+            ) as selected:
+                with project_runs.verified_client_batch(
+                    selected,
+                    run,
+                    config,
+                    controls,
+                    digest,
+                    origin,
+                ) as before_seal:
+                    return prepare_at(config, selected, run, before_seal=before_seal)
 
         perform(operation)
 

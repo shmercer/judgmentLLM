@@ -12,7 +12,7 @@ import stat
 import sys
 import uuid
 from collections import Counter
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Literal, NamedTuple, TypeVar, cast
@@ -28,20 +28,25 @@ from judgmentllm.persistence._authority_io import (
     qualify_volume,
     verified_descriptor,
 )
-from judgmentllm.persistence.models import PersistenceError
+from judgmentllm.persistence.models import OwnershipError, PersistenceError
 from judgmentllm.persistence.namespace import (
     ORDINARY_PROJECT_CLAIM,
     STANDALONE_MANAGED_CLAIM,
+    rename_directory_exclusive,
     sync_directory_path,
 )
 
 PROJECT_PROTOCOL = "private-project-storage-v1"
+BATCH_ADMISSION_PROTOCOL = "managed-batch-admission-v1"
 ORDINARY_PROJECT_CLAIM_PROTOCOL = "ordinary-project-claim-v1"
 PROJECT_MARKER = ".judgmentllm-project-v1"
 _PROJECT_MARKER_PREFIX = ".judgmentllm-project-"
 _LEGACY_MARKER = "authority-v1.json"
 _LEGACY_DATABASE = "registry.sqlite3"
 _RECORD_LIMIT = 32_768
+_BATCH_SCRATCH_PREFIX = ".batch-validation-v1-"
+_UUID_VERSION_INDEX = 12
+_BATCH_ORIGINAL_UUID_VERSION = "8"
 _T = TypeVar("_T", bound=StrictModel)
 
 
@@ -98,9 +103,48 @@ class Reservation(StrictModel):
     renewed_from: str | None = None
 
 
+def requires_batch_admission(identifier: str) -> bool:
+    # Original IDs are opaque 32-digit UUIDs. Historical originals used v4.
+    # A v8 ID keeps the admission requirement in the durable V1 binding even
+    # if the staged files or a receipt are gone, without changing its schema.
+    return (
+        len(identifier) == 32
+        and identifier[_UUID_VERSION_INDEX] == _BATCH_ORIGINAL_UUID_VERSION
+    )
+
+
+def _new_original(*, admitted_batch: bool) -> str:
+    identifier = uuid.uuid4().hex
+    if not admitted_batch:
+        return identifier
+    return (
+        identifier[:_UUID_VERSION_INDEX]
+        + _BATCH_ORIGINAL_UUID_VERSION
+        + identifier[_UUID_VERSION_INDEX + 1 :]
+    )
+
+
 class _Observation(NamedTuple):
     key: tuple[int, int]
     birth: tuple[int, int] | None
+
+
+class PreparationSelection(NamedTuple):
+    """The selected directory and original before a read-only preparation."""
+
+    project: Path
+    slot: str
+    profile: str | None
+    observation: _Observation | None
+    parent: _Observation | None
+    original: str | None
+
+    def token(self) -> str:
+        return hashlib.sha256(
+            json.dumps([str(self.project), *self[1:]], ensure_ascii=True).encode(
+                "ascii"
+            )
+        ).hexdigest()
 
 
 class _Allocation(StrictModel):
@@ -116,6 +160,17 @@ class _Allocation(StrictModel):
 class _AllocationRecord(StrictModel):
     allocation: _Allocation
     digest: str
+
+
+class _BatchFolderPublication(StrictModel):
+    source: str
+    parent: _Observation
+    child: _Observation
+
+
+class _BatchDestination(StrictModel):
+    parent: _Observation
+    project: _Observation | None
 
 
 class Locator(StrictModel):
@@ -155,6 +210,13 @@ def unavailable() -> ProjectStorageError:
         "project_authority_unavailable",
         "The saved private run storage is unavailable. Reopen the original when its storage is available.",
         retryable=True,
+    )
+
+
+def batch_preparation_conflict() -> ProjectStorageError:
+    return ProjectStorageError(
+        "project_preparation_conflict",
+        "This original requires its saved Batch preparation. Inspect it or resume through its original project.",
     )
 
 
@@ -232,6 +294,45 @@ def _lock_descriptor(lock: Path) -> Generator[int]:
     else:
         with verified_descriptor(lock) as descriptor:
             yield descriptor
+
+
+def reap_batch_validation_scratch() -> None:
+    """Recover compiler scratch whose originating process is no longer active."""
+    base = namespace.default_base()
+    for candidate in base.glob(_BATCH_SCRATCH_PREFIX + "*"):
+        try:
+            namespace.verify_private_path(candidate, candidate)
+            if not (candidate / "active").is_file():
+                continue
+            with (
+                _lock_descriptor(candidate / "lease") as fd,
+                catalog_lock(fd),
+                namespace.directory(candidate, writable=True) as directory,
+            ):
+                _write(directory, "discarded", b"", replace=True)
+            shutil.rmtree(candidate)
+        except (FileNotFoundError, OwnershipError):
+            continue
+
+
+@contextmanager
+def batch_validation_scratch() -> Generator[Path]:
+    base = namespace.default_base()
+    root = base / (_BATCH_SCRATCH_PREFIX + uuid.uuid4().hex)
+    namespace.create_private_boundary(root)
+    try:
+        lock = _create_lock(root, "lease")
+        with _lock_descriptor(lock) as fd, catalog_lock(fd):
+            with namespace.directory(root, writable=True) as private:
+                _write(private, "active", b"")
+            scratch = root / "private"
+            namespace.create_private_boundary(scratch)
+            yield scratch
+    finally:
+        try:
+            shutil.rmtree(root)
+        except FileNotFoundError:
+            pass
 
 
 @contextmanager
@@ -447,6 +548,20 @@ def _save_binding(path: Path, value: Binding, *, replace: bool = True) -> None:
         _write(directory, "binding.json", _bytes(value), replace=replace)
 
 
+def _batch_pending(path: Path, value: Binding) -> Path:
+    return path.parent.parent / f".batch-stage-{path.name}-{value.identifier}"
+
+
+def _pending_preparation(path: Path, value: Binding) -> Path:
+    batch = _batch_pending(path, value)
+    if os.path.lexists(batch):
+        return batch
+    identity = hashlib.sha256(
+        os.fsencode(path.name + ":" + value.identifier)
+    ).hexdigest()[:32]
+    return path.parent.parent / (".reservation-" + identity)
+
+
 def _insert_binding(path: Path, value: Binding) -> None:
     record = _read_reservation(path)
     if record is None:
@@ -454,9 +569,30 @@ def _insert_binding(path: Path, value: Binding) -> None:
         _save_reservation(path, record)
     if record.materialized or record.initial != value:
         raise unavailable()
-    pending = path.parent.parent / (".reservation-" + uuid.uuid4().hex)
-    pending.mkdir(mode=0o700)
-    _save_binding(pending, value, replace=False)
+    pending = _pending_preparation(path, value)
+    if value.original_slot is None and requires_batch_admission(value.identifier):
+        if pending != _batch_pending(path, value) or not os.path.lexists(pending):
+            raise unavailable()
+    if os.path.lexists(pending):
+        namespace.verify_private_path(pending, _anchor())
+        if not any(
+            (pending / relative / "commitment").is_file()
+            for relative in ("workspace/sources", "batch-admission")
+        ):
+            raise unavailable()
+        with namespace.directory(pending) as directory:
+            try:
+                staged = _read(directory, "binding.json", Binding)
+            except FileNotFoundError:
+                staged = None
+        if staged is None:
+            _save_binding(pending, value, replace=False)
+        elif staged != value:
+            raise unavailable()
+    else:
+        pending = path.parent.parent / (".reservation-" + uuid.uuid4().hex)
+        pending.mkdir(mode=0o700)
+        _save_binding(pending, value, replace=False)
     pending.rename(path)
     sync_directory_path(path.parent)
     sync_directory_path(path.parent.parent)
@@ -523,7 +659,12 @@ def _check_marker_version(directory: int) -> None:
 
 
 def _binding_for(
-    active: tuple[Path, Profile], project: Path, slot: str, *, repair: bool = False
+    active: tuple[Path, Profile],
+    project: Path,
+    slot: str,
+    *,
+    repair: bool = False,
+    allow_pending: bool = False,
 ) -> tuple[Path, Binding] | None:
     slots, profile = active
     path = slots / _slot_name(project, slot)
@@ -532,14 +673,16 @@ def _binding_for(
         if record is None:
             return None
         if (
-            not repair
+            not (repair or allow_pending)
             or record.materialized
             or record.initial.profile != profile.generation
             or record.initial.slot != slot
             or not _same_path(Path(record.initial.project), project)
         ):
             raise unavailable()
-        return path, _complete_reservation(active, path, record)
+        return path, (
+            _complete_reservation(active, path, record) if repair else record.initial
+        )
     if profile.roster_identity is not None and record is None:
         raise unavailable()
     try:
@@ -905,6 +1048,53 @@ def _check_reference_claim(
         raise conflicting()
 
 
+def preparation_selection(project: Path, slot: str) -> PreparationSelection:
+    """Distinguish a fresh slot from an existing original without repairing it."""
+    if private_path(project.resolve()):
+        raise conflicting()
+    with _profile(create=False) as active:
+        project = _names(active, project, slot) if active else project.resolve()
+        found = (
+            _binding_for(active, project, slot, allow_pending=True) if active else None
+        )
+        seen = _observation(project)
+        if found is None:
+            marker = _marker_present(project)
+            if active is None and marker:
+                raise unavailable()
+            if active is not None:
+                _reject_moved_slot(active, project, slot, seen)
+            if legacy_location(project) or (
+                marker and (active is None or not _registered_project(active, project))
+            ):
+                raise conflicting()
+        return PreparationSelection(
+            project,
+            slot,
+            active[1].generation if active is not None else None,
+            seen,
+            _observation(project.parent) if found is None else None,
+            found[1].identifier if found is not None else None,
+        )
+
+
+def _changed_preparation_destination() -> ProjectStorageError:
+    return ProjectStorageError(
+        "project_preparation_conflict",
+        "The selected project or run slot changed during preparation. Check the saved run list before trying again.",
+    )
+
+
+def _same_preparation_destination(
+    project: Path, selection: PreparationSelection
+) -> bool:
+    return (
+        _same_path(project, selection.project)
+        and _observation(project) == selection.observation
+        and _observation(project.parent) == selection.parent
+    )
+
+
 def reserve(
     project: Path,
     slot: str,
@@ -912,7 +1102,14 @@ def reserve(
     reference: Path | None = None,
     owner: Literal["cli", "rubric", "pairwise"] = "cli",
     existing_only: bool = False,
+    selection: PreparationSelection | None = None,
+    stage_fresh: Callable[[Path], None] | None = None,
+    allow_batch_original: bool = True,
 ) -> ProjectLocation:
+    if stage_fresh is not None and (
+        selection is None or selection.original is not None or existing_only
+    ):
+        raise ValueError("Fresh source staging requires a verified fresh selection.")
     if (
         private_path(project.resolve())
         or reference is not None
@@ -931,6 +1128,29 @@ def reserve(
         )
         supplied = project
         project = _names(active, supplied, slot)
+        if not allow_batch_original:
+            saved = _binding_for(active, project, slot, allow_pending=True)
+            if saved is not None and requires_batch_admission(saved[1].identifier):
+                raise batch_preparation_conflict()
+        if selection is not None:
+            observed = _binding_for(active, project, slot, allow_pending=True)
+            if (
+                slot != selection.slot
+                or not _same_path(project, selection.project)
+                or (
+                    selection.profile is not None
+                    and selection.profile != active[1].generation
+                )
+                or (
+                    selection.original
+                    != (observed[1].identifier if observed is not None else None)
+                )
+                or (
+                    observed is None
+                    and not _same_preparation_destination(project, selection)
+                )
+            ):
+                raise _changed_preparation_destination()
         found = _binding_for(active, project, slot, repair=not existing_only)
         if found is not None:
             path, binding = found
@@ -980,11 +1200,52 @@ def reserve(
                 owner=owner,
                 reference=None if sidecar is None else str(sidecar),
                 profile=profile.generation,
-                identifier=uuid.uuid4().hex,
+                identifier=_new_original(admitted_batch=stage_fresh is not None),
                 directory=identity,
                 creating_directory=identity is None,
             )
-            _record_allocation(binding, seen)
+            if stage_fresh is not None:
+                # Preserve the validated sources before making the original
+                # visible in the roster. Recovery materializes this same bundle.
+                assert selection is not None
+                # Under the profile lock, an absent roster entry proves these
+                # names have not been committed. Leave legacy staging alone.
+                for orphan in path.parent.parent.glob(f".batch-stage-{path.name}-*"):
+                    suffix = orphan.name.rsplit("-", 1)[-1]
+                    if len(suffix) != 32 or any(
+                        c not in "0123456789abcdef" for c in suffix
+                    ):
+                        continue
+                    namespace.verify_private_path(orphan, _anchor())
+                    shutil.rmtree(orphan)
+                    sync_directory_path(orphan.parent)
+                pending = _batch_pending(path, binding)
+                pending.mkdir(mode=0o700)
+                try:
+                    stage_fresh(pending)
+                    if not _same_preparation_destination(
+                        _names(active, supplied, slot), selection
+                    ):
+                        raise _changed_preparation_destination()
+                    if selection.parent is None:
+                        raise _changed_preparation_destination()
+                    with namespace.directory(pending, writable=True) as directory:
+                        _write(
+                            directory,
+                            "batch-destination.json",
+                            _bytes(
+                                _BatchDestination(parent=selection.parent, project=seen)
+                            ),
+                        )
+                except BaseException:
+                    # This directory belongs to the current preparation and is
+                    # unreachable from the roster until the reservation lands.
+                    namespace.verify_private_path(pending, _anchor())
+                    shutil.rmtree(pending)
+                    sync_directory_path(pending.parent)
+                    raise
+            else:
+                _record_allocation(binding, seen)
             reservation = Reservation(initial=binding)
             _save_reservation(path, reservation)
             binding = _complete_reservation(active, path, reservation)
@@ -1065,7 +1326,9 @@ def lookup(
 
 
 @contextmanager
-def _project_directory(project: Path, *, create: bool = False) -> Generator[int]:
+def _project_directory(
+    project: Path, *, create: bool = False, require_new: bool = False
+) -> Generator[int]:
     with namespace.directory(project.parent) as parent:
         _verify_destination(project.parent, parent)
         with ExitStack() as stack:
@@ -1076,6 +1339,8 @@ def _project_directory(project: Path, *, create: bool = False) -> Generator[int]
             except FileNotFoundError:
                 pass
             else:
+                if require_new:
+                    raise _changed_preparation_destination()
                 if create:
                     with namespace.directory(
                         project.parent, writable=True
@@ -1096,7 +1361,9 @@ def _project_directory(project: Path, *, create: bool = False) -> Generator[int]
                 writable_parent
             ):
                 raise conflicting()
-            namespace.make_directory(writable_parent, project.name)
+            created = namespace.make_directory(writable_parent, project.name)
+            if require_new and not created:
+                raise _changed_preparation_destination()
             namespace.barrier(writable_parent)
             with namespace.child_directory(
                 writable_parent, project.name, writable=True
@@ -1161,18 +1428,58 @@ def _complete_reservation(
 ) -> Binding:
     binding = _logged_view(reservation.initial, reservation)
     project = Path(binding.project)
+    create = binding.creating_directory and binding.directory is None
     try:
-        with _project_directory(
-            project, create=binding.creating_directory and binding.directory is None
-        ) as directory:
+        pending = _batch_pending(path, binding)
+        checked_batch = None
+        if os.path.lexists(pending):
+            namespace.verify_private_path(pending, _anchor())
+            with namespace.directory(pending) as directory:
+                checked_batch = _read(
+                    directory, "batch-destination.json", _BatchDestination
+                )
+        elif binding.original_slot is None and requires_batch_admission(
+            binding.identifier
+        ):
+            raise unavailable()
+        published = (
+            _publish_batch_folder(project, pending, checked_batch.parent)
+            if create and checked_batch is not None
+            else None
+        )
+        destination = (
+            _checked_published_folder(project, published)
+            if published is not None
+            else _project_directory(
+                project,
+                create=create,
+                require_new=create
+                and os.path.lexists(_pending_preparation(path, binding)),
+            )
+        )
+        with destination as directory:
             seen = _observe(directory)
+            if checked_batch is not None:
+                expected = checked_batch.project or published
+                if expected is None:
+                    with namespace.directory(pending) as private:
+                        expected = _read(
+                            private, "project-folder.json", _BatchFolderPublication
+                        ).child
+                if (
+                    seen != expected
+                    or _observation(project.parent) != checked_batch.parent
+                ):
+                    raise _changed_preparation_destination()
+                if reservation.initial.directory is not None:
+                    _record_allocation(binding, seen)
             if binding.directory is not None:
                 _verify_allocation(binding, seen)
             else:
                 try:
                     _reject_moved_slot(active, project, binding.slot, seen)
                 except ProjectStorageError as error:
-                    if error.project_code == "project_moved":
+                    if error.project_code == "project_moved" and checked_batch is None:
                         # No directory identity or public guard has been committed
                         # for this intent. The observed child belongs to another.
                         _discard_unmaterialized_reservation(path, reservation)
@@ -1189,12 +1496,17 @@ def _complete_reservation(
                 _guard(directory)
             except (OSError, ProjectStorageError):
                 entries = set(namespace.names(directory))
-                if not any(
-                    name.startswith(_PROJECT_MARKER_PREFIX) for name in entries
-                ) and _direct_destination_claim(directory) in {
-                    b"",
-                    STANDALONE_MANAGED_CLAIM,
-                }:
+                if (
+                    checked_batch is None
+                    and not any(
+                        name.startswith(_PROJECT_MARKER_PREFIX) for name in entries
+                    )
+                    and _direct_destination_claim(directory)
+                    in {
+                        b"",
+                        STANDALONE_MANAGED_CLAIM,
+                    }
+                ):
                     _discard_unmaterialized_reservation(path, reservation)
                     raise conflicting() from None
                 raise
@@ -1202,6 +1514,62 @@ def _complete_reservation(
         raise _publication_error(exc) from exc
     _insert_binding(path, binding)
     return binding
+
+
+@contextmanager
+def _checked_published_folder(project: Path, expected: _Observation) -> Generator[int]:
+    with _project_directory(project) as directory:
+        if _observe(directory) != expected:
+            raise _changed_preparation_destination()
+        yield directory
+
+
+def _publish_batch_folder(
+    project: Path, pending: Path, expected_parent: _Observation
+) -> _Observation:
+    """Publish only the directory whose identity was saved before visibility."""
+    namespace.verify_private_path(pending, _anchor())
+    with (
+        namespace.directory(pending, writable=True) as private,
+        namespace.directory(project.parent, writable=True) as parent,
+    ):
+        _verify_destination(project.parent, parent)
+        if _observe(parent) != expected_parent:
+            raise _changed_preparation_destination()
+        try:
+            receipt = _read(private, "project-folder.json", _BatchFolderPublication)
+        except FileNotFoundError:
+            if _observation(project) is not None:
+                raise _changed_preparation_destination() from None
+            source = ".judgmentllm-stage-" + uuid.uuid4().hex
+            if not namespace.make_directory(parent, source):
+                raise _changed_preparation_destination() from None
+            with namespace.child_directory(parent, source, writable=True) as child:
+                receipt = _BatchFolderPublication(
+                    source=source, parent=_observe(parent), child=_observe(child)
+                )
+            namespace.barrier(parent)
+            _write(private, "project-folder.json", _bytes(receipt))
+        if _observe(parent) != receipt.parent:
+            raise _changed_preparation_destination()
+        seen = _observation(project)
+        if seen is None:
+            with namespace.child_directory(parent, receipt.source) as child:
+                if _observe(child) != receipt.child:
+                    raise _changed_preparation_destination()
+                try:
+                    if sys.platform == "win32":
+                        windows.rename_directory_exclusive(
+                            parent, receipt.source, project.name
+                        )
+                    else:
+                        rename_directory_exclusive(parent, receipt.source, project.name)
+                except FileExistsError as exc:
+                    raise _changed_preparation_destination() from exc
+        elif seen != receipt.child:
+            raise _changed_preparation_destination()
+        namespace.barrier(parent)
+        return receipt.child
 
 
 def _bind_directory(
