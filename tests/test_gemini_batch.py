@@ -4058,8 +4058,8 @@ def test_gemini_rechecks_shard_input_before_registering_upload_intent(
     root, service = batch
     original_verify = PreparedRun.verify_transport_index
 
-    def verify(prepared: PreparedRun) -> None:
-        original_verify(prepared)
+    def verify(prepared: PreparedRun, *, active_gemini: bool = False) -> None:
+        original_verify(prepared, active_gemini=active_gemini)
         with Repository(root) as repository, repository.transaction():
             (shard_id, encoded) = repository.connection.execute(
                 "SELECT shard_id,record_json FROM batch_preparations WHERE run_id=?",
