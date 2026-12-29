@@ -23,6 +23,7 @@ from judgmentllm.cli import app
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import prepare_batch
 from judgmentllm.persistence import project_namespace
+from judgmentllm.persistence._authority_io import AuthorityVolumeError, qualify_volume
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.project_storage import PROJECT_MARKER
 
@@ -62,6 +63,44 @@ def live_config(root: Path, *, pairwise: bool = False) -> Path:
     config = root / "live.json"
     config.write_text(spec.model_dump_json(), encoding="utf-8")
     return config
+
+
+def test_batch_validation_uses_existing_qualified_profile_volume(
+    private_directory: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.persistence import authority
+
+    anchor = private_directory / ".judgmentllm-projects"
+    other = project.with_name("existing")
+    original = runs("project-reserve", "--store", other, "--run", "neighbor")
+
+    def qualify(path: Path) -> None:
+        if not path.is_relative_to(anchor):
+            raise AuthorityVolumeError("The account home is on another filesystem.")
+        qualify_volume(path)
+
+    monkeypatch.setattr(project_storage, "qualify_volume", qualify)
+    monkeypatch.setattr(authority, "qualify_volume", qualify)
+    config = private_directory / "batch.json"
+    valid = study_config("gpt-6-luna")
+    selected = ("--store", project, "--run", "candidate", "--config", config)
+    config.write_text(json.dumps(valid | {"allow_ties": True}), encoding="utf-8")
+    before = snapshot(private_directory)
+    control("batch", "prepare", *selected, error="validation")
+    assert snapshot(private_directory) == before
+
+    config.write_text(json.dumps(valid), encoding="utf-8")
+    prepared = control("batch", "prepare", *selected)["data"]
+    reopened = control("batch", "status", "--store", project, "--run", "candidate")
+    assert (
+        prepared["source_manifest_sha256"] == reopened["data"]["source_manifest_sha256"]
+    )
+    assert (
+        runs("project-list", "--store", other)["runs"][0]["original"]
+        == original["original"]
+    )
+    assert not list(private_directory.glob(".batch-validation-v1-*"))
+    assert not list((anchor / "storage").glob(".batch-validation-v1-*"))
 
 
 @pytest.mark.parametrize("existing_project", [False, True])

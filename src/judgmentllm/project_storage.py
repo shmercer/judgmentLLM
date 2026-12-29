@@ -24,6 +24,7 @@ from judgmentllm.models import StrictModel
 from judgmentllm.persistence import _windows_project_namespace as windows
 from judgmentllm.persistence import project_namespace as namespace
 from judgmentllm.persistence._authority_io import (
+    AuthorityVolumeError,
     catalog_lock,
     qualify_volume,
     verified_descriptor,
@@ -296,9 +297,17 @@ def _lock_descriptor(lock: Path) -> Generator[int]:
             yield descriptor
 
 
-def reap_batch_validation_scratch() -> None:
-    """Recover compiler scratch whose originating process is no longer active."""
-    base = namespace.default_base()
+def _batch_validation_base() -> Path:
+    # The private catalog needs a qualified volume. A provisioned profile may
+    # reside on a different filesystem from the account home.
+    with _profile(create=False) as active:
+        if active is not None:
+            slots, _ = active
+            return slots.parent
+    return namespace.default_base()
+
+
+def _reap_batch_validation_scratch(base: Path) -> None:
     for candidate in base.glob(_BATCH_SCRATCH_PREFIX + "*"):
         try:
             namespace.verify_private_path(candidate, candidate)
@@ -315,9 +324,23 @@ def reap_batch_validation_scratch() -> None:
             continue
 
 
+def reap_batch_validation_scratch() -> None:
+    """Recover compiler scratch whose originating process is no longer active."""
+    base = _batch_validation_base()
+    _reap_batch_validation_scratch(base)
+    home = namespace.default_base()
+    if home != base:
+        # A process could have staged there before the profile was provisioned.
+        _reap_batch_validation_scratch(home)
+
+
 @contextmanager
 def batch_validation_scratch() -> Generator[Path]:
-    base = namespace.default_base()
+    base = _batch_validation_base()
+    try:
+        qualify_volume(base)
+    except AuthorityVolumeError as exc:
+        raise ProjectStorageError("project_publication_unsupported", str(exc)) from exc
     root = base / (_BATCH_SCRATCH_PREFIX + uuid.uuid4().hex)
     namespace.create_private_boundary(root)
     try:
