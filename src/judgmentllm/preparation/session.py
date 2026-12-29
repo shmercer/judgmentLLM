@@ -1072,11 +1072,13 @@ class PreparedRun:
             raise PreparationError("Saved transport content is unavailable.")
         return self.retained_content.read(artifact, max_bytes=size)
 
-    def verify_transport_index(self) -> None:
+    def verify_transport_index(self, *, active_gemini: bool = False) -> None:
         """Verify the complete initial index once, never select a replacement."""
         from judgmentllm.preparation.batch import verify_batches
 
-        verify_batches(self, artifacts=self._inspection_artifacts)
+        verify_batches(
+            self, artifacts=self._inspection_artifacts, active_gemini=active_gemini
+        )
         if (
             isinstance(
                 self.manifest,

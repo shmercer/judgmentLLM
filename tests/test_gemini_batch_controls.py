@@ -475,7 +475,7 @@ def test_reverse_exemplar_keys_keep_public_v16_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: str
 ) -> None:
     from judgmentllm import native_prompts
-    from judgmentllm.prompts import _exemplar_text
+    from judgmentllm.prompts import _exemplar_text  # pyright: ignore[reportPrivateUsage]
 
     def unexpected(*args: object, **kwargs: object) -> None:
         pytest.fail("legacy Batch reached keyring or SDK admission")
@@ -542,9 +542,17 @@ def test_reverse_exemplar_keys_keep_public_v16_fail_closed(
         ],
         ["submit", "--gemini-keyring-seal", seal],
     ):
-        result, _ = control(["batch", *action, *selection], 2)
-        assert result["error"]["category"] == "unsupported_capability"
-        assert "offline only" in result["error"]["message"]
+        if order == "together":
+            result, _ = control(["batch", *action, *selection], 1)
+            assert result["error"]["category"] == "execution"
+            assert (
+                result["error"]["message"]
+                == "durable run integrity or storage operation failed"
+            )
+        else:
+            result, _ = control(["batch", *action, *selection], 2)
+            assert result["error"]["category"] == "unsupported_capability"
+            assert "offline only" in result["error"]["message"]
     manifest_path = prepared.artifacts["manifest"]
     assert manifest_path is not None
     run = Path(manifest_path).parent

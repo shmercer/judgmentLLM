@@ -71,6 +71,7 @@ from judgmentllm.preparation.session import _render_request, _request_dependency
 from judgmentllm.production_prompts import RenderedProductionPromptV1
 from judgmentllm.prompts import (
     RenderedAssessmentPrompt,
+    _exemplar_text,  # pyright: ignore[reportPrivateUsage]
     _ProtectedSpan,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.providers.batch_protocol import BatchPreparedRequest, BatchUpload
@@ -890,7 +891,11 @@ def _retained_member_exemplars(
 
 
 def reconstruct_gemini_member(
-    prepared: PreparedRun, member: BatchMemberV1, request: PlannedRequest
+    prepared: PreparedRun,
+    member: BatchMemberV1,
+    request: PlannedRequest,
+    *,
+    active_legacy_gemini: bool = False,
 ) -> GeminiCompiledMember:
     with capture_exemplar_spans(
         enabled=prepared.manifest.capture == "full" and bool(prepared.spec.exemplars)
@@ -900,9 +905,15 @@ def reconstruct_gemini_member(
         member.row_bytes,
         member.row_sha256,
     ) and spans:
-        with use_retained_exemplar_blocks(
-            _retained_member_exemplars(prepared, member, spans)
+        blocks = _retained_member_exemplars(prepared, member, spans)
+        # A historical V16 member that could not pass its original active
+        # reader remains ineligible for keyring approval or remote activity.
+        if active_legacy_gemini and any(
+            blocks.get(example.exemplar_id) != _exemplar_text(example)
+            for example in prepared.spec.exemplars
         ):
+            raise IntegrityError("Gemini Batch row differs from the source plan")
+        with use_retained_exemplar_blocks(blocks):
             compiled = _compile_gemini_member(prepared, member, request)
     if (len(compiled.row), bytes_digest(compiled.row)) != (
         member.row_bytes,
@@ -1234,7 +1245,10 @@ def iter_verified_batch_shards(
 
 
 def verify_batches(
-    prepared: PreparedRun, *, artifacts: ArtifactStore | None = None
+    prepared: PreparedRun,
+    *,
+    artifacts: ArtifactStore | None = None,
+    active_gemini: bool = False,
 ) -> None:
     manifest = prepared.manifest
     if not isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15):
@@ -1408,7 +1422,11 @@ def verify_batches(
                         "Gemini Batch attempt identity differs from the source plan"
                     )
                 compiled = reconstruct_gemini_member(
-                    prepared, member, dependency.request
+                    prepared,
+                    member,
+                    dependency.request,
+                    active_legacy_gemini=active_gemini
+                    and type(manifest) is ExecutableRunManifestV16,
                 )
                 size = len(compiled.row)
                 if size > limits.max_input_bytes:
