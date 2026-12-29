@@ -18,6 +18,7 @@ from judgmentllm import (
     BatchProgressEventV1,
     get_batch_status,
     prepare_batch,
+    project_storage,
     submit_batch,
 )
 from judgmentllm.cli import app
@@ -172,8 +173,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 @pytest.mark.parametrize("unsupported", [False, True])
 def test_prepare_progress_preserves_errors_and_option_scope(
-    tmp_path: Path, unsupported: bool
+    tmp_path: Path, unsupported: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Exercise standalone Batch progress without inheriting the worker's
+    # account profile or its mounted project storage.
+    monkeypatch.setattr(project_storage, "_anchor", lambda: tmp_path / "unused-profile")
     spec = batch_spec(tmp_path)
     if unsupported:
         spec = spec.model_copy(update={"provider": "private-unsupported-route"})
@@ -194,8 +198,12 @@ def test_prepare_progress_preserves_errors_and_option_scope(
     if store.exists():
         shutil.rmtree(store)
     opted = runner.invoke(app, [*command, "--json", "--progress-jsonl"])
-    assert plain.exit_code == opted.exit_code == (2 if unsupported else 1)
+    assert plain.exit_code == opted.exit_code == 2
     assert plain.stdout == opted.stdout
+    if not unsupported:
+        error = ControlEnvelope.model_validate_json(opted.stdout).error
+        assert error is not None and error.category == "validation"
+        assert error.message == "An authored response or pair input is invalid or unreadable."
     frames = opted.stderr.splitlines(keepends=True)
     assert frames[-1] == plain.stderr
     assert "private-" not in "".join(frames)

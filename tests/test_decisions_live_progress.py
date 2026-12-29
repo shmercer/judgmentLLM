@@ -514,7 +514,11 @@ def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
         "generative-original-live-v1",
         "managed-generative-live-retry-v1",
         *(
-            ["private-project-storage-v1", "ordinary-project-claim-v1"]
+            [
+                "private-project-storage-v1",
+                "managed-batch-admission-v1",
+                "ordinary-project-claim-v1",
+            ]
             if project_storage.supported()
             else []
         ),
