@@ -897,24 +897,30 @@ def reconstruct_gemini_member(
     *,
     active_legacy_gemini: bool = False,
 ) -> GeminiCompiledMember:
-    with capture_exemplar_spans(
-        enabled=prepared.manifest.capture == "full" and bool(prepared.spec.exemplars)
-    ) as spans:
-        compiled = _compile_gemini_member(prepared, member, request)
-    if (len(compiled.row), bytes_digest(compiled.row)) != (
-        member.row_bytes,
-        member.row_sha256,
-    ) and spans:
-        blocks = _retained_member_exemplars(prepared, member, spans)
-        # A historical V16 member that could not pass its original active
-        # reader remains ineligible for keyring approval or remote activity.
-        if active_legacy_gemini and any(
-            blocks.get(example.exemplar_id) != _exemplar_text(example)
-            for example in prepared.spec.exemplars
+    # Keep the owned historical V16 reconstruction and its acceptance
+    # boundary identical. The protected-span recovery is for its reader.
+    if active_legacy_gemini:
+        with use_retained_exemplar_blocks(
+            {
+                example.exemplar_id: _exemplar_text(example)
+                for example in prepared.spec.exemplars
+            }
         ):
-            raise IntegrityError("Gemini Batch row differs from the source plan")
-        with use_retained_exemplar_blocks(blocks):
             compiled = _compile_gemini_member(prepared, member, request)
+    else:
+        with capture_exemplar_spans(
+            enabled=prepared.manifest.capture == "full"
+            and bool(prepared.spec.exemplars)
+        ) as spans:
+            compiled = _compile_gemini_member(prepared, member, request)
+        if (len(compiled.row), bytes_digest(compiled.row)) != (
+            member.row_bytes,
+            member.row_sha256,
+        ) and spans:
+            with use_retained_exemplar_blocks(
+                _retained_member_exemplars(prepared, member, spans)
+            ):
+                compiled = _compile_gemini_member(prepared, member, request)
     if (len(compiled.row), bytes_digest(compiled.row)) != (
         member.row_bytes,
         member.row_sha256,
