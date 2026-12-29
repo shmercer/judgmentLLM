@@ -34,7 +34,9 @@ from judgmentllm.lifecycle_models import (
     BatchProgressEventV1,
     DecisionsProgressEventV1,
     ErrorCategory,
+    ErrorReason,
     LiveProgressEventV1,
+    RunStatus,
     RunSummary,
 )
 from judgmentllm.models import StrictModel, VersionedModel
@@ -480,6 +482,24 @@ def _parts(
     run_id = cast(str | None, data.pop("run_id", None))
     state = cast(RunState | None, data.pop("run_status", None))
     artifacts = cast(dict[str, str | None], data.pop("artifacts", {}))
+    if (
+        isinstance(model, RunStatus)
+        and model.generative_run is not None
+        and state == "submitted"
+        and model.executor_active is False
+        and model.requests > 0
+        and model.untouched_original_requests == model.attempts == model.requests
+        and model.submission_certainty.unknown
+        == model.submission_certainty.accepted
+        == model.submission_certainty.not_started
+        == model.submission_certainty.not_submitted
+        == model.unresolved_submissions
+        == model.retry_operations
+        == model.results
+        == 0
+        and model.gemini_cache_usage is None
+    ):
+        data["local_preparation_state"] = "prepared_without_submissions"
     return run_id, state, artifacts, data
 
 
@@ -491,6 +511,7 @@ def fail(
     code: int | None = None,
     storage_failure: StorageWriteError | None = None,
     project_code: str | None = None,
+    reason: ErrorReason | None = None,
 ) -> None:
     invocation = _current()
     exit_code = code if code is not None else (2 if category in _USAGE else 1)
@@ -544,6 +565,31 @@ def fail(
             pass
     if project_code is not None:
         data["project_storage"] = {"code": project_code, "version": 1}
+    if reason == "saved_request_reconstruction_failed":
+        count = data.get("unresolved_submissions")
+        certainty = data.get("submission_certainty")
+        unknown = certainty.get("unknown") if isinstance(certainty, dict) else None
+        cache = data.get("gemini_cache_usage")
+        cache_uncertain = (
+            cache.get("unresolved_creates") if isinstance(cache, dict) else 0
+        )
+        uncertain = (
+            count > 0 or unknown > 0 or cache_uncertain > 0
+            if type(count) is int
+            and type(unknown) is int
+            and type(cache_uncertain) is int
+            else None
+        )
+        data["request_reconstruction"] = {
+            "version": 1,
+            "reason": reason,
+            "submission_boundary_reached": False,
+            "submission_uncertain": uncertain,
+            "original_held": True,
+            "next_action": "reopen_after_correction"
+            if uncertain is False
+            else "inspect_saved_submission_status",
+        }
     if storage_failure is not None:
         jobs: list[str] | None = None
         truncated = False
@@ -775,6 +821,7 @@ def perform(
             retryable=error.retryable,
             storage_failure=error.storage_failure,
             project_code=getattr(error, "project_code", None),
+            reason=error.reason,
         )
         return
     except StorageWriteError as error:

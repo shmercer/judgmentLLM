@@ -46,6 +46,7 @@ from judgmentllm.execution.managed_live_results import (
 )
 from judgmentllm.execution.session import ExecutionWork
 from judgmentllm.gemini_types import PreparedRequestV6
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.authority import ManagedCatalog, ReservedEvidence
 from judgmentllm.persistence.authority_execution import (
     ManagedExecutor,
@@ -75,6 +76,7 @@ from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
     _reopen_prepared_run,  # pyright: ignore[reportPrivateUsage]
 )
+from judgmentllm.preparation.freezing import SealedRequestReconstructionError
 from judgmentllm.preparation.native import retain_transport_content
 from judgmentllm.preparation.session import PreparedRun
 from judgmentllm.providers.anthropic import AnthropicAdapter, AnthropicRequestRejected
@@ -503,16 +505,25 @@ async def advance_managed_live_originals(
                 raise IntegrityError(
                     "Managed live run differs from its saved preparation."
                 )
-            prepared = opened.enter_context(
-                _reopen_prepared_run(
-                    repository,
-                    run_id,
-                    scope=None,
-                    capability_resolver=adapter.capabilities,
-                    owner_token=executor.owner.token,
-                    transport_context=adapter.transport_context,
+            try:
+                prepared = opened.enter_context(
+                    _reopen_prepared_run(
+                        repository,
+                        run_id,
+                        scope=None,
+                        capability_resolver=adapter.capabilities,
+                        owner_token=executor.owner.token,
+                        transport_context=adapter.transport_context,
+                    )
                 )
-            )
+            except SealedRequestReconstructionError:
+                raise LifecycleError(
+                    "execution",
+                    "The saved requests could not be reconstructed. Keep the original.",
+                    run_id=run_id,
+                    store=str(root),
+                    reason="saved_request_reconstruction_failed",
+                ) from None
             spec = prepared.spec
             if (
                 not isinstance(spec, RunSpecV3)

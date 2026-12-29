@@ -2193,6 +2193,7 @@ async def aresume_run(
                     if _bound_progress is not None:
                         _bound_progress.mode = reference.mode
                         _bound_progress.emit("executing")
+                    active_pending = False
                     if max_new_requests is None:
                         with status_repository(managed_root) as repository:
                             if not isinstance(repository, AuthorityRepository):
@@ -2209,14 +2210,29 @@ async def aresume_run(
                                 seal=seal,
                                 action="resume",
                             )
-                    await advance_managed_live_originals(
-                        managed_root,
-                        identifier,
-                        adapter,
-                        seal=seal,
-                        max_new_requests=max_new_requests,
-                        progress=_bound_progress,
-                    )
+                    try:
+                        await advance_managed_live_originals(
+                            managed_root,
+                            identifier,
+                            adapter,
+                            seal=seal,
+                            max_new_requests=max_new_requests,
+                            progress=_bound_progress,
+                        )
+                    except LifecycleError as error:
+                        if (
+                            not active_pending
+                            or error.reason != "saved_request_reconstruction_failed"
+                        ):
+                            raise
+                        # A separately authorized operation may already have
+                        # advanced in this same command.
+                        raise LifecycleError(
+                            "execution",
+                            "The saved requests could not be reconstructed. Check the saved submission status.",
+                            run_id=identifier,
+                            store=str(managed_root),
+                        ) from None
                     if automatic and max_new_requests is None:
                         await advance_managed_live_retry(
                             managed_root,

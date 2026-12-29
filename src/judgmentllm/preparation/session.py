@@ -17,6 +17,10 @@ from judgmentllm.config import (
     RunSpecification,
     RunSpecV3,
 )
+from judgmentllm.exemplar_rendering import (
+    retained_exemplar_blocks,
+    use_retained_exemplar_blocks,
+)
 from judgmentllm.io import _revalidate_record  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.output_commitments import SchemaSelectionV2, validate_schema_selection
@@ -32,6 +36,7 @@ from judgmentllm.persistence.hashing import (
 from judgmentllm.persistence.models import (
     SHA256,
     ExecutionModel,
+    IntegrityError,
     NotFoundError,
 )
 from judgmentllm.persistence.receipt_store import RetainedContentReader
@@ -48,6 +53,7 @@ from judgmentllm.planning import (
 )
 from judgmentllm.preparation.freezing import (
     PreparationError,
+    SealedRequestReconstructionError,
     require_signature,
 )
 from judgmentllm.preparation.historical_wire import HistoricalWire, foreign_original
@@ -657,7 +663,7 @@ class PreparedRun:
             from judgmentllm.transport import (
                 physical_identity,
             )
-            from judgmentllm.transport_dispatch import prepare_request, render_request
+            from judgmentllm.transport_dispatch import render_request
 
             if self.transport_context is None or not isinstance(spec, RunSpecV3):
                 raise PreparationError(
@@ -671,18 +677,28 @@ class PreparedRun:
                 raise PreparationError(
                     "native rendering requires exact physical membership"
                 )
-            wire = prepare_request(
-                spec,
+            wire = self.prepare_transport_attempt(
                 dependency,
                 physical_identity(
                     self.manifest.run_id, request.request_uid, attempt_id
                 ),
-                self.transport_context,
-                template=template,
-                lookup=self._get,
                 frozen=self._historical_transport_for_attempt(attempt_id),
             )
+            from judgmentllm.decisions.transport import PreparedDecisionsRequestV1
+
+            if isinstance(wire, PreparedDecisionsRequestV1):
+                raise PreparationError(
+                    "native render cannot acquire Decisions transport"
+                )
             rendered = render_request(spec, template, request, self._get, wire)
+            if rendered.text != wire.rendered_text:
+                blocks = retained_exemplar_blocks(spec.exemplars, wire.rendered_text)
+                with use_retained_exemplar_blocks(blocks):
+                    rendered = render_request(spec, template, request, self._get, wire)
+                if rendered.text != wire.rendered_text:
+                    raise SealedRequestReconstructionError(
+                        "Saved request rendering differs from its verified transport."
+                    )
         elif isinstance(self.manifest, ExecutableRunManifestV2):
             rendered = _render_request(
                 spec,
@@ -922,6 +938,7 @@ class PreparedRun:
         elif frozen is not None:
             raise PreparationError("frozen transport has no matching prepared attempt")
         first_id = stable_id("attempt", self.manifest.run_id, identity.request_uid, 1)
+        blocks: dict[str, str] = {}
         if identity.attempt_id != first_id:
             original_receipt = self._historical_transport_for_attempt(first_id)
             if frozen is not None and (
@@ -941,27 +958,68 @@ class PreparedRun:
             from judgmentllm.transport import physical_identity
 
             # A retry cannot inherit a damaged parent's schema/format artifacts.
-            self.prepare_transport_attempt(
+            verified_parent = self.prepare_transport_attempt(
                 original,
                 physical_identity(self.manifest.run_id, identity.request_uid, first_id),
                 frozen=original_receipt,
             )
+            if frozen is None and self.spec.exemplars:
+                blocks = retained_exemplar_blocks(
+                    self.spec.exemplars, verified_parent.rendered_text
+                )
         elif parent is not None:
             raise PreparationError("initial transport cannot inherit another attempt")
         elif existing is None:
             raise PreparationError(
                 "initial native transport must be prepared before sealing"
             )
-        wire = prepare_request(
-            self.spec,
-            dependency,
-            identity,
-            self.transport_context,
-            template=self.template,
-            lookup=self._get,
-            frozen=frozen,
-            parent=parent,
-        )
+        from judgmentllm.transport import TransportIntegrityError
+
+        spec, transport_context = self.spec, self.transport_context
+
+        def reconstruct():
+            return prepare_request(
+                spec,
+                dependency,
+                identity,
+                transport_context,
+                template=self.template,
+                lookup=self._get,
+                frozen=frozen,
+                parent=parent,
+            )
+
+        try:
+            with use_retained_exemplar_blocks(blocks):
+                wire = reconstruct()
+        except TransportIntegrityError as original_error:
+            if frozen is None:
+                raise
+            try:
+                if self.manifest.capture != "full" or not spec.exemplars:
+                    raise original_error
+                prompt = self._read_frozen_transport_content(
+                    frozen.prompt_sha256, frozen.prompt_bytes, "text/plain"
+                )
+                blocks = retained_exemplar_blocks(
+                    spec.exemplars, prompt.decode("utf-8")
+                )
+                if not blocks:
+                    raise original_error
+                with use_retained_exemplar_blocks(blocks):
+                    wire = reconstruct()
+                payload = self._read_frozen_transport_content(
+                    frozen.payload_sha256, frozen.payload_bytes, "application/json"
+                )
+                if (
+                    wire.content_artifacts()["prompt"] != prompt
+                    or wire.payload != payload
+                ):
+                    raise original_error
+            except (IntegrityError, NotFoundError, OSError, ValueError, KeyError):
+                raise SealedRequestReconstructionError(
+                    "Saved requests could not be reconstructed from their committed bytes."
+                ) from None
         if isinstance(self.manifest, ExecutableRunManifestV4) and (
             getattr(wire.output_commitment, "cache_policy_version", 1)
             != self.manifest.cache_policy_version
@@ -999,6 +1057,18 @@ class PreparedRun:
                 if not self.repository.managed_authority:
                     self.store.verify(artifact)
         return wire
+
+    def _read_frozen_transport_content(
+        self, sha256: str, size: int, media_type: str
+    ) -> bytes:
+        artifact = self.repository.get_registered_artifact(self.manifest.run_id, sha256)
+        if (
+            artifact.relative_path is None
+            or artifact.byte_length != size
+            or artifact.media_type != media_type
+        ):
+            raise PreparationError("Saved transport content is unavailable.")
+        return self.retained_content.read(artifact, max_bytes=size)
 
     def verify_transport_index(self) -> None:
         """Verify the complete initial index once, never select a replacement."""
