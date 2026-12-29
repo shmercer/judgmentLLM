@@ -15,25 +15,29 @@ fail() {
 producer=$(realpath -e "$1") || fail 'producer checkout path is unavailable'
 rubric=$(realpath -e "$2") || fail 'rubricLLM checkout path is unavailable'
 pairwise=$(realpath -e "$3") || fail 'pairwiseLLM checkout path is unavailable'
-test "$(git -C "$producer" rev-parse HEAD)" = 01e625eeaa30ece6253ba1ca91b625e91b7e5b87 ||
+test "$(git -C "$producer" rev-parse HEAD)" = 19201dadac58462db353c5db664f8cb07a782ac3 ||
   fail 'producer checkout does not match its exact commit'
-test "$(git -C "$rubric" rev-parse HEAD)" = 06ba4153ce7d8f765e54c4fe4b34cc2a889488cf ||
+test "$(git -C "$rubric" rev-parse HEAD)" = a638de50e64a317da245c0b3d77ae0d5d0f60ab1 ||
   fail 'rubricLLM checkout does not match its exact commit'
-test "$(git -C "$pairwise" rev-parse HEAD)" = 857ef80bf336fea03a4da1cb9a2ce398c452c9c4 ||
+test "$(git -C "$pairwise" rev-parse HEAD)" = c107c5853f45c94e6d7052c6e2cfb8925ede0729 ||
   fail 'pairwiseLLM checkout does not match its exact commit'
-test "$(git -C "$producer" show -s --format=%ct HEAD)" = 1798482503 ||
-  fail 'producer commit timestamp does not match the reviewed build epoch'
+test "$(git -C "$producer" show -s --format=%ct HEAD)" = 1798509594 ||
+  fail 'kit producer timestamp does not match the reviewed commit'
 cmp -s "$rubric/inst/backend-release.json" "$pairwise/inst/backend-release.json" ||
   fail 'the exact R backend release manifests differ or are unavailable'
 
 pin_role=managed_project_storage_candidate
-pin_fields='.[$role] | {commit, tree, version, uv_lock_sha256, wheel, wheel_sha256, package_payload_sha256}'
+pin_fields='.wheel_build_source_date_epochs as $epochs | .[$role] |
+  {commit, tree, version, uv_lock_sha256, wheel, wheel_sha256, package_payload_sha256,
+   wheel_epoch: $epochs[.commit]}'
 rubric_pin=$(jq -Se --arg role "$pin_role" "$pin_fields" "$rubric/inst/compatibility.json") ||
   fail 'could not read the rubricLLM producer pin'
 pairwise_pin=$(jq -Se --arg role "$pin_role" "$pin_fields" "$pairwise/inst/judgmentllm-compatibility.json") ||
   fail 'could not read the pairwiseLLM producer pin'
 [[ "$rubric_pin" == "$pairwise_pin" ]] || fail 'the two exact R producer pins differ'
-printf 'Verified the three exact checkouts, shared pin and producer epoch.\n'
+jq -e '.wheel_epoch == 1798482503' <<<"$rubric_pin" >/dev/null ||
+  fail 'the shared wheel epoch differs from the reviewed build'
+printf 'Verified the three exact checkouts, shared pin and wheel epoch.\n'
 
 barrier_ext4() {
   local filesystem options
@@ -137,7 +141,7 @@ shallow_boundary=$(git -C "$producer" rev-parse --path-format=absolute --git-pat
 if [[ -f "$shallow_boundary" ]]; then
   run_as_witness tee "$home/producer/.git/shallow" <"$shallow_boundary" >/dev/null
 fi
-run_as_witness git -C "$home/producer" checkout --detach 01e625eeaa30ece6253ba1ca91b625e91b7e5b87
+run_as_witness git -C "$home/producer" checkout --detach 19201dadac58462db353c5db664f8cb07a782ac3
 git -C "$rubric" archive HEAD | run_as_witness tar -xf - -C "$home/src-rubric"
 git -C "$pairwise" archive HEAD | run_as_witness tar -xf - -C "$home/src-pairwise"
 run_as_witness bash "$home/producer/ci/managed-r/install.sh"     "$home/src-rubric/inst/compatibility.json" "$home/producer" "$home/stage" study-batch "$pin_role"
