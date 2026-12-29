@@ -474,6 +474,9 @@ def test_study_direct_controls_stop_before_live_keyring(
 def test_reverse_exemplar_keys_keep_public_v16_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: str
 ) -> None:
+    from judgmentllm import native_prompts
+    from judgmentllm.prompts import _exemplar_text
+
     def unexpected(*args: object, **kwargs: object) -> None:
         pytest.fail("legacy Batch reached keyring or SDK admission")
 
@@ -505,13 +508,15 @@ def test_reverse_exemplar_keys_keep_public_v16_fail_closed(
     store = tmp_path / "store"
     store.mkdir(mode=0o700)
     selection = ["--store", str(store), "--run", "001"]
-    prepared = _prepare_batch(
-        config,
-        store=store,
-        run_id="001",
-        enable_remote=True,
-        _legacy_gemini_fixture=True,
-    )
+    with monkeypatch.context() as historical:
+        historical.setattr(native_prompts, "render_generative_exemplar", _exemplar_text)
+        prepared = _prepare_batch(
+            config,
+            store=store,
+            run_id="001",
+            enable_remote=True,
+            _legacy_gemini_fixture=True,
+        )
     seal = prepared.source_manifest_sha256
     assert seal is not None
     with open_prepared_run("001", store=store, spec=spec) as frozen:
@@ -523,12 +528,10 @@ def test_reverse_exemplar_keys_keep_public_v16_fail_closed(
             assert keys == sorted(traits[:2])
         else:
             assert keys == traits[:2]
-    if order == "together":
-        with pytest.raises(IntegrityError, match="row differs from the source plan"):
-            open_prepared_run("001", store=store).close()
-    else:
-        with open_prepared_run("001", store=store) as reopened:
-            assert list(reopened.spec.exemplars[0].scores) == traits[:2]
+    with open_prepared_run("001", store=store) as reopened:
+        expected = sorted(traits[:2]) if order == "together" else traits[:2]
+        assert list(reopened.spec.exemplars[0].scores) == expected
+        assert reopened.manifest_sha256 == seal
     for action in (
         [
             "approve-gemini-submit",
@@ -539,17 +542,9 @@ def test_reverse_exemplar_keys_keep_public_v16_fail_closed(
         ],
         ["submit", "--gemini-keyring-seal", seal],
     ):
-        if order == "together":
-            result, _ = control(["batch", *action, *selection], 1)
-            assert result["error"]["category"] == "execution"
-            assert (
-                result["error"]["message"]
-                == "durable run integrity or storage operation failed"
-            )
-        else:
-            result, _ = control(["batch", *action, *selection], 2)
-            assert result["error"]["category"] == "unsupported_capability"
-            assert "offline only" in result["error"]["message"]
+        result, _ = control(["batch", *action, *selection], 2)
+        assert result["error"]["category"] == "unsupported_capability"
+        assert "offline only" in result["error"]["message"]
     manifest_path = prepared.artifacts["manifest"]
     assert manifest_path is not None
     run = Path(manifest_path).parent

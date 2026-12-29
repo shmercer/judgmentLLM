@@ -6,11 +6,19 @@ import json
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import TYPE_CHECKING
 
 from pydantic import JsonValue
 
 from judgmentllm.models import Exemplar
 from judgmentllm.persistence.hashing import canonical_bytes
+
+if TYPE_CHECKING:
+    from judgmentllm.prompts import _ProtectedSpan  # pyright: ignore[reportPrivateUsage]
+
+exemplar_spans: ContextVar[list[_ProtectedSpan] | None] = ContextVar(
+    "generative_exemplar_spans", default=None
+)
 
 _LABELS = ("Scores: ", "Rationales: ", "Metadata: ")
 _retained_blocks: ContextVar[dict[str, str] | None] = ContextVar(
@@ -38,49 +46,56 @@ def render_generative_exemplar(exemplar: Exemplar) -> str:
 
 
 def retained_exemplar_blocks(
-    exemplars: Sequence[Exemplar], verified_prompt: str
+    exemplars: Sequence[Exemplar],
+    verified_prompt: bytes,
+    spans: Sequence[_ProtectedSpan],
 ) -> dict[str, str]:
-    """Read historical map order from exact, already verified prompt bytes.
-
-    Accept an entire exemplar block only when its heading, text and all map
-    values equal the frozen specification. The caller must still reconstruct
-    and compare the entire prompt and transport against their commitments.
-    """
+    """Recover map ordering only within structurally verified exemplar spans."""
     decoder = json.JSONDecoder()
+    by_id = {exemplar.exemplar_id: exemplar for exemplar in exemplars}
     blocks: dict[str, str] = {}
-    for exemplar in exemplars:
+    for span in spans:
+        exemplar = by_id[span.identifier]
+        block = verified_prompt[span.start : span.end].decode("utf-8")
         heading = _heading(exemplar)
-        prefix = heading + _LABELS[0]
-        start = verified_prompt.find(prefix)
-        while start >= 0:
-            end = start + len(heading)
-            for index, (label, expected) in enumerate(
-                zip(_LABELS, _values(exemplar), strict=True)
+        if not block.startswith(heading):
+            raise ValueError("Retained exemplar text differs from its specification.")
+        end = len(heading)
+        for index, (label, expected) in enumerate(
+            zip(_LABELS, _values(exemplar), strict=True)
+        ):
+            if index:
+                label = "\n" + label
+            if not block.startswith(label, end):
+                raise ValueError(
+                    "Retained exemplar fields differ from their specification."
+                )
+            begin = end + len(label)
+            actual, end = decoder.raw_decode(block, begin)
+            # Re-encoding also rules out duplicate keys and alternate encodings.
+            if canonical_bytes(actual) != canonical_bytes(expected) or (
+                block[begin:end] != json.dumps(actual, ensure_ascii=False)
             ):
-                if index:
-                    label = "\n" + label
-                if not verified_prompt.startswith(label, end):
-                    break
-                begin = end + len(label)
-                try:
-                    actual, end = decoder.raw_decode(verified_prompt, begin)
-                    # Re-encoding rules out duplicate keys, non-exemplar suffixes
-                    # inside a map and alternate JSON encodings.
-                    if canonical_bytes(actual) != canonical_bytes(
-                        expected
-                    ) or verified_prompt[begin:end] != json.dumps(
-                        actual, ensure_ascii=False
-                    ):
-                        break
-                except (ValueError, TypeError, RecursionError):
-                    break
-            else:
-                text = verified_prompt[start:end]
-                previous = blocks.setdefault(exemplar.exemplar_id, text)
-                if text != previous:
-                    raise ValueError("Retained exemplar presentation is ambiguous.")
-            start = verified_prompt.find(prefix, start + len(prefix))
+                raise ValueError(
+                    "Retained exemplar values differ from their specification."
+                )
+        if end != len(block):
+            raise ValueError("Retained exemplar field count is invalid.")
+        blocks[exemplar.exemplar_id] = block
     return blocks
+
+
+@contextmanager
+def capture_exemplar_spans(*, enabled: bool) -> Generator[list[_ProtectedSpan]]:
+    spans: list[_ProtectedSpan] = []
+    if not enabled:
+        yield spans
+        return
+    token = exemplar_spans.set(spans)
+    try:
+        yield spans
+    finally:
+        exemplar_spans.reset(token)
 
 
 @contextmanager

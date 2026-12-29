@@ -13,6 +13,7 @@ import pytest
 import test_anthropic_lifecycle as anthropic_fixture
 import test_gemini_lifecycle as gemini_fixture
 import test_openai_lifecycle as openai_fixture
+from pydantic import ValidationError
 
 from judgmentllm.config import RunSpecV3, validate_run_spec
 from judgmentllm.lifecycle import _production_context, _profile
@@ -156,6 +157,7 @@ def test_generative_exemplar_seal_survives_restart(
     legacy: bool,
 ) -> None:
     from judgmentllm import native_prompts
+    from judgmentllm.exemplar_rendering import render_generative_exemplar
     from judgmentllm.persistence.hashing import canonical_bytes
     from judgmentllm.prompts import _exemplar_text
     from judgmentllm.transport import physical_identity
@@ -165,6 +167,19 @@ def test_generative_exemplar_seal_survives_restart(
     spec = _exemplar_spec(inputs, route, mode, grouping)
     canonical = validate_run_spec(json.loads(canonical_bytes(spec)))
     assert isinstance(canonical, RunSpecV3)
+    # Quoting a second representation in ordinary response data cannot change
+    # which copy is the protected reference to be reconstructed.
+    (inputs / "responses.jsonl").write_text(
+        json.dumps(
+            {
+                "item_id": "001",
+                "text": "A student quotes a reference:\n"
+                + render_generative_exemplar(canonical.exemplars[0]),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     catalog = home_store / "authority"
     ManagedCatalog(catalog).bootstrap()
     context = _production_context(spec)
@@ -277,16 +292,14 @@ def test_legacy_generative_reconstruction_requires_retained_committed_bytes(
         ) as opened,
     ):
         frozen = opened.transport_for_attempt(original.attempt_id)
-        corrupt = frozen.model_copy(update={"payload_sha256": "0" * 64})
+        with pytest.raises(ValidationError, match="Invalid evidence record"):
+            frozen.model_copy(update={"payload_sha256": "0" * 64})
         identity = physical_identity(
             "original", original.request_uid, original.attempt_id
         )
-        with pytest.raises(PreparationError, match="differs from original"):
-            opened.prepare_transport_attempt(
-                opened.dependency_for_request(original.request_uid),
-                identity,
-                frozen=corrupt,
-            )
+        opened.prepare_transport_attempt(
+            opened.dependency_for_request(original.request_uid), identity, frozen=frozen
+        )
         assert not list(repository.iter_submissions("original"))
 
     read_artifact = PreparedRun._read_frozen_transport_content

@@ -18,6 +18,7 @@ from judgmentllm.config import (
     RunSpecV3,
 )
 from judgmentllm.exemplar_rendering import (
+    capture_exemplar_spans,
     retained_exemplar_blocks,
     use_retained_exemplar_blocks,
 )
@@ -677,12 +678,14 @@ class PreparedRun:
                 raise PreparationError(
                     "native rendering requires exact physical membership"
                 )
-            wire = self.prepare_transport_attempt(
+            blocks: dict[str, str] = {}
+            wire = self._historical_prepare_transport_attempt(
                 dependency,
                 physical_identity(
                     self.manifest.run_id, request.request_uid, attempt_id
                 ),
                 frozen=self._historical_transport_for_attempt(attempt_id),
+                _restored_exemplars=blocks,
             )
             from judgmentllm.decisions.transport import PreparedDecisionsRequestV1
 
@@ -690,15 +693,12 @@ class PreparedRun:
                 raise PreparationError(
                     "native render cannot acquire Decisions transport"
                 )
-            rendered = render_request(spec, template, request, self._get, wire)
+            with use_retained_exemplar_blocks(blocks):
+                rendered = render_request(spec, template, request, self._get, wire)
             if rendered.text != wire.rendered_text:
-                blocks = retained_exemplar_blocks(spec.exemplars, wire.rendered_text)
-                with use_retained_exemplar_blocks(blocks):
-                    rendered = render_request(spec, template, request, self._get, wire)
-                if rendered.text != wire.rendered_text:
-                    raise SealedRequestReconstructionError(
-                        "Saved request rendering differs from its verified transport."
-                    )
+                raise SealedRequestReconstructionError(
+                    "Saved request rendering differs from its verified transport."
+                )
         elif isinstance(self.manifest, ExecutableRunManifestV2):
             rendered = _render_request(
                 spec,
@@ -875,6 +875,7 @@ class PreparedRun:
         | vertex_types.TransportCommitmentV5
         | gemini_types.TransportCommitmentV4
         | None = None,
+        _restored_exemplars: dict[str, str] | None = None,
     ) -> (
         PreparedRequestV3
         | PreparedRequestV4
@@ -958,15 +959,12 @@ class PreparedRun:
             from judgmentllm.transport import physical_identity
 
             # A retry cannot inherit a damaged parent's schema/format artifacts.
-            verified_parent = self.prepare_transport_attempt(
+            self._historical_prepare_transport_attempt(
                 original,
                 physical_identity(self.manifest.run_id, identity.request_uid, first_id),
                 frozen=original_receipt,
+                _restored_exemplars=blocks if frozen is None else None,
             )
-            if frozen is None and self.spec.exemplars:
-                blocks = retained_exemplar_blocks(
-                    self.spec.exemplars, verified_parent.rendered_text
-                )
         elif parent is not None:
             raise PreparationError("initial transport cannot inherit another attempt")
         elif existing is None:
@@ -989,37 +987,41 @@ class PreparedRun:
                 parent=parent,
             )
 
-        try:
-            with use_retained_exemplar_blocks(blocks):
-                wire = reconstruct()
-        except TransportIntegrityError as original_error:
-            if frozen is None:
-                raise
+        can_restore = (
+            frozen is not None
+            and self.manifest.capture == "full"
+            and bool(spec.exemplars)
+        )
+        with capture_exemplar_spans(enabled=can_restore) as spans:
             try:
-                if self.manifest.capture != "full" or not spec.exemplars:
-                    raise original_error
-                prompt = self._read_frozen_transport_content(
-                    frozen.prompt_sha256, frozen.prompt_bytes, "text/plain"
-                )
-                blocks = retained_exemplar_blocks(
-                    spec.exemplars, prompt.decode("utf-8")
-                )
-                if not blocks:
-                    raise original_error
                 with use_retained_exemplar_blocks(blocks):
                     wire = reconstruct()
-                payload = self._read_frozen_transport_content(
-                    frozen.payload_sha256, frozen.payload_bytes, "application/json"
-                )
-                if (
-                    wire.content_artifacts()["prompt"] != prompt
-                    or wire.payload != payload
-                ):
-                    raise original_error
-            except (IntegrityError, NotFoundError, OSError, ValueError, KeyError):
-                raise SealedRequestReconstructionError(
-                    "Saved requests could not be reconstructed from their committed bytes."
-                ) from None
+            except TransportIntegrityError as original_error:
+                if frozen is None:
+                    raise
+                try:
+                    if not spans:
+                        raise original_error
+                    prompt = self._read_frozen_transport_content(
+                        frozen.prompt_sha256, frozen.prompt_bytes, "text/plain"
+                    )
+                    blocks = retained_exemplar_blocks(spec.exemplars, prompt, spans)
+                    with use_retained_exemplar_blocks(blocks):
+                        wire = reconstruct()
+                    payload = self._read_frozen_transport_content(
+                        frozen.payload_sha256, frozen.payload_bytes, "application/json"
+                    )
+                    if (
+                        wire.content_artifacts()["prompt"] != prompt
+                        or wire.payload != payload
+                    ):
+                        raise original_error
+                except (IntegrityError, NotFoundError, OSError, ValueError, KeyError):
+                    raise SealedRequestReconstructionError(
+                        "Saved requests could not be reconstructed from their committed bytes."
+                    ) from None
+        if _restored_exemplars is not None:
+            _restored_exemplars.update(blocks)
         if isinstance(self.manifest, ExecutableRunManifestV4) and (
             getattr(wire.output_commitment, "cache_policy_version", 1)
             != self.manifest.cache_policy_version

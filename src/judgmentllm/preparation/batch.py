@@ -31,6 +31,7 @@ from judgmentllm.batch_models import (
 from judgmentllm.cache_policy import OPENAI_RESPONSES_BATCH_NATIVE_MODELS
 from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.exemplar_rendering import (
+    capture_exemplar_spans,
     retained_exemplar_blocks,
     use_retained_exemplar_blocks,
 )
@@ -68,7 +69,10 @@ from judgmentllm.preparation.manifest import (
 from judgmentllm.preparation.native import _input_ids  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.session import _render_request, _request_dependency  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.production_prompts import RenderedProductionPromptV1
-from judgmentllm.prompts import RenderedAssessmentPrompt
+from judgmentllm.prompts import (
+    RenderedAssessmentPrompt,
+    _ProtectedSpan,  # pyright: ignore[reportPrivateUsage]
+)
 from judgmentllm.providers.batch_protocol import BatchPreparedRequest, BatchUpload
 from judgmentllm.providers.protocol import PreparedRequestV2
 
@@ -770,13 +774,14 @@ def reconstruct(
         prepared.manifest.run_id, member.attempt_id
     )
     dependency = subset_dependency(dependency, selected)
-    rendered = prepared.render_attempt(dependency)
-    if (
-        prepared.manifest.capture == "full"
-        and prepared.spec.exemplars
-        and bytes_digest(rendered.text.encode("utf-8")) != member.prompt.sha256
-    ):
-        with use_retained_exemplar_blocks(_retained_member_exemplars(prepared, member)):
+    with capture_exemplar_spans(
+        enabled=prepared.manifest.capture == "full" and bool(prepared.spec.exemplars)
+    ) as spans:
+        rendered = prepared.render_attempt(dependency)
+    if spans and bytes_digest(rendered.text.encode("utf-8")) != member.prompt.sha256:
+        with use_retained_exemplar_blocks(
+            _retained_member_exemplars(prepared, member, spans)
+        ):
             rendered = prepared.render_attempt(dependency)
     from judgmentllm.anthropic_batch_transport import ANTHROPIC_BATCH_NATIVE_MODELS
 
@@ -872,30 +877,32 @@ def _verify_gemini_artifact(
 
 
 def _retained_member_exemplars(
-    prepared: PreparedRun, member: BatchMemberV1
+    prepared: PreparedRun, member: BatchMemberV1, spans: list[_ProtectedSpan]
 ) -> dict[str, str]:
     try:
         return retained_exemplar_blocks(
             prepared.spec.exemplars,
-            prepared.retained_content.read(member.prompt).decode("utf-8"),
+            prepared.retained_content.read(member.prompt),
+            spans,
         )
     except ValueError:
-        raise IntegrityError(
-            "Batch exemplar presentation cannot be reconstructed"
-        ) from None
+        return {}
 
 
 def reconstruct_gemini_member(
     prepared: PreparedRun, member: BatchMemberV1, request: PlannedRequest
 ) -> GeminiCompiledMember:
-    compiled = _compile_gemini_member(prepared, member, request)
-    if (
-        (len(compiled.row), bytes_digest(compiled.row))
-        != (member.row_bytes, member.row_sha256)
-        and prepared.manifest.capture == "full"
-        and prepared.spec.exemplars
-    ):
-        with use_retained_exemplar_blocks(_retained_member_exemplars(prepared, member)):
+    with capture_exemplar_spans(
+        enabled=prepared.manifest.capture == "full" and bool(prepared.spec.exemplars)
+    ) as spans:
+        compiled = _compile_gemini_member(prepared, member, request)
+    if (len(compiled.row), bytes_digest(compiled.row)) != (
+        member.row_bytes,
+        member.row_sha256,
+    ) and spans:
+        with use_retained_exemplar_blocks(
+            _retained_member_exemplars(prepared, member, spans)
+        ):
             compiled = _compile_gemini_member(prepared, member, request)
     if (len(compiled.row), bytes_digest(compiled.row)) != (
         member.row_bytes,

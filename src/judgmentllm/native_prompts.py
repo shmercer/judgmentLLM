@@ -10,7 +10,7 @@ from jinja2 import TemplateError
 from pydantic import Field, JsonValue, model_validator
 
 from judgmentllm.config import RunSpecV3
-from judgmentllm.exemplar_rendering import render_generative_exemplar
+from judgmentllm.exemplar_rendering import exemplar_spans, render_generative_exemplar
 from judgmentllm.models import PairTask, ResponseItem, validate_exemplars
 from judgmentllm.output_contracts import (
     PairwiseOutputContract,
@@ -398,7 +398,10 @@ def _render_text_v3(
             if size > spec.prompt.limits.max_output_bytes:
                 raise PromptError("Prompt exceeds the output size rendering safeguard.")
             chunks.append(chunk)
-        return _verify_and_unwrap(
+        captured = exemplar_spans.get()
+        if captured is not None and protected_spans is None:
+            protected_spans = []
+        text = _verify_and_unwrap(
             "".join(chunks),
             blocks,
             namespace,
@@ -406,6 +409,9 @@ def _render_text_v3(
             presentation_version=contract.presentation_version,
             protected_spans=protected_spans,
         )
+        if captured is not None and protected_spans is not None:
+            captured[:] = [span for span in protected_spans if span.kind == "exemplar"]
+        return text
     except (
         ValueError,
         TypeError,
