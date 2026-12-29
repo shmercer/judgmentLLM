@@ -11,14 +11,23 @@ generation <- dirname(dirname(dirname(console)))
 record <- file.path(generation, "complete.json")
 release <- jsonlite::read_json(system.file("backend-release.json", package = "rubricLLM"))
 kit <- release$platforms[[rubricLLM::check_setup()$platform$target]]
-stopifnot(identical(jsonlite::read_json(record)$asset_sha256, kit$sha256))
+# Windows generations have short names. Select by the exact recorded kit.
+matches <- Filter(function(folder) {
+  completion <- file.path(folder, "complete.json")
+  if (!file.exists(completion)) return(FALSE)
+  info <- jsonlite::read_json(completion)
+  identical(info$generation, basename(folder)) &&
+    identical(info$asset_sha256, kit$sha256) &&
+    identical(info$payload_sha256, release$payload_sha256)
+}, list.dirs(dirname(generation), recursive = FALSE))
+stopifnot(length(matches) == 1L, identical(matches[[1L]], generation))
 inventory <- function() {
   files <- list.files(file.path(generation, c("env", "python")), recursive = TRUE,
                       all.files = TRUE, full.names = TRUE)
   vapply(c(record, files), function(path) digest::digest(file = path, algo = "sha256"), "")
 }
 cli <- function(...) {
-  result <- processx::run(console, c("runs", ..., "--json"), timeout = 60000L)
+  result <- processx::run(console, c("runs", ..., "--json"), timeout = 60)
   reply <- jsonlite::parse_json(result$stdout)
   stopifnot(identical(reply$status, "ok"))
   reply$data
@@ -36,7 +45,7 @@ if (phase == "reserve") {
   comparison <- reserve("comparison-batch", "pairwise")
   stopifnot(file.rename("rubric-pilot", "pending"), dir.create("rubric-pilot"))
   refusal <- processx::run(console, c("runs", "project-reserve", "--store", "rubric-pilot",
-    "--run", "rubric", "--json"), error_on_status = FALSE, timeout = 60000L)
+    "--run", "rubric", "--json"), error_on_status = FALSE, timeout = 60)
   stopifnot(refusal$status != 0L, identical(jsonlite::parse_json(refusal$stdout)$data$project_storage$code,
       "project_binding_conflict"), !length(list.files("rubric-pilot", all.files = TRUE, no.. = TRUE)),
     file.rename("rubric-pilot", "empty-replacement"), file.rename("pending", "rubric-pilot"),
