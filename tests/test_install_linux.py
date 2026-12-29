@@ -165,6 +165,45 @@ def test_success_and_existing_destination(tmp_path: Path) -> None:
     assert marker.read_text() == "existing"
 
 
+def test_managed_console_keeps_the_installed_tree_stable(tmp_path: Path) -> None:
+    profile = "b" * 64
+    source = f'''import json, os, subprocess, sys
+
+def main():
+    if "installed-identity" in sys.argv:
+        print(json.dumps({{"command": "installed-identity", "status": "ok", "data": {{
+            "package_version": "1.0", "package_payload_sha256": "{PAYLOAD}",
+            "managed_runtime_profile_id": "{profile}"
+        }}}}))
+        return
+    import lazy_module
+    subprocess.run([sys.executable, "-c", "import sys; assert sys.dont_write_bytecode"], check=True)
+    print(json.dumps([sys.flags.dont_write_bytecode, os.environ["PYTHONDONTWRITEBYTECODE"], sys.argv[1:]]))
+    return 17
+'''
+    path, _ = fixture(tmp_path, console_source=source)
+    manifest = json.loads(path.read_text())
+    manifest.update(schema_version=2, managed_runtime_profile_id=profile)
+    path.write_text(json.dumps(manifest))
+    dest = tmp_path / "Café 研究"
+    result = run(path, dest)
+    assert result.returncode == 0, result.stderr
+    console = dest / ("Scripts/judgmentllm.exe" if WINDOWS else "bin/judgmentllm")
+    (package,) = dest.glob("**/site-packages/judgmentllm")
+    (package.parent / "lazy_module.py").write_text("# loaded only by the raw CLI\n")
+    before = set(dest.rglob("*"))
+    args = ["--store", "a path/Café 研究", "", 'two "quotes"', "trailing\\"]
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() in {"PATH", "SYSTEMROOT", "HOME", "TEMP"}
+    }
+    raw = subprocess.run([str(console), *args], env=env, text=True, capture_output=True)
+    assert raw.returncode == 17, raw.stderr
+    assert json.loads(raw.stdout) == [1, "1", args]
+    assert set(dest.rglob("*")) == before
+
+
 def test_managed_bundle_requires_the_expected_runtime_profile(tmp_path: Path) -> None:
     profile = "b" * 64
     source = f"""import json, sys

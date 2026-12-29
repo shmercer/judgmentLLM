@@ -52,6 +52,49 @@ def bootstrap_venv(path: Path, env: Mapping[str, str]) -> None:
         )
 
 
+# Run inside the new venv using the same bundled distlib that pip used to
+# generate its native console. A late sys.dont_write_bytecode assignment
+# cannot prevent caches created during startup. Keep pip's RECORD accurate.
+_MANAGED_LAUNCHER = r"""
+import base64
+import csv
+import hashlib
+import os
+import sys
+from importlib.metadata import distribution
+from pathlib import Path
+from pip._vendor.distlib.scripts import ScriptMaker
+
+console = Path(sys.argv[1])
+dist = distribution("judgmentllm")
+entry, = dist.entry_points.select(group="console_scripts", name="judgmentllm")
+record, = (f for f in dist.files if f.name == "RECORD" and f.parent.name.endswith(".dist-info"))
+with record.locate().open(encoding="utf-8", newline="") as stream:
+    rows = list(csv.reader(stream))
+row, = (r for r in rows if Path(os.path.abspath(dist.locate_file(r[0]))) == console)
+
+maker = ScriptMaker(None, str(console.parent))
+maker.variants = {""}
+maker.clobber = True
+maker.script_template = (
+    'import os, sys\n'
+    'if not sys.flags.dont_write_bytecode: raise SystemExit("Expected Python -B")\n'
+    'os.environ["PYTHONDONTWRITEBYTECODE"] = "1"\n'
+    'from %(module)s import %(import_name)s\n'
+    'sys.argv[0] = sys.argv[0].removesuffix(".exe")\n'
+    'sys.exit(%(func)s())\n'
+)
+created, = maker.make(f"judgmentllm = {entry.value}", options={"interpreter_args": ["-B"]})
+if Path(created) != console:
+    raise SystemExit("Unexpected console path")
+data = console.read_bytes()
+digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+row[1:] = ["sha256=" + digest, str(len(data))]
+with record.locate().open("w", encoding="utf-8", newline="") as stream:
+    csv.writer(stream).writerows(rows)
+"""
+
+
 def install(
     manifest_path: str | Path, destination: str | Path, *, platform: str = "linux"
 ) -> None:
@@ -221,6 +264,12 @@ def install(
             subprocess.run(
                 [str(python), "-I", "-m", "pip", "check"], check=True, env=env
             )
+            if managed:
+                subprocess.run(
+                    [str(python), "-IB", "-c", _MANAGED_LAUNCHER, str(console)],
+                    check=True,
+                    env=env,
+                )
             try:
                 identity_args = [str(console), "installed-identity", "--json"]
                 if managed:

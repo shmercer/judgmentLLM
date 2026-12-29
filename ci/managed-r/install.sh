@@ -33,8 +33,9 @@ git -C "$source" diff --quiet HEAD --
 verify "$(managed uv_lock_sha256)" "$source/uv.lock"
 printf 'Backend source %s, tree %s\n' "$commit" "$tree"
 
-if [[ "$pin_role" == managed_study_backend_h_release ]]; then
-  # The release wheel uses its reviewed ZIP epoch, recorded by producer in the pin.
+if [[ "$pin_role" == managed_study_backend_h_release || "$pin_role" == managed_project_storage_candidate ]]; then
+  # A launcher-only kit refresh can retain an identical, already reviewed
+  # wheel. Rebuild it with the exact wheel epoch recorded for this producer.
   if ! wheel_epoch=$(jq -er --arg commit "$commit" '
     .wheel_build_source_date_epochs[$commit]
     | select(type == "number")

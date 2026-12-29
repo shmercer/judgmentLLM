@@ -21,6 +21,12 @@ rubricLLM::check_setup()
 pairwiseLLM::check_setup()
 ```
 
+After updating the R packages, run `install_backend()` even if the backend
+version looks unchanged. This refreshes the launcher when needed so you can
+switch between R and the command line without losing automatic discovery.
+Keep earlier installations for saved runs. Leave the installed files alone
+if verification fails and run the installer again.
+
 Call `install_backend()` once from either package. It installs in your
 per-user data directory and automatically uses the compatible asset for your
 native platform. If setup reports a missing or damaged installation, run the
