@@ -93,6 +93,7 @@ def verify(
     coverage_files: Sequence[Path] = (),
     *,
     shard: int | None = None,
+    case_timings: Path | None = None,
 ) -> int:
     from coverage.exceptions import DataError
 
@@ -110,6 +111,14 @@ def verify(
             )
 
         def pytest(name: str, marker: str, *options: str) -> None:
+            if case_timings is not None:
+                case_timings.mkdir(parents=True, exist_ok=True)
+                report_name = f"{name}-{shard}" if shard is not None else name
+                options = (
+                    *options,
+                    "--durations=25",
+                    f"--junitxml={case_timings / (report_name + '.xml')}",
+                )
             run(
                 sys.executable,
                 *PYTEST,
@@ -267,6 +276,11 @@ def main() -> int:
     parser.add_argument(
         "--shard", type=int, choices=(1, 2), help="Hosted ordinary shard."
     )
+    parser.add_argument(
+        "--case-timings",
+        type=Path,
+        help="Optional directory for per-case JUnit timings and slow-test summaries.",
+    )
     args = parser.parse_args()
     if args.shard is not None and args.lane not in ("ordinary", "python-ordinary"):
         parser.error("--shard requires the ordinary or python-ordinary lane")
@@ -284,7 +298,13 @@ def main() -> int:
         parser.error(
             f"{args.lane} requires {coverage_count} distinct --coverage-file paths"
         )
-    return verify(args.lane, args.workers, coverage_files, shard=args.shard)
+    return verify(
+        args.lane,
+        args.workers,
+        coverage_files,
+        shard=args.shard,
+        case_timings=args.case_timings.resolve() if args.case_timings else None,
+    )
 
 
 if __name__ == "__main__":
