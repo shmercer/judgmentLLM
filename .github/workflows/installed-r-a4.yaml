@@ -76,19 +76,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: shmercer/JudgmentLLM
-          ref: 19201dadac58462db353c5db664f8cb07a782ac3
+          ref: 01e625eeaa30ece6253ba1ca91b625e91b7e5b87
           path: producer
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: shmercer/rubricLLM
-          ref: 192617f0db7e3b44631401490fb8c5f421ffa8c2
+          ref: 8bb76b2450d9a75f264967154cd54fbc9f4911bc
           path: rubricllm
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: shmercer/pairwiseLLM
-          ref: b9bc3983e7e3ce9594df71a4e4a213b6364ed83e
+          ref: 660cfba46460cdd135f54fa447ab7b8e26996bca
           path: pairwisellm
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2

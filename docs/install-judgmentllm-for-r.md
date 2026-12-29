@@ -17,9 +17,16 @@ includes its own runtime.
 
 ```r
 rubricLLM::install_backend()
-rubricLLM::check_setup()
-pairwiseLLM::check_setup()
+scoring <- rubricLLM::check_setup()
+comparison <- pairwiseLLM::check_setup()
+stopifnot(identical(scoring$backend$kit, "current"),
+          identical(comparison$backend$kit, "current"),
+          scoring$build$status == "verified", comparison$build$status == "verified")
 ```
+
+Both checks should show a verified build and the current launcher. If you
+selected an older executable for a saved study, clear that selection before
+starting a new managed run. Keep the older installation for existing studies.
 
 After updating the R packages, run `install_backend()` even if the backend
 version looks unchanged. This refreshes the launcher when needed so you can
