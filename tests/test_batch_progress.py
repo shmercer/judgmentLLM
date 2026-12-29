@@ -203,7 +203,10 @@ def test_prepare_progress_preserves_errors_and_option_scope(
     if not unsupported:
         error = ControlEnvelope.model_validate_json(opted.stdout).error
         assert error is not None and error.category == "validation"
-        assert error.message == "An authored response or pair input is invalid or unreadable."
+        assert (
+            error.message
+            == "An authored response or pair input is invalid or unreadable."
+        )
     frames = opted.stderr.splitlines(keepends=True)
     assert frames[-1] == plain.stderr
     assert "private-" not in "".join(frames)
