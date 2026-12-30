@@ -108,6 +108,14 @@ def test_study_haiku_default_reasoning_forwards_order(
     config["input"] = {"path": str(authored), "format": "jsonl"}
     service, scope, manifest = prepare_case(tmp_path, config)
     assert json.loads(manifest.read_bytes())["batch_shard_count"] == 2
+    traits = [trait["trait_id"] for trait in config["rubric"]["traits"]]
+    scores = [{"trait_id": trait, "category_label": "1"} for trait in traits]
+    explanations = [
+        {"trait_id": trait, "text": f"Synthetic evidence for {trait}."}
+        for trait in traits
+    ]
+    answer = {"scores": scores, "explanations": explanations}
+    service.set("message_override", json.dumps({key: answer[key] for key in keys}))
     ordinary(tmp_path, "batch", "submit", *scope, code=3)
     assert _posts(service) == [("POST", BATCH)]
     [request] = json.loads(service.body())["requests"]
@@ -115,6 +123,25 @@ def test_study_haiku_default_reasoning_forwards_order(
     assert "thinking" not in params and "effort" not in params["output_config"]
     schema = params["output_config"]["format"]["schema"]
     assert list(schema["properties"]) == schema["required"] == keys
+    ordinary(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        "--advance-waves",
+        "--original-only",
+    )
+    assert _posts(service) == [("POST", BATCH)] * 2
+    report = _audit(tmp_path, scope)
+    saved = _audit(tmp_path, scope, "--bundle-id", report["manifest"]["bundle_id"])
+    assert saved["manifest"] == report["manifest"]
+    results = records(companion(saved, "results.jsonl"))
+    assert len(results) == 2 * len(traits)
+    assert {row["trait_id"] for row in results} == set(traits)
+    assert {row["status"] for row in results} == {"complete"}
+    members = records(companion(saved, "members.jsonl"))
+    assert len(members) == 2 and all(member["evidence"]["usage"] for member in members)
 
 
 def _audit(root: Path, scope: tuple[str, ...], *args: str) -> dict[str, Any]:
