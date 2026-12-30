@@ -36,7 +36,7 @@ from judgmentllm.batch_models import (
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
 )
-from judgmentllm.config import RunSpecification
+from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._anthropic_batch_retry_evidence import (
     committed_member_receipt,
@@ -947,7 +947,8 @@ async def _dispatch(
     assert session.prepared is not None
     authored = session.prepared.spec
     managed_default_rubric = (
-        authored.execution.cache_policy == "off"
+        isinstance(authored, RunSpecV3)
+        and authored.execution.cache_policy == "off"
         and authored.prompt.structured_output == "native"
         and authored.generation is not None
         and authored.generation.reasoning is None
