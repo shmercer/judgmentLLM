@@ -27,6 +27,20 @@ _PACKAGE_RECORDS = (
     f"judgmentllm/execution/batch_exports.py,{_HASH},100",
     f"judgmentllm/templates/rubric.jinja2,{_HASH},100",
 )
+_RESOLVE_PATH = Path.resolve
+
+
+def _redirect_installed_path(
+    monkeypatch: pytest.MonkeyPatch, destination: Path
+) -> None:
+    # Coverage uses the module's __file__ to identify executed source. Model
+    # the installed location at path resolution without changing that identity.
+    source = Path(installed_identity.__file__)
+
+    def resolve(path: Path, strict: bool = False) -> Path:
+        return _RESOLVE_PATH(destination if path == source else path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
 
 
 @pytest.fixture
@@ -42,10 +56,8 @@ def distribution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         return metadata.Distribution.at(info)
 
     monkeypatch.setattr(metadata, "distribution", installed_distribution)
-    monkeypatch.setattr(
-        installed_identity,
-        "__file__",
-        str(tmp_path / "judgmentllm/installed_identity.py"),
+    _redirect_installed_path(
+        monkeypatch, tmp_path / "judgmentllm/installed_identity.py"
     )
     return info
 
@@ -108,8 +120,8 @@ def test_installed_identity_fails_closed(
             "\n".join((*_PACKAGE_RECORDS, '"sensitive marker')), encoding="utf-8"
         )
     elif fault == "shadowed":
-        monkeypatch.setattr(
-            installed_identity, "__file__", "shadowed/installed_identity.py"
+        _redirect_installed_path(
+            monkeypatch, distribution.parent / "shadowed/installed_identity.py"
         )
     else:
         identity_path = distribution.parent / "judgmentllm/installed_identity.py"
