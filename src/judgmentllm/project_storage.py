@@ -33,6 +33,7 @@ from judgmentllm.persistence.models import OwnershipError, PersistenceError
 from judgmentllm.persistence.namespace import (
     ORDINARY_PROJECT_CLAIM,
     STANDALONE_MANAGED_CLAIM,
+    native_io_path,
     rename_directory_exclusive,
     sync_directory_path,
 )
@@ -322,7 +323,7 @@ def _reap_batch_validation_scratch(base: Path) -> None:
                 namespace.directory(candidate, writable=True) as directory,
             ):
                 _write(directory, "discarded", b"", replace=True)
-            shutil.rmtree(candidate)
+            shutil.rmtree(native_io_path(candidate))
         except (FileNotFoundError, OwnershipError):
             continue
 
@@ -360,7 +361,7 @@ def batch_validation_scratch() -> Generator[Path]:
             yield scratch
     finally:
         try:
-            shutil.rmtree(root)
+            shutil.rmtree(native_io_path(root))
         except FileNotFoundError:
             pass
 

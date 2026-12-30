@@ -33,7 +33,7 @@ from judgmentllm.persistence.authority_runtime import (
 )
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import NotFoundError, PersistenceError
-from judgmentllm.persistence.namespace import sync_directory_path
+from judgmentllm.persistence.namespace import native_io_path, sync_directory_path
 from judgmentllm.preparation.freezing import (
     FileGenerationWitnesses,
     PreparationError,
@@ -741,9 +741,13 @@ def _validated_batch_sources(
                 "validation",
                 "The authored pairs differ from the selected schedule. This preparation created no run.",
             )
-        with TemporaryDirectory(dir=scratch) as validation:
+        # Use extended NTFS paths for temporary-tree creation and cleanup.
+        # Validation still sees the ordinary, canonical authority path.
+        with TemporaryDirectory(dir=native_io_path(scratch)) as validation:
             try:
-                validate(stage / "config.json", Path(validation), identifier)
+                validate(
+                    stage / "config.json", scratch / Path(validation).name, identifier
+                )
             except LifecycleError as exc:
                 raise LifecycleError(
                     exc.category,
