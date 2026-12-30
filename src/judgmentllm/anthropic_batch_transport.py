@@ -230,6 +230,15 @@ def require_anthropic_batch(
         if reasoning is not None:
             if not native:
                 raise ValueError("Anthropic Batch reasoning requires native output")
+            if reasoning.mode in {"disabled", "between_tools"} and (
+                not is_native_comparative(spec)
+                or spec.execution.cache_policy != "off"
+                or spec.model not in {"claude-haiku-5-5", "claude-sonnet-5-5"}
+            ):
+                raise ValueError(
+                    "Anthropic Batch non-adaptive reasoning requires the exact "
+                    "cache-off native comparative scope"
+                )
             report = validate_generation(
                 spec, capabilities=batch_capabilities(spec).generation
             )

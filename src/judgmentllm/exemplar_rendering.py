@@ -34,6 +34,32 @@ def _values(exemplar: Exemplar) -> tuple[dict[str, JsonValue], ...]:
     return dict(exemplar.scores), dict(exemplar.rationales), exemplar.metadata
 
 
+def request_exemplars(
+    exemplars: Sequence[Exemplar], trait_ids: Sequence[str], *, project: bool
+) -> Sequence[Exemplar]:
+    """Keep the same examples in order and project only their trait annotations."""
+    if not project:
+        return exemplars
+    selected = set(trait_ids)
+    return [
+        exemplar.model_copy(
+            update={
+                "scores": {
+                    key: value
+                    for key, value in exemplar.scores.items()
+                    if key in selected
+                },
+                "rationales": {
+                    key: value
+                    for key, value in exemplar.rationales.items()
+                    if key in selected
+                },
+            }
+        )
+        for exemplar in exemplars
+    ]
+
+
 def render_generative_exemplar(exemplar: Exemplar) -> str:
     """Render unordered maps consistently while preserving exemplar sequence."""
     retained = _retained_blocks.get()

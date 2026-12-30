@@ -945,11 +945,19 @@ async def _dispatch(
     if session.prepared is None:
         session.open_sources(spec, False)
     assert session.prepared is not None
+    authored = session.prepared.spec
+    managed_default_rubric = (
+        authored.execution.cache_policy == "off"
+        and authored.prompt.structured_output == "native"
+        and authored.generation is not None
+        and authored.generation.reasoning is None
+    )
     frozen = require_anthropic_batch(
-        session.prepared.spec,
+        authored,
         for_dispatch=(
             candidate.shard.context.model == "claude-haiku-5-5"
             and manifest.task_kind == "rubric"
+            and not managed_default_rubric
         ),
     )
     if (

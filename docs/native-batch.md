@@ -925,6 +925,17 @@ and the three rubric explanation layouts. Both private submit paths
 retain their original scope of omitted reasoning and native output ordered
 together. [Anthropic Batch reasoning](reasoning-controls.md#anthropic-messages-native-batch-preparation-114-112)
 
+The managed original-wave rubric route can carry either separated explanation
+layout at provider-default reasoning with cache off. For a native comparative
+request on Haiku 5.5 or Sonnet 5.5, the exact cache-off contract also admits
+the model's documented lowest-thinking mode. Haiku uses
+`thinking.type: disabled` and Sonnet uses `thinking.type: between_tools`.
+Sonnet's setting avoids up-front thinking and can still reason between tool
+calls. The comparative configuration has no tools. The exact installed SDK,
+closed winner schema and durable original-wave authority still govern these
+requests. This describes wire behavior. Live service and billing evidence
+remain separately scoped.
+
 Public remote controls are available for the
 [ordinary Haiku rubric scope](#ordinary-haiku-submission-and-collection),
 [ordinary Sonnet rubric scope](#ordinary-sonnet-submission-and-collection) and

@@ -32,6 +32,7 @@ from judgmentllm.cache_policy import OPENAI_RESPONSES_BATCH_NATIVE_MODELS
 from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.exemplar_rendering import (
     capture_exemplar_spans,
+    request_exemplars,
     retained_exemplar_blocks,
     use_retained_exemplar_blocks,
 )
@@ -781,7 +782,7 @@ def reconstruct(
         rendered = prepared.render_attempt(dependency)
     if spans and bytes_digest(rendered.text.encode("utf-8")) != member.prompt.sha256:
         with use_retained_exemplar_blocks(
-            _retained_member_exemplars(prepared, member, spans)
+            _retained_member_exemplars(prepared, member, dependency.request, spans)
         ):
             rendered = prepared.render_attempt(dependency)
     from judgmentllm.anthropic_batch_transport import ANTHROPIC_BATCH_NATIVE_MODELS
@@ -878,11 +879,20 @@ def _verify_gemini_artifact(
 
 
 def _retained_member_exemplars(
-    prepared: PreparedRun, member: BatchMemberV1, spans: list[_ProtectedSpan]
+    prepared: PreparedRun,
+    member: BatchMemberV1,
+    request: PlannedRequest,
+    spans: list[_ProtectedSpan],
 ) -> dict[str, str]:
+    spec = prepared.spec
     try:
         return retained_exemplar_blocks(
-            prepared.spec.exemplars,
+            request_exemplars(
+                spec.exemplars,
+                request.trait_ids,
+                project=isinstance(spec, RunSpecV3)
+                and spec.prompt.exemplar_projection == "request_traits",
+            ),
             prepared.retained_content.read(member.prompt),
             spans,
         )
@@ -899,7 +909,12 @@ def reconstruct_gemini_member(
 ) -> GeminiCompiledMember:
     # Keep the owned historical V16 reconstruction and its acceptance
     # boundary identical. The protected-span recovery is for its reader.
-    if active_legacy_gemini:
+    spec = prepared.spec
+    projected = (
+        isinstance(spec, RunSpecV3)
+        and spec.prompt.exemplar_projection == "request_traits"
+    )
+    if active_legacy_gemini and not projected:
         with use_retained_exemplar_blocks(
             {
                 example.exemplar_id: _exemplar_text(example)
@@ -918,7 +933,7 @@ def reconstruct_gemini_member(
             member.row_sha256,
         ) and spans:
             with use_retained_exemplar_blocks(
-                _retained_member_exemplars(prepared, member, spans)
+                _retained_member_exemplars(prepared, member, request, spans)
             ):
                 compiled = _compile_gemini_member(prepared, member, request)
     if (len(compiled.row), bytes_digest(compiled.row)) != (

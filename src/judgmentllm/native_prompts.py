@@ -10,7 +10,11 @@ from jinja2 import TemplateError
 from pydantic import Field, JsonValue, model_validator
 
 from judgmentllm.config import RunSpecV3
-from judgmentllm.exemplar_rendering import exemplar_spans, render_generative_exemplar
+from judgmentllm.exemplar_rendering import (
+    exemplar_spans,
+    render_generative_exemplar,
+    request_exemplars,
+)
 from judgmentllm.models import PairTask, ResponseItem, validate_exemplars
 from judgmentllm.output_contracts import (
     PairwiseOutputContract,
@@ -361,6 +365,11 @@ def _render_text_v3(
                 "Output contract differs from exact assessment membership."
             )
         validate_exemplars(spec.exemplars, spec.rubric, spec.criteria)
+        exemplars = request_exemplars(
+            spec.exemplars,
+            request.trait_ids,
+            project=spec.prompt.exemplar_projection == "request_traits",
+        )
         source = _prompt_source(
             kind,
             preset=spec.prompt.preset,
@@ -376,7 +385,7 @@ def _render_text_v3(
             criteria
             + [
                 ("exemplar", e.exemplar_id, render_generative_exemplar(e))
-                for e in spec.exemplars
+                for e in exemplars
             ]
             + responses
             + [("output_instructions", "output", output_instructions_v3(output))]

@@ -30,6 +30,7 @@ def documented_controls(
 ) -> ReasoningCapabilities | None:
     """Exact route/SDK facts; never infer support from a model family."""
     identity = (spec.provider, spec.endpoint, spec.model)
+    requested = spec.generation.reasoning if spec.generation is not None else None
     return _documented_controls(
         identity,
         scope,
@@ -37,6 +38,7 @@ def documented_controls(
         getattr(spec, "account_scope", None),
         spec.execution.tier,
         anthropic_batch=anthropic_batch,
+        requested_mode=requested.mode if requested is not None else None,
     )
 
 
@@ -48,6 +50,7 @@ def _documented_controls(
     requested_tier: str | None,
     *,
     anthropic_batch: bool = False,
+    requested_mode: ReasoningMode | None = None,
 ) -> ReasoningCapabilities | None:
     if identity != (scope.provider, scope.endpoint, scope.model):
         raise ValueError("reasoning capability scope differs")
@@ -74,8 +77,13 @@ def _documented_controls(
         api = "2026-10-21"
         efforts = ("low", "medium", "high", "xhigh", "max")
         modes = ("adaptive",)
-        if not anthropic_batch:
-            modes += ("disabled" if model == _ANTHROPIC[0] else "between_tools",)
+        alternate_mode: ReasoningMode = (
+            "disabled" if model == _ANTHROPIC[0] else "between_tools"
+        )
+        # The original adaptive Batch policy remains byte-for-byte verifiable.
+        # The alternate capability is carried only by an exact new explicit intent.
+        if not anthropic_batch or requested_mode == alternate_mode:
+            modes += (alternate_mode,)
         restricted = modes[1:]
         default_effort = "medium" if model == _ANTHROPIC[0] else "high"
         default_mode = "adaptive"
@@ -434,6 +442,7 @@ def verify_policy_scope(
         service.account_scope,
         service.requested_tier,
         anthropic_batch=anthropic_batch,
+        requested_mode=policy.requested.mode,
     )
     if facts is None and ordinary and service.account_scope is None:
         facts = _sdk_controls(

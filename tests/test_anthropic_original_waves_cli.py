@@ -9,12 +9,13 @@ from typing import Any
 
 import pytest
 from pydantic import ValidationError
+from test_anthropic_batch_controls import direct_config
 from test_anthropic_comparative_batch_cli import CJ, MECHANISM, study_spec
 from test_anthropic_direct_collection_envelope import explanation, prepare_grouped
 from test_anthropic_ordinary_comparative_batch import comparative_case, verify_cut
 from test_anthropic_ordinary_haiku_batch import ordinary
 from test_anthropic_ordinary_sonnet_batch import prepare_case
-from test_anthropic_study_batch_cli import BATCH, HAIKU, cli
+from test_anthropic_study_batch_cli import BATCH, HAIKU, SONNET, cli
 from test_anthropic_study_batch_cli import pytestmark as pytestmark
 from test_openai_original_waves_cli import corrupt_synthetic_registry
 from test_openai_responses_batch_study import companion, records
@@ -55,6 +56,65 @@ def prepare(
 
 def _posts(service: Service) -> list[tuple[str, str]]:
     return [event for event in service.events() if event[0] == "POST"]
+
+
+@pytest.mark.parametrize(
+    ("model", "mode"), [(HAIKU, "disabled"), (SONNET, "between_tools")]
+)
+def test_study_comparative_lowest_controls_forward_and_reopen(
+    tmp_path: Path, model: str, mode: str
+) -> None:
+    Service(tmp_path / "service.sqlite").set("original_wave_requests", 2)
+    service, scope, _, _ = comparative_case(
+        tmp_path, model, "low", repeats=0, reasoning_mode=mode
+    )
+    ordinary(tmp_path, "batch", "submit", *scope)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait")
+    assert _posts(service) == [("POST", BATCH)]
+    requests = json.loads(service.body())["requests"]
+    assert len(requests) == 2
+    for member in requests:
+        params = member["params"]
+        assert params["thinking"] == {"type": mode}
+        assert params["output_config"]["effort"] == "low"
+        assert params["output_config"]["format"]["schema"]["required"] == ["winner_id"]
+    report = _audit(tmp_path, scope)
+    assert (
+        _audit(tmp_path, scope, "--bundle-id", report["manifest"]["bundle_id"])
+        == report
+    )
+    members = records(companion(report, "members.jsonl"))
+    assert len(members) == 2 and all(member["evidence"]["usage"] for member in members)
+
+
+@pytest.mark.parametrize(
+    ("layout", "keys"),
+    [
+        ("scores_first", ["scores", "explanations"]),
+        ("explanations_first", ["explanations", "scores"]),
+    ],
+)
+def test_study_haiku_default_reasoning_forwards_order(
+    tmp_path: Path, layout: str, keys: list[str]
+) -> None:
+    Service(tmp_path / "service.sqlite").set("original_wave_requests", 1)
+    config = direct_config(tmp_path, HAIKU, layout)
+    authored = tmp_path / "responses.jsonl"
+    authored.write_text(
+        '{"item_id":"01","text":"A first synthetic essay."}\n'
+        '{"item_id":"02","text":"A second synthetic essay."}\n',
+        encoding="utf-8",
+    )
+    config["input"] = {"path": str(authored), "format": "jsonl"}
+    service, scope, manifest = prepare_case(tmp_path, config)
+    assert json.loads(manifest.read_bytes())["batch_shard_count"] == 2
+    ordinary(tmp_path, "batch", "submit", *scope)
+    assert _posts(service) == [("POST", BATCH)]
+    [request] = json.loads(service.body())["requests"]
+    params = request["params"]
+    assert "thinking" not in params and "effort" not in params["output_config"]
+    schema = params["output_config"]["format"]["schema"]
+    assert list(schema["properties"]) == schema["required"] == keys
 
 
 def _audit(root: Path, scope: tuple[str, ...], *args: str) -> dict[str, Any]:
