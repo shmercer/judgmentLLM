@@ -19,6 +19,7 @@ from time import sleep
 from typing import Any
 
 import pytest
+from fixture_artifacts import windows_fixture_home
 from test_decisions_lifecycle import native_spec
 from typer.testing import CliRunner
 
@@ -280,8 +281,14 @@ def private_directory() -> Iterator[Path]:
         require_authority_runtime()
     except AuthorityRuntimeError:
         pytest.skip("Managed storage requires the exact qualified native runtime")
-    with tempfile.TemporaryDirectory(prefix=".managed-cut-", dir=Path.home()) as path:
-        yield Path(path)
+    if sys.platform == "win32":
+        with windows_fixture_home() as root:
+            yield root
+    else:
+        with tempfile.TemporaryDirectory(
+            prefix=".managed-cut-", dir=Path.home()
+        ) as path:
+            yield Path(path)
 
 
 @pytest.mark.r_interop

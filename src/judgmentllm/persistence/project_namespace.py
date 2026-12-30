@@ -230,8 +230,14 @@ def verify_private_path(path: Path, boundary: Path) -> None:
         )
 
 
-def create_private_boundary(path: Path) -> None:
-    verify_private_path(path.parent, path)
+def create_private_boundary(
+    path: Path, *, enclosing_boundary: Path | None = None
+) -> None:
+    if enclosing_boundary is not None and not path.parent.is_relative_to(
+        enclosing_boundary
+    ):
+        raise ValueError("The directory must be within its private authority boundary.")
+    verify_private_path(path.parent, enclosing_boundary or path)
     if sys.platform == "win32":
         with (
             windows.private_descriptor() as security,

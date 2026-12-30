@@ -231,14 +231,14 @@ class ArtifactStore:
         try:
             if not os.path.samestat(self.root.stat(), self._root_identity):
                 return False
-            resolved = parent.resolve()
+            resolved = _io_path(parent).resolve()
             if resolved.is_relative_to(self.root):
                 return True
             # Windows can spell the same directory with different path prefixes.
             # Uncreated components are expected before first publication.
             for ancestor in (resolved, *resolved.parents):
                 try:
-                    if os.path.samestat(ancestor.stat(), self._root_identity):
+                    if os.path.samestat(_io_path(ancestor).stat(), self._root_identity):
                         return True
                 except FileNotFoundError:
                     continue
@@ -357,7 +357,9 @@ class ArtifactStore:
         try:
             if not self._contains(self.root):
                 raise ArtifactIntegrityError("artifact location is outside its store")
-            descriptor, name = tempfile.mkstemp(prefix=".pending-", dir=self.root)
+            descriptor, name = tempfile.mkstemp(
+                prefix=".pending-", dir=_io_path(self.root)
+            )
             temporary = Path(name)
             digest = hashlib.sha256()
             length = 0

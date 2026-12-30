@@ -1092,6 +1092,7 @@ def _load_run_spec(
     *,
     document_reader: Callable[[Path], object],
     cache_policy_version: CachePolicyVersion | None = None,
+    observe_path: Callable[[Path, Path], None] | None = None,
 ) -> RunSpecification:
     """Resolve a run using a caller-owned, verified document reader.
 
@@ -1099,22 +1100,29 @@ def _load_run_spec(
     capture referenced documents before parsing without changing resolution or
     assessment validation. The public loader retains its existing behavior.
     """
+
+    def relative_path(value: str | Path, source: Path) -> Path:
+        resolved = _relative_path(value, source)
+        if observe_path is not None:
+            observe_path(source.parent / value, resolved)
+        return resolved
+
     source = Path(path).resolve()
     data = _mapping(document_reader(source), source)
     for field in ("input", "pairs", "pair_presentations"):
         value = data.get(field)
         if isinstance(value, (str, Path)):
-            data[field] = {"path": _relative_path(value, source)}
+            data[field] = {"path": relative_path(value, source)}
         elif isinstance(value, dict):
             reference = _mapping(cast(dict[object, object], value), source)
             if isinstance(reference.get("path"), (str, Path)):
-                reference["path"] = _relative_path(
+                reference["path"] = relative_path(
                     cast(str | Path, reference["path"]), source
                 )
             data[field] = reference
     rubric = data.get("rubric")
     if isinstance(rubric, (str, Path)):
-        target = _relative_path(rubric, source)
+        target = relative_path(rubric, source)
         try:
             data["rubric"] = Rubric.model_validate(document_reader(target))
         except ValidationError as exc:
@@ -1126,7 +1134,7 @@ def _load_run_spec(
         ):
             reference = data.get(field)
             if isinstance(reference, (str, Path)):
-                target = _relative_path(reference, source)
+                target = relative_path(reference, source)
                 try:
                     document = document_type.model_validate(document_reader(target))
                 except ValidationError as exc:
@@ -1142,13 +1150,13 @@ def _load_run_spec(
         if isinstance(prompt, dict):
             prompt_data = _mapping(cast(dict[object, object], prompt), source)
             if isinstance(prompt_data.get("file"), (str, Path)):
-                prompt_data["file"] = _relative_path(
+                prompt_data["file"] = relative_path(
                     cast(str | Path, prompt_data["file"]), source
                 )
             data["prompt"] = prompt_data
         output = data.get("output_path", "run-data")
         if isinstance(output, (str, Path)):
-            data["output_path"] = _relative_path(output, source)
+            data["output_path"] = relative_path(output, source)
         return validate_run_spec(data, _cache_policy_version=cache_policy_version)
     except ValidationError as exc:
         raise ConfigurationError(f"{source}: {_validation_message(exc)}") from exc

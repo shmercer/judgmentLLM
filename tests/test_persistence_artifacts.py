@@ -2,6 +2,7 @@
 
 import errno
 import os
+import shutil
 import stat
 import sys
 from collections.abc import Generator
@@ -20,7 +21,7 @@ from judgmentllm.persistence.models import (
     ArtifactIntegrityError,
     PersistenceError,
 )
-from judgmentllm.persistence.namespace import rename_directory_exclusive
+from judgmentllm.persistence.namespace import native_io_path, rename_directory_exclusive
 
 
 def test_publish_reopen_read_and_reuse_exact_bytes(tmp_path: Path) -> None:
@@ -36,6 +37,28 @@ def test_publish_reopen_read_and_reuse_exact_bytes(tmp_path: Path) -> None:
     assert ArtifactStore(tmp_path).read(identity) == data
     assert store.put(data) == identity
     assert list(tmp_path.rglob(".pending-*")) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Legacy Windows path limits")
+def test_stage_publish_and_remove_long_windows_paths(tmp_path: Path) -> None:
+    # The store itself fits in an ordinary Win32 path. Its temporary filename
+    # and content-addressed object both cross that boundary.
+    base = tmp_path.resolve()
+    root = base / ("s" * (249 - len(str(base)) - 1))
+    assert len(str(root)) == 249
+    native_io_path(root).mkdir()
+    try:
+        store = ArtifactStore(root, create=False, bounded_reads=True)
+        data = b"synthetic durable bytes"
+        with store.staged_stream((data,)) as staged:
+            temporary = staged.verify()
+            assert len(str(temporary)) >= 260
+            identity = staged.publish()
+        assert not native_io_path(temporary).exists()
+        assert store.read(identity) == data
+        assert ArtifactStore(root, create=False).read(identity) == data
+    finally:
+        shutil.rmtree(native_io_path(root))
 
 
 def test_empty_artifact_and_distinct_newlines(tmp_path: Path) -> None:

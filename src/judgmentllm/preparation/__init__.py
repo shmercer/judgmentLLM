@@ -45,7 +45,7 @@ from judgmentllm.config import (
     validate_run_spec_json,
 )
 from judgmentllm.gemini_batch_capacity import GeminiBatchStudyCapacityV1
-from judgmentllm.io import _revalidate_record  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.io import InputError, _revalidate_record  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.native_selection import NativeExecutionScopeUnavailable
 from judgmentllm.output_commitments import resolve_schema_selection
@@ -76,6 +76,7 @@ from judgmentllm.persistence.sources import SourceRecord
 from judgmentllm.planning import CapabilityProfile, ValidationIssue, plan_run
 from judgmentllm.preparation.capture import SourceBuilder as _Builder  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.freezing import (
+    AuthoredInputInvalid,
     FileGenerationWitnesses,
     FileSignature,
     PreparationError,
@@ -519,6 +520,7 @@ def prepare_run(
     | None = None,
     _managed_scope: ExitStack | None = None,
     _managed_live_auto: bool | None = None,
+    _before_seal: Callable[[], None] | None = None,
 ) -> PreparedRun:
     """Freeze, validate, index and seal a new run under exclusive OS ownership.
 
@@ -1237,6 +1239,8 @@ def prepare_run(
             # before the short sealing transaction; never adopt a new generation.
             for source in manifest.sources:
                 require_signature(Path(source.original_location), source.generation)
+            if _before_seal is not None:
+                _before_seal()
             repository.seal_run(run_id, ManifestReference(artifact=artifact))
             _checkpoint("manifest_sealed")
         if prepared is None:
@@ -1269,6 +1273,10 @@ def prepare_run(
             repository.close()
         if isinstance(error, NativeExecutionScopeUnavailable):
             raise
+        if isinstance(error, InputError):
+            raise AuthoredInputInvalid(
+                "An authored response or pair input is invalid or unreadable."
+            ) from None
         if isinstance(error, (OSError, ValueError, yaml.YAMLError)):
             raise PreparationError(
                 "source/configuration validation failed during preparation"

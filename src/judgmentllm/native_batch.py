@@ -382,6 +382,7 @@ def _prepare_batch(
     progress: BatchProgress | None = None,
     automatic_retry: bool = False,
     _legacy_gemini_fixture: bool = False,
+    _before_seal: Callable[[], None] | None = None,
 ) -> BatchRunStatusV1:
     """Allow targeted partitions only for developer-staged preparation."""
     with (
@@ -451,6 +452,9 @@ def _prepare_batch(
                 "OpenAI job options require ordinary OpenAI Batch preparation"
             )
         root = discover_store(store, spec)
+        from judgmentllm.project_runs import require_verified_batch_store
+
+        require_verified_batch_store(root)
         managed = directory_uses_authority(root)
         configured_retry = (
             not isinstance(spec, RunSpecV4) and spec.execution.automatic_retry
@@ -621,6 +625,7 @@ def _prepare_batch(
             _gemini_stream_result_file=gemini_stream_result_file,
             _batch_phase=(lambda stage: report(stage, None)) if report else None,
             _managed_scope=scope if managed else None,
+            _before_seal=_before_seal,
         ):
             pass
         scope.close()
