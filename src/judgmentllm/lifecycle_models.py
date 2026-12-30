@@ -40,7 +40,11 @@ ErrorCategory = Literal[
     "interrupted",
     "internal",
 ]
-ErrorReason = Literal["batch_approval_expired", "batch_create_proof_mismatch"]
+ErrorReason = Literal[
+    "batch_approval_expired",
+    "batch_create_proof_mismatch",
+    "saved_request_reconstruction_failed",
+]
 
 
 class LifecycleError(RuntimeError):

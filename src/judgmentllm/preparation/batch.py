@@ -30,6 +30,11 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.cache_policy import OPENAI_RESPONSES_BATCH_NATIVE_MODELS
 from judgmentllm.config import RunSpecification, RunSpecV3
+from judgmentllm.exemplar_rendering import (
+    capture_exemplar_spans,
+    retained_exemplar_blocks,
+    use_retained_exemplar_blocks,
+)
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ResponseItem
 from judgmentllm.output_commitments import SchemaSelectionV2
@@ -64,7 +69,11 @@ from judgmentllm.preparation.manifest import (
 from judgmentllm.preparation.native import _input_ids  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.session import _render_request, _request_dependency  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.production_prompts import RenderedProductionPromptV1
-from judgmentllm.prompts import RenderedAssessmentPrompt
+from judgmentllm.prompts import (
+    RenderedAssessmentPrompt,
+    _exemplar_text,  # pyright: ignore[reportPrivateUsage]
+    _ProtectedSpan,  # pyright: ignore[reportPrivateUsage]
+)
 from judgmentllm.providers.batch_protocol import BatchPreparedRequest, BatchUpload
 from judgmentllm.providers.protocol import PreparedRequestV2
 
@@ -766,7 +775,15 @@ def reconstruct(
         prepared.manifest.run_id, member.attempt_id
     )
     dependency = subset_dependency(dependency, selected)
-    rendered = prepared.render_attempt(dependency)
+    with capture_exemplar_spans(
+        enabled=prepared.manifest.capture == "full" and bool(prepared.spec.exemplars)
+    ) as spans:
+        rendered = prepared.render_attempt(dependency)
+    if spans and bytes_digest(rendered.text.encode("utf-8")) != member.prompt.sha256:
+        with use_retained_exemplar_blocks(
+            _retained_member_exemplars(prepared, member, spans)
+        ):
+            rendered = prepared.render_attempt(dependency)
     from judgmentllm.anthropic_batch_transport import ANTHROPIC_BATCH_NATIVE_MODELS
 
     manifest = prepared.manifest
@@ -860,7 +877,63 @@ def _verify_gemini_artifact(
     prepared.retained_content.verify(identity)
 
 
+def _retained_member_exemplars(
+    prepared: PreparedRun, member: BatchMemberV1, spans: list[_ProtectedSpan]
+) -> dict[str, str]:
+    try:
+        return retained_exemplar_blocks(
+            prepared.spec.exemplars,
+            prepared.retained_content.read(member.prompt),
+            spans,
+        )
+    except ValueError:
+        return {}
+
+
 def reconstruct_gemini_member(
+    prepared: PreparedRun,
+    member: BatchMemberV1,
+    request: PlannedRequest,
+    *,
+    active_legacy_gemini: bool = False,
+) -> GeminiCompiledMember:
+    # Keep the owned historical V16 reconstruction and its acceptance
+    # boundary identical. The protected-span recovery is for its reader.
+    if active_legacy_gemini:
+        with use_retained_exemplar_blocks(
+            {
+                example.exemplar_id: _exemplar_text(example)
+                for example in prepared.spec.exemplars
+            }
+        ):
+            compiled = _compile_gemini_member(prepared, member, request)
+    else:
+        with capture_exemplar_spans(
+            enabled=prepared.manifest.capture == "full"
+            and bool(prepared.spec.exemplars)
+        ) as spans:
+            compiled = _compile_gemini_member(prepared, member, request)
+        if (len(compiled.row), bytes_digest(compiled.row)) != (
+            member.row_bytes,
+            member.row_sha256,
+        ) and spans:
+            with use_retained_exemplar_blocks(
+                _retained_member_exemplars(prepared, member, spans)
+            ):
+                compiled = _compile_gemini_member(prepared, member, request)
+    if (len(compiled.row), bytes_digest(compiled.row)) != (
+        member.row_bytes,
+        member.row_sha256,
+    ):
+        raise IntegrityError("Gemini Batch row differs from the source plan")
+    if compiled.output_commitment_sha256 != member.output_commitment_sha256:
+        raise IntegrityError(
+            "Gemini Batch member output commitment differs from its seal"
+        )
+    return compiled
+
+
+def _compile_gemini_member(
     prepared: PreparedRun, member: BatchMemberV1, request: PlannedRequest
 ) -> GeminiCompiledMember:
     from judgmentllm.gemini_batch_transport import compile_member
@@ -884,15 +957,6 @@ def reconstruct_gemini_member(
             member_key=member.member_key,
             template=prepared.template,
             ordinary=ordinary_gemini_batch(prepared.manifest),
-        )
-    if (len(compiled.row), bytes_digest(compiled.row)) != (
-        member.row_bytes,
-        member.row_sha256,
-    ):
-        raise IntegrityError("Gemini Batch row differs from the source plan")
-    if compiled.output_commitment_sha256 != member.output_commitment_sha256:
-        raise IntegrityError(
-            "Gemini Batch member output commitment differs from its seal"
         )
     return compiled
 
@@ -1187,7 +1251,10 @@ def iter_verified_batch_shards(
 
 
 def verify_batches(
-    prepared: PreparedRun, *, artifacts: ArtifactStore | None = None
+    prepared: PreparedRun,
+    *,
+    artifacts: ArtifactStore | None = None,
+    active_gemini: bool = False,
 ) -> None:
     manifest = prepared.manifest
     if not isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15):
@@ -1361,7 +1428,11 @@ def verify_batches(
                         "Gemini Batch attempt identity differs from the source plan"
                     )
                 compiled = reconstruct_gemini_member(
-                    prepared, member, dependency.request
+                    prepared,
+                    member,
+                    dependency.request,
+                    active_legacy_gemini=active_gemini
+                    and type(manifest) is ExecutableRunManifestV16,
                 )
                 size = len(compiled.row)
                 if size > limits.max_input_bytes:

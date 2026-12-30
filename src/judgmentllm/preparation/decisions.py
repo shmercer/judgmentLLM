@@ -707,7 +707,11 @@ class DecisionsPreparedRun(PreparedRun):
             )
         return wire
 
-    def verify_transport_index(self) -> None:
+    def verify_transport_index(self, *, active_gemini: bool = False) -> None:
+        if active_gemini:
+            raise PreparationError(
+                "Gemini Batch verification does not apply to Decisions."
+            )
         assert isinstance(self.manifest, ExecutableRunManifestV8)
         for _ in iter_initial_decisions_commitments(
             self.repository, self.manifest, self.retained_content

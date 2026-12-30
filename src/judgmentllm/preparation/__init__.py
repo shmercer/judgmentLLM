@@ -2190,6 +2190,8 @@ def _reopen_prepared_run(
                     pass
                 for _ in retry_shards(repository, manifest):
                     pass
+            elif gemini_owner_token is not None:
+                PreparedRun.verify_transport_index(prepared, active_gemini=True)
             else:
                 prepared.verify_transport_index()
             # Independently reparse every locator before completing an interrupted

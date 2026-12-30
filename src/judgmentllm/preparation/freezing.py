@@ -31,6 +31,10 @@ class PreparationError(IntegrityError):
     """Safe preparation diagnostic, deliberately excluding source content."""
 
 
+class SealedRequestReconstructionError(PreparationError):
+    """A verified request identity could not be reconstructed for delivery."""
+
+
 class FileSignature(ExecutionModel):
     """File identity/generation metadata, never an exact content identity.
 

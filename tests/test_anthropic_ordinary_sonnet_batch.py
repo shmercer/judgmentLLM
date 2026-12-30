@@ -523,7 +523,8 @@ def direct_lifecycle(
             spec["exemplars"][1]["text"]
         )
         for exemplar in spec["exemplars"]:
-            assert f"Scores: {json.dumps(exemplar['scores'])}" in prompt
+            scores = json.dumps(exemplar["scores"], ensure_ascii=False, sort_keys=True)
+            assert f"Scores: {scores}" in prompt
         assert "It introduces the topic." in prompt
 
     output_tokens = cap - 1 if model == HAIKU and reasoning else 3
