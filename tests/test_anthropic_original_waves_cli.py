@@ -108,7 +108,7 @@ def test_study_haiku_default_reasoning_forwards_order(
     config["input"] = {"path": str(authored), "format": "jsonl"}
     service, scope, manifest = prepare_case(tmp_path, config)
     assert json.loads(manifest.read_bytes())["batch_shard_count"] == 2
-    ordinary(tmp_path, "batch", "submit", *scope)
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
     assert _posts(service) == [("POST", BATCH)]
     [request] = json.loads(service.body())["requests"]
     params = request["params"]
