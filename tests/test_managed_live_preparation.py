@@ -15,8 +15,13 @@ import test_gemini_lifecycle as gemini_fixture
 import test_openai_lifecycle as openai_fixture
 from pydantic import ValidationError
 
-from judgmentllm.config import RunSpecV3, validate_run_spec
-from judgmentllm.lifecycle import _production_context, _profile
+from judgmentllm import production_registry, production_transport
+from judgmentllm.config import GenerationSpec, RunSpecV3, validate_run_spec
+from judgmentllm.lifecycle import (
+    _production_context,
+    _profile,
+    prepare_managed_generative_live,
+)
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_repository import authority_repository
 from judgmentllm.persistence.authority_runtime import (
@@ -334,3 +339,42 @@ def test_legacy_generative_reconstruction_requires_retained_committed_bytes(
     with authority_repository(catalog, read_only=True) as repository:
         assert list(repository.iter_attempts("original")) == [original]
         assert not list(repository.iter_submissions("original"))
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_documented_responses_scope_excludes_managed_automatic_retry(
+    home_store: Path, monkeypatch: pytest.MonkeyPatch, automatic: bool
+) -> None:
+    original = openai_fixture.production_spec(home_store / "inputs", explanations=False)
+    spec = original.model_copy(
+        update={
+            "account_scope": None,
+            "generation": GenerationSpec(max_output_tokens=64),
+            "prompt": original.prompt.model_copy(
+                update={
+                    "structured_output": "native",
+                    "native_mechanism": "openai.responses.text.format",
+                }
+            ),
+        }
+    )
+    config = home_store / "spec.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    lookups: list[object] = []
+
+    def observe(scope: object) -> None:
+        lookups.append(scope)
+
+    monkeypatch.setattr(production_registry, "_profile_for", observe)
+    monkeypatch.setattr(production_transport, "_profile_for", observe)
+    root = home_store / "store"
+    result = prepare_managed_generative_live(
+        config, run_id="documented-live", store=root, automatic_retry=automatic
+    )
+    assert result.generative_run is not None
+    with authority_repository(root, read_only=True) as repository:
+        manifest = _load_manifest(repository, "documented-live", unsealed=False)
+        assert manifest.managed_live_retry is not None
+        assert manifest.managed_live_retry.automatic_retry == automatic
+        assert not list(repository.iter_submissions("documented-live"))
+    assert bool(lookups) == automatic

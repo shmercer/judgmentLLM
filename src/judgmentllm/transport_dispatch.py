@@ -73,6 +73,9 @@ def context_digest(
     | AnthropicProductionContext
     | vertex_types.VertexProductionContext
     | gemini_types.GeminiProductionContext,
+    *,
+    spec: RunSpecV3 | None = None,
+    frozen_digest: str | None = None,
 ) -> str:
     if context_protocol(context) == "vertex":
         from judgmentllm.vertex_transport import production_context_digest
@@ -95,10 +98,15 @@ def context_digest(
     if context_protocol(context) == "production":
         from judgmentllm.production_transport import (
             ProductionContext,
+            documented_responses_live,
             production_context_digest,
         )
 
         assert isinstance(context, ProductionContext)
+        if spec is not None and documented_responses_live(spec, context):
+            digest = production_context_digest(context, profile_independent=True)
+            if frozen_digest is None or frozen_digest == digest:
+                return digest
         return production_context_digest(context)
     from judgmentllm.transport import TransportContext, transport_context_digest
 

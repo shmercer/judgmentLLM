@@ -124,6 +124,7 @@ class ProductionContext:
     kind: ProductionContextKind = "openai-production-v1"
     qualification_plan_sha256: str | None = None
     source_commit: str | None = None
+    managed_live_automatic_retry: bool = False
 
     @property
     def api_scope(self) -> Literal["openai-v1"]:
@@ -162,6 +163,10 @@ def _checked_context(context: ProductionContext) -> ProductionContext:
     ):
         raise TransportIntegrityError()
     qualifier = context.kind != "openai-production-v1"
+    if type(context.managed_live_automatic_retry) is not bool or (
+        qualifier and context.managed_live_automatic_retry
+    ):
+        raise TransportIntegrityError()
     if qualifier != (context.source_commit is not None):
         raise TransportIntegrityError()
     if context.source_commit is not None and not re.fullmatch(
@@ -181,6 +186,7 @@ def _checked_context(context: ProductionContext) -> ProductionContext:
         kind=context.kind,
         qualification_plan_sha256=context.qualification_plan_sha256,
         source_commit=context.source_commit,
+        managed_live_automatic_retry=context.managed_live_automatic_retry,
     )
 
 
@@ -195,11 +201,16 @@ def production_context(spec: RunSpecV3) -> ProductionContext:
 
 
 def production_context_for_identity(
-    provider: str, endpoint: str, model: str
+    provider: str,
+    endpoint: str,
+    model: str,
+    *,
+    managed_live_automatic_retry: bool = False,
 ) -> ProductionContext:
     """Create exact credential-free scope before reopening frozen sources."""
     return _checked_context(
         ProductionContext(
+            managed_live_automatic_retry=managed_live_automatic_retry,
             scope=NativeProjectionScopeV1(
                 provider=provider,
                 endpoint=endpoint,
@@ -207,7 +218,7 @@ def production_context_for_identity(
                 model_scope="exact",
                 sdk_package="openai",
                 sdk_version=OPENAI_PRODUCTION_SDK_VERSION,
-            )
+            ),
         )
     )
 
@@ -229,8 +240,29 @@ def _qualification_context(  # pyright: ignore[reportUnusedFunction]
     )
 
 
-def _authority_sha256(context: ProductionContext) -> str:
-    profile = _profile_for(context.scope)
+def documented_responses_live(spec: RunSpecV3, context: ProductionContext) -> bool:
+    """Select the ordinary explicit, cache-off Responses live slice."""
+    return (
+        context.kind == "openai-production-v1"
+        and not context.managed_live_automatic_retry
+        and (spec.provider, spec.endpoint) == ("openai", "responses")
+        and spec.execution.mode == "live"
+        and spec.execution.tier in (None, "default")
+        and spec.execution.cache_policy == "off"
+        and spec.cache_policy_version == 2
+        and spec.account_scope is None
+        and spec.prompt.structured_output == "native"
+        and spec.prompt.native_mechanism == "openai.responses.text.format"
+        and spec.generation is not None
+        and spec.generation.max_output_tokens is not None
+    )
+
+
+def _authority_sha256(
+    context: ProductionContext, *, profile_independent: bool = False
+) -> str:
+    # Preserve the serialized null in the original v1 identity domain.
+    profile = None if profile_independent else _profile_for(context.scope)
     return semantic_digest(
         "openai-production-authority-v1",
         {
@@ -242,7 +274,9 @@ def _authority_sha256(context: ProductionContext) -> str:
     )
 
 
-def production_context_digest(context: ProductionContext) -> str:
+def production_context_digest(
+    context: ProductionContext, *, profile_independent: bool = False
+) -> str:
     """Immutable exact-scope registry/context identity, containing no secrets."""
     try:
         checked = _checked_context(context)
@@ -251,7 +285,9 @@ def production_context_digest(context: ProductionContext) -> str:
             {
                 "scope": checked.scope,
                 "api_scope": OPENAI_API_SCOPE,
-                "authority_sha256": _authority_sha256(checked),
+                "authority_sha256": _authority_sha256(
+                    checked, profile_independent=profile_independent
+                ),
             },
         )
     except (ValueError, TypeError, AttributeError, RecursionError):
@@ -310,7 +346,11 @@ def _support(
     features: tuple[NativeFeature, ...],
     service: ServicePolicyV2 | None = None,
     generation: GenerationSpec | None = None,
+    *,
+    profile_independent: bool = False,
 ) -> Literal["supported", "unsupported", "unknown"]:
+    if profile_independent:
+        return "unknown"
     profile = _profile_for(context.scope)
     if profile is not None and not qualified_service(
         service, profile.service_scopes, features
@@ -335,6 +375,8 @@ def _verify_selection(
     context: ProductionContext,
     parent: TransportCommitmentV2 | None,
     service: ServicePolicyV2 | None = None,
+    *,
+    profile_independent: bool = False,
 ) -> None:
     expected_route = (
         "openai.responses.text.format"
@@ -342,9 +384,10 @@ def _verify_selection(
         else "openai.chat.response_format"
     )
     qualifier = context.kind != "openai-production-v1" or spec.cache_policy_version == 3
+    profile = None if profile_independent else _profile_for(context.scope)
     documented = (
         ordinary_native_authority(spec, context.scope, contract, service)
-        if not qualifier and _profile_for(context.scope) is None
+        if not qualifier and profile is None
         else None
     )
     authority_kind = (
@@ -353,14 +396,18 @@ def _verify_selection(
         else "documented"
         if documented is not None
         else "reviewed"
-        if _profile_for(context.scope) is not None
+        if profile is not None
         else "unqualified"
     )
     if (
         selection.policy != spec.prompt.structured_output
         or selection.requested_mechanism != spec.prompt.native_mechanism
         or selection.features != _features(contract)
-        or selection.authority_sha256 != (documented or _authority_sha256(context))
+        or selection.authority_sha256
+        != (
+            documented
+            or _authority_sha256(context, profile_independent=profile_independent)
+        )
         or selection.authority_kind != authority_kind
         or selection.mechanism not in {"text", expected_route}
         or (parent is None) != (selection.parent_commitment_sha256 is None)
@@ -378,7 +425,13 @@ def _verify_selection(
     support = (
         "unknown"
         if spec.cache_policy_version == 3
-        else _support(context, selection.features, service, spec.generation)
+        else _support(
+            context,
+            selection.features,
+            service,
+            spec.generation,
+            profile_independent=profile_independent,
+        )
     )
     if documented is not None:
         support = "supported"
@@ -410,18 +463,27 @@ def _selection(
     context: ProductionContext,
     parent: TransportCommitmentV2 | None,
     service: ServicePolicyV2 | None = None,
+    *,
+    profile_independent: bool = False,
 ) -> ProductionSelectionV1:
     policy = spec.prompt.structured_output
     features = _features(contract)
     support = (
         "unknown"
         if spec.cache_policy_version == 3
-        else _support(context, features, service, spec.generation)
+        else _support(
+            context,
+            features,
+            service,
+            spec.generation,
+            profile_independent=profile_independent,
+        )
     )
     qualifier = context.kind != "openai-production-v1" or spec.cache_policy_version == 3
+    profile = None if profile_independent else _profile_for(context.scope)
     documented = (
         ordinary_native_authority(spec, context.scope, contract, service)
-        if not qualifier and _profile_for(context.scope) is None
+        if not qualifier and profile is None
         else None
     )
     if documented is not None:
@@ -454,13 +516,22 @@ def _selection(
         else "documented"
         if documented is not None
         else "reviewed"
-        if _profile_for(context.scope) is not None
+        if profile is not None
         else "unqualified",
         features=features,
-        authority_sha256=documented or _authority_sha256(context),
+        authority_sha256=documented
+        or _authority_sha256(context, profile_independent=profile_independent),
         parent_commitment_sha256=None if parent is None else parent.commitment_sha256,
     )
-    _verify_selection(result, spec, contract, context, parent, service)
+    _verify_selection(
+        result,
+        spec,
+        contract,
+        context,
+        parent,
+        service,
+        profile_independent=profile_independent,
+    )
     return result
 
 
@@ -671,7 +742,23 @@ def _build_output_commitment_v4(
 ) -> OutputCommitmentV4:
     """Select once, or verify an original frozen choice without resolving auto."""
     context = _checked_context(context)
-    _validate_scope(spec, context)
+    original_selection = (
+        frozen_selection
+        if frozen_selection is not None
+        else inherited_commitment.selection
+        if inherited_commitment is not None
+        else None
+    )
+    profile_independent = documented_responses_live(spec, context) and (
+        original_selection is None or original_selection.authority_kind == "documented"
+    )
+    _validate_scope(
+        spec,
+        context,
+        profile_independent=profile_independent
+        and inherited_commitment is None
+        and (original_selection is None or original_selection.kind != "inherited"),
+    )
     if inherited_commitment is not None:
         service_policy_version = 1 if inherited_commitment.service_policy is None else 2
     service = resolve_service_policy(spec, service_policy_version)
@@ -688,7 +775,7 @@ def _build_output_commitment_v4(
         spec.cache_policy_version != 3 or context.kind != "openai-production-v1"
     ):
         raise ValueError("explicit caching cannot use a historical or harness scope")
-    profile = _profile_for(context.scope)
+    profile = None if profile_independent else _profile_for(context.scope)
     validate_service_support(
         service,
         () if profile is None else profile.service_scopes,
@@ -705,11 +792,26 @@ def _build_output_commitment_v4(
         else presentation_version,
     )
     selection = (
-        _selection(spec, contract, context, inherited_commitment, service)
+        _selection(
+            spec,
+            contract,
+            context,
+            inherited_commitment,
+            service,
+            profile_independent=profile_independent,
+        )
         if frozen_selection is None
         else ProductionSelectionV1.model_validate(dict(frozen_selection))
     )
-    _verify_selection(selection, spec, contract, context, inherited_commitment, service)
+    _verify_selection(
+        selection,
+        spec,
+        contract,
+        context,
+        inherited_commitment,
+        service,
+        profile_independent=profile_independent,
+    )
     projection = (
         None
         if selection.mechanism == "text"
@@ -743,7 +845,9 @@ def _build_output_commitment_v4(
         if projection is None
         else projection.format_fragment_text,
         repetition="canonical_neutral" if projection is None else "omit",
-        context_sha256=production_context_digest(context),
+        context_sha256=production_context_digest(
+            context, profile_independent=profile_independent
+        ),
     )
 
 
@@ -1066,6 +1170,26 @@ class PreparedRequestV4(PreparedRequest, _TransportModel):
     transport_commitment: TransportCommitmentV2
     rendered_text: str = Field(repr=False)
 
+    @property
+    def uses_documented_responses_live(self) -> bool:
+        """Recover the bounded identity choice from the verified wire commitment."""
+        receipt = self.transport_commitment
+        service = receipt.service_policy
+        return (
+            receipt.context_kind == "openai-production-v1"
+            and (self.provider, self.endpoint) == ("openai", "responses")
+            and not receipt.bulk_live
+            and receipt.cache_policy_version == 2
+            and receipt.selection.policy == "native"
+            and receipt.selection.authority_kind == "documented"
+            and receipt.mechanism == "openai.responses.text.format"
+            and service is not None
+            and service.wire_tier == "default"
+            and service.account_scope is None
+            and self.generation is not None
+            and self.generation.max_output_tokens is not None
+        )
+
     @model_validator(mode="after")
     def exact_production_body(self) -> PreparedRequestV4:
         output = self.output_commitment
@@ -1168,7 +1292,9 @@ def cache_candidate_capabilities(
     )
 
 
-def _validate_scope(spec: RunSpecV3, context: ProductionContext) -> None:
+def _validate_scope(
+    spec: RunSpecV3, context: ProductionContext, *, profile_independent: bool
+) -> None:
     checked = validate_run_spec(spec)
     if not isinstance(checked, RunSpecV3) or (
         checked.provider,
@@ -1193,7 +1319,11 @@ def _validate_scope(spec: RunSpecV3, context: ProductionContext) -> None:
         generation_profile = generation_capabilities(
             checked,
             context.scope,
-            production_generation_capabilities(context.scope)
+            (
+                None
+                if profile_independent
+                else production_generation_capabilities(context.scope)
+            )
             or (
                 openai_native_generation_capabilities(checked, context.scope)
                 if context.kind == "openai-production-v1"
@@ -1231,12 +1361,29 @@ def prepare_production_request(
         original = (spec, dependency, identity, context)
         spec, dependency, identity, context = deepcopy(original)
         context = _checked_context(context)
-        _validate_scope(spec, context)
-        context_digest = production_context_digest(context)
+        if parent is not None:
+            parent = TransportCommitmentV2.model_validate(dict(parent))
+        if frozen is not None:
+            frozen = TransportCommitmentV2.model_validate(dict(frozen))
+        historical = frozen if frozen is not None else parent
+        profile_independent = documented_responses_live(spec, context) and (
+            historical is None or historical.selection.authority_kind == "documented"
+        )
+        # Replay a reviewed original and reconsider retry generation with the
+        # established validator. The recorded authority still owns the seal.
+        _validate_scope(
+            spec,
+            context,
+            profile_independent=profile_independent
+            and parent is None
+            and (frozen is None or frozen.parent_commitment_sha256 is None),
+        )
+        context_digest = production_context_digest(
+            context, profile_independent=profile_independent
+        )
         if identity.request_uid != dependency.request.request_uid:
             raise TransportIntegrityError()
         if parent is not None:
-            parent = TransportCommitmentV2.model_validate(dict(parent))
             if (
                 parent.identity.run_id != identity.run_id
                 or parent.identity.request_uid != identity.request_uid
@@ -1249,10 +1396,8 @@ def prepare_production_request(
             ):
                 raise TransportIntegrityError()
         if frozen is not None:
-            frozen = TransportCommitmentV2.model_validate(dict(frozen))
             if frozen.identity != identity or frozen.context_sha256 != context_digest:
                 raise TransportIntegrityError()
-        historical = frozen if frozen is not None else parent
         if historical is not None:
             historical_spec = validate_run_spec(
                 spec, _cache_policy_version=historical.cache_policy_version
@@ -1343,7 +1488,10 @@ def prepare_production_request(
         )
         if (
             token != _preparation_token(original)
-            or production_context_digest(original[3]) != context_digest
+            or production_context_digest(
+                original[3], profile_independent=profile_independent
+            )
+            != context_digest
         ):
             raise TransportIntegrityError()
         return prepared

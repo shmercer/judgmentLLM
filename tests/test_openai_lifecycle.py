@@ -13,7 +13,7 @@ import pytest
 from durable_evidence_fixture import specification
 from native_transport_fixture import NativeFixtureAdapter, context_for
 
-from judgmentllm.config import RunSpecV3, load_run_spec
+from judgmentllm.config import GenerationSpec, RunSpecV3, load_run_spec
 from judgmentllm.execution import execute_run, recover_run
 from judgmentllm.execution.bulk_provenance import BulkProvenanceReport
 from judgmentllm.lifecycle import (
@@ -32,7 +32,7 @@ from judgmentllm.preparation.manifest import (
     parse_executable_manifest,
 )
 from judgmentllm.preview import preview_prompt
-from judgmentllm.production_transport import production_context
+from judgmentllm.production_transport import TransportCommitmentV2, production_context
 from judgmentllm.providers.openai import OpenAIAdapter
 from judgmentllm.providers.protocol import ProviderError
 
@@ -328,6 +328,98 @@ def test_offline_public_validation_plan_preview_without_credentials(
     assert isinstance(rendered, RenderedProductionPromptV1)
     assert rendered.renderer_version == 3
     assert "Synthetic assessment input." in rendered.text
+
+
+@pytest.mark.parametrize("model", ["gpt-6-luna", "q1-unlisted-offline-control"])
+@pytest.mark.parametrize("pairwise", [False, True])
+@pytest.mark.asyncio
+async def test_documented_responses_has_no_runtime_qualification_dependency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, pairwise: bool
+) -> None:
+    from judgmentllm import production_registry, production_transport
+    from judgmentllm.persistence.hashing import bytes_digest
+
+    def forbidden(*args: object) -> None:
+        raise AssertionError("ordinary Responses consulted qualification history")
+
+    monkeypatch.setattr(production_registry, "_profile_for", forbidden)
+    monkeypatch.setattr(production_transport, "_profile_for", forbidden)
+    original = production_spec(
+        tmp_path / "inputs", explanations=False, pairwise=pairwise
+    )
+    spec = original.model_copy(
+        update={
+            "model": model,
+            "account_scope": None,
+            "generation": GenerationSpec(max_output_tokens=64),
+            "prompt": original.prompt.model_copy(
+                update={
+                    "structured_output": "native",
+                    "native_mechanism": "openai.responses.text.format",
+                }
+            ),
+        }
+    )
+    store = tmp_path / "runtime"
+    context = production_context(spec)
+    adapter = OpenAIAdapter("responses", model, context=context)
+    assert validate_inputs(spec).valid
+    if pairwise:
+        preview = preview_prompt(spec, pair_uid="pair-0001")
+    else:
+        preview = preview_prompt(spec, item_id="001")
+    assert preview is not None
+    with prepare_run(
+        spec,
+        store=store,
+        run_id="001",
+        capabilities=adapter.capabilities(spec),
+        transport_context=context,
+    ) as prepared:
+        dependency = next(prepared.iter_request_dependencies())
+        attempt = stable_id("attempt", "001", dependency.request.request_uid, 1)
+        receipt = prepared.transport_for_attempt(attempt)
+        assert isinstance(receipt, TransportCommitmentV2)
+        assert receipt.selection.authority_kind == "documented"
+        assert receipt.scope.model == model
+
+    if pairwise:
+        output = {"winner_id": "essay_01"}
+        expected_result_count = 1
+    else:
+        assert spec.rubric is not None
+        expected_result_count = len(spec.rubric.traits)
+        output = {
+            "scores": [
+                {"trait_id": trait.trait_id, "category_label": trait.levels[0].label}
+                for trait in spec.rubric.traits
+            ]
+        }
+    calls: list[bytes] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        body = json.loads(request.content)
+        assert body["model"] == model and body["service_tier"] == "default"
+        assert body["text"]["format"]["type"] == "json_schema"
+        assert bytes_digest(request.content) == receipt.payload_sha256
+        calls.append(request.content)
+        response = envelope("responses", json.dumps(output))
+        response["model"] = model
+        return httpx2.Response(200, json=response, request=request)
+
+    adapter = OpenAIAdapter(
+        "responses", model, http_transport=httpx2.MockTransport(respond)
+    )
+    try:
+        result = await execute_run("001", store=store, adapter=adapter, spec=spec)
+        assert result.summary.successful_results == expected_result_count
+        assert not result.recovery_required
+        assert export_run_results("001", store=store, format="jsonl").files
+        await recover_run("001", store=store, adapter=adapter, spec=spec)
+        assert len(calls) == 1
+    finally:
+        await adapter.aclose()
 
 
 @pytest.mark.asyncio
