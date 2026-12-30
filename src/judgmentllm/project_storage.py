@@ -308,9 +308,12 @@ def _batch_validation_base() -> Path:
 
 
 def _reap_batch_validation_scratch(base: Path) -> None:
+    anchor = _anchor()
     for candidate in base.glob(_BATCH_SCRATCH_PREFIX + "*"):
         try:
-            namespace.verify_private_path(candidate, candidate)
+            namespace.verify_private_path(
+                candidate, anchor if base.is_relative_to(anchor) else candidate
+            )
             if not (candidate / "active").is_file():
                 continue
             with (
@@ -342,14 +345,18 @@ def batch_validation_scratch() -> Generator[Path]:
     except AuthorityVolumeError as exc:
         raise ProjectStorageError("project_publication_unsupported", str(exc)) from exc
     root = base / (_BATCH_SCRATCH_PREFIX + uuid.uuid4().hex)
-    namespace.create_private_boundary(root)
+    anchor = _anchor()
+    boundary = anchor if base.is_relative_to(anchor) else None
+    namespace.create_private_boundary(root, enclosing_boundary=boundary)
     try:
         lock = _create_lock(root, "lease")
         with _lock_descriptor(lock) as fd, catalog_lock(fd):
             with namespace.directory(root, writable=True) as private:
                 _write(private, "active", b"")
             scratch = root / "private"
-            namespace.create_private_boundary(scratch)
+            namespace.create_private_boundary(
+                scratch, enclosing_boundary=boundary or root
+            )
             yield scratch
     finally:
         try:
@@ -554,6 +561,14 @@ def _workspace(path: Path, binding: Binding | None = None) -> Path:
 
 def private_path(path: Path) -> bool:
     return path.is_relative_to(_disk_root(_anchor()) / "slots")
+
+
+def verify_private_original_path(path: Path) -> None:
+    """Check an original using its account's private authority boundary."""
+    anchor = _anchor()
+    if not path.is_relative_to(_disk_root(anchor) / "slots"):
+        raise unavailable()
+    namespace.verify_private_path(path, anchor)
 
 
 def _read_binding(path: Path, profile: Profile) -> Binding:

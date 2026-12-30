@@ -34,7 +34,6 @@ from judgmentllm.persistence.authority_runtime import (
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import NotFoundError, PersistenceError
 from judgmentllm.persistence.namespace import sync_directory_path
-from judgmentllm.persistence.project_namespace import verify_private_path
 from judgmentllm.preparation.freezing import (
     FileGenerationWitnesses,
     PreparationError,
@@ -67,6 +66,7 @@ from judgmentllm.project_storage import (
     select_catalog,
     supported,
     unavailable,
+    verify_private_original_path,
 )
 
 _Result = TypeVar("_Result", bound=StrictModel)
@@ -824,7 +824,7 @@ def _client_batch_location(
 
 def _admitted_run_id(admission: Path) -> str:
     try:
-        verify_private_path(admission, admission)
+        verify_private_original_path(admission)
         path = admission / "run-id"
         with verified_descriptor(path) as fd:
             value = os.read(fd, _MAX_ADMITTED_RUN_ID_BYTES + 1)
