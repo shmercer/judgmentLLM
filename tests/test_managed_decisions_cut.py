@@ -17,9 +17,9 @@ from contextlib import closing
 from pathlib import Path
 from time import sleep
 from typing import Any
-from uuid import uuid4
 
 import pytest
+from fixture_artifacts import windows_fixture_home
 from test_decisions_lifecycle import native_spec
 from typer.testing import CliRunner
 
@@ -55,7 +55,6 @@ from judgmentllm.lifecycle import (
     resume_run,
 )
 from judgmentllm.lifecycle_models import LifecycleError
-from judgmentllm.persistence import project_namespace
 from judgmentllm.persistence._authority_io import qualify_volume
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import ManagedCatalog
@@ -80,7 +79,6 @@ from judgmentllm.persistence.models import (
     IntegrityError,
     RetryAuthorizationError,
 )
-from judgmentllm.persistence.namespace import native_io_path
 from judgmentllm.persistence.transport_receipts import read_transport_commitment
 from judgmentllm.preparation import freezing
 from judgmentllm.preparation.decisions import (
@@ -260,14 +258,8 @@ def private_directory() -> Iterator[Path]:
     except AuthorityRuntimeError:
         pytest.skip("Managed storage requires the exact qualified native runtime")
     if sys.platform == "win32":
-        # Test projects use this directory as a synthetic account base.
-        # Give it the explicit owner ACL of a provisioned Windows base.
-        root = project_namespace.default_base() / f".cut-{uuid4().hex[:12]}"
-        project_namespace.create_private_boundary(root)
-        try:
+        with windows_fixture_home() as root:
             yield root
-        finally:
-            shutil.rmtree(native_io_path(root))
     else:
         with tempfile.TemporaryDirectory(
             prefix=".managed-cut-", dir=Path.home()
