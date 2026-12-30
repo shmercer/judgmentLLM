@@ -21,6 +21,10 @@ from judgmentllm.persistence._authority_io import (
 )
 from judgmentllm.persistence.namespace import apfs_volume_uuid, sync_directory
 
+PROJECT_PROTOCOL = "private-project-storage-v1"
+BATCH_ADMISSION_PROTOCOL = "managed-batch-admission-v1"
+ORDINARY_PROJECT_CLAIM_PROTOCOL = "ordinary-project-claim-v1"
+
 
 def supported() -> bool:
     return sys.platform == "win32" or (

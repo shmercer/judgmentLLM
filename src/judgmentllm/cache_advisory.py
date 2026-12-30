@@ -9,7 +9,7 @@ from hashlib import sha1
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from pydantic import Field
 
@@ -18,8 +18,10 @@ from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import SHA256, ArtifactIdentity, ExecutionModel
 from judgmentllm.planning import stable_id
-from judgmentllm.preparation.session import PreparedRun, RequestDependency
 from judgmentllm.production_transport import PreparedRequestV4, TransportCommitmentV2
+
+if TYPE_CHECKING:
+    from judgmentllm.preparation.session import PreparedRun, RequestDependency
 
 _TOKENIZER = "0.14.0"
 _ASSET_URL = "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken"

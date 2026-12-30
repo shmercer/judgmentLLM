@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from judgmentllm import __version__
-from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.lifecycle_errors import LifecycleError
 from judgmentllm.models import StrictModel, VersionedModel
 from judgmentllm.persistence.artifacts import open_regular_file
 from judgmentllm.persistence.authority_runtime import (
@@ -126,9 +126,15 @@ def _installed_package() -> tuple[metadata.Distribution, dict[str, str]]:
 def read_installed_identity() -> InstalledIdentityV1:
     """Read the installed wheel's metadata without hashing checkout or installed code."""
     _, hashes = _installed_package()
+    return installed_identity_for_payload(
+        semantic_digest("judgmentllm-wheel-payload-v1", hashes)
+    )
+
+
+def installed_identity_for_payload(payload: str) -> InstalledIdentityV1:
     return InstalledIdentityV1(
         package_version=__version__,
-        package_payload_sha256=semantic_digest("judgmentllm-wheel-payload-v1", hashes),
+        package_payload_sha256=payload,
         named_batch_audit_verification=NamedBatchAuditVerificationV1(
             audit_schema_versions=(1, 2, 3, 4)
         ),

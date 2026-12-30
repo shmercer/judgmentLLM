@@ -37,10 +37,16 @@ from judgmentllm.persistence.namespace import (
     rename_directory_exclusive,
     sync_directory_path,
 )
+from judgmentllm.persistence.project_namespace import (
+    BATCH_ADMISSION_PROTOCOL as BATCH_ADMISSION_PROTOCOL,
+)
+from judgmentllm.persistence.project_namespace import (
+    ORDINARY_PROJECT_CLAIM_PROTOCOL as ORDINARY_PROJECT_CLAIM_PROTOCOL,
+)
+from judgmentllm.persistence.project_namespace import (
+    PROJECT_PROTOCOL as PROJECT_PROTOCOL,
+)
 
-PROJECT_PROTOCOL = "private-project-storage-v1"
-BATCH_ADMISSION_PROTOCOL = "managed-batch-admission-v1"
-ORDINARY_PROJECT_CLAIM_PROTOCOL = "ordinary-project-claim-v1"
 PROJECT_MARKER = ".judgmentllm-project-v1"
 _PROJECT_MARKER_PREFIX = ".judgmentllm-project-"
 _LEGACY_MARKER = "authority-v1.json"

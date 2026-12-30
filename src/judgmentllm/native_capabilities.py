@@ -1,10 +1,10 @@
 """Documented native assessment support, separate from study acceptance."""
 
-from typing import Literal
-
 from judgmentllm.config import GenerationSpec, RunSpecV3
+from judgmentllm.execution_information import (
+    ExecutionCapabilitiesV1 as ExecutionCapabilitiesV1,
+)
 from judgmentllm.generation import GenerationCapabilities, GenerationParameterCapability
-from judgmentllm.models import StrictModel
 from judgmentllm.native_schema import NativeProjectionScopeV1
 from judgmentllm.native_selection import NativeFeature, _features  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.output_contracts import AssessmentOutputContract, RubricOutputContract
@@ -51,26 +51,6 @@ _FEATURES: frozenset[NativeFeature] = frozenset(
         "pairwise_forced_choice",
     }
 )
-
-
-class ExecutionCapabilitiesV1(StrictModel):
-    """Offline discovery for clients that defer admission to the backend."""
-
-    capability_contract_version: Literal[1] = 1
-    features: tuple[str, ...] = (
-        "ordinary-native-live",
-        "ordinary-native-batch",
-        "managed-execution-controls-v1",
-        "managed-native-batch-openai-cancel-v1",
-        "managed-native-batch-anthropic-cancel-v1",
-        "bound-openai-independent-choice-v1",
-        "openai-explicit-cache-live",
-        "anthropic-explicit-cache-live",
-        "openai-explicit-cache-batch",
-        "anthropic-explicit-cache-batch",
-        "gemini-explicit-cache-live",
-        "gemini-explicit-cache-batch",
-    )
 
 
 def ordinary_native_output_defaults() -> dict[str, dict[str, str]]:

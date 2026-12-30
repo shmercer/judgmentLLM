@@ -30,6 +30,13 @@ from judgmentllm.cli_controls import (
     select_scoring_receipt,
     terminal_progress_enabled,
 )
+from judgmentllm.cli_information import (
+    execution_capabilities as execution_capability_snapshot,
+)
+from judgmentllm.cli_information import (
+    inspection_identity_snapshot,
+    optional_protocols,
+)
 from judgmentllm.config import (
     ORIGINAL_LIVE_ROUTES,
     RunSpecV2,
@@ -82,11 +89,13 @@ from judgmentllm.lifecycle import (
 )
 from judgmentllm.models import StrictModel
 from judgmentllm.native_batch import export_batch_provenance
-from judgmentllm.native_capabilities import ExecutionCapabilitiesV1
 from judgmentllm.planning import validate_run
 from judgmentllm.prepared_preview import (
+    PreparedPreviewSelection,
     preview_original_batch_request,
+    preview_original_batch_requests,
     preview_original_live_request,
+    preview_original_live_requests,
     preview_prepared_request,
 )
 from judgmentllm.preview import preview_prompt
@@ -110,11 +119,6 @@ app.add_typer(templates_app, name="templates")
 
 _register_batch_commands(app)
 
-_SCORING_RECEIPT_PROGRESS = (
-    "openai-decisions-grouped-rubric-scoring-receipt-progress-v1"
-)
-_BOUND_START_PROGRESS = "openai-decisions-grouped-rubric-bound-start-progress-v1"
-
 
 @app.callback(invoke_without_command=True)
 def main(
@@ -134,46 +138,7 @@ def main(
         typer.echo(f"judgmentllm {__version__}")
         raise typer.Exit()
     if capabilities:
-        protocols = (
-            [_SCORING_RECEIPT_PROGRESS, _BOUND_START_PROGRESS, "decisions-progress-v1"]
-            if os.name == "posix"
-            else []
-        )
-        protocols.extend(
-            (
-                "openai-responses-original-wave-wait-v1",
-                "openai-responses-study-batch-capacity-v1",
-                "openai-responses-wave-retry-v1",
-                "openai-responses-wave-retry-wait-v1",
-                "anthropic-messages-expiration-retry-v1",
-                "anthropic-messages-wave-retry-wait-v1",
-                "anthropic-messages-original-wave-wait-v1",
-                "anthropic-messages-study-capacity-v1",
-                "anthropic-messages-original-only-v1",
-                "anthropic-messages-original-audit-v1",
-                "batch-retry-request-uid-file-v1",
-                "managed-native-batch-retry-v1",
-                "managed-execution-controls-v1",
-                "managed-native-batch-openai-cancel-v1",
-                "managed-native-batch-anthropic-cancel-v1",
-                "bound-openai-independent-choice-v1",
-                "decisions-saved-run-v1",
-                "decisions-verified-delivery-v1",
-                "decisions-retry-selection-v1",
-                "managed-decisions-retry-v1",
-                "generative-original-live-v1",
-                "managed-generative-live-retry-v1",
-            )
-        )
-        if project_storage.supported():
-            protocols.extend(
-                (
-                    project_storage.PROJECT_PROTOCOL,
-                    project_storage.BATCH_ADMISSION_PROTOCOL,
-                    project_storage.ORDINARY_PROJECT_CLAIM_PROTOCOL,
-                )
-            )
-        typer.echo(json.dumps(protocols))
+        typer.echo(json.dumps(optional_protocols()))
         raise typer.Exit()
     if ctx.invoked_subcommand is None:
         typer.echo(ctx.get_help())
@@ -369,23 +334,13 @@ def installed_identity(
 @app.command("capabilities")
 def execution_capabilities(json_output: JsonOption = False) -> None:
     """Report the installed public execution contract without contacting providers."""
+    perform(execution_capability_snapshot)
 
-    def contract() -> ExecutionCapabilitiesV1:
-        value = ExecutionCapabilitiesV1()
-        if project_storage.supported():
-            value = value.model_copy(
-                update={
-                    "features": (
-                        *value.features,
-                        project_storage.PROJECT_PROTOCOL,
-                        project_storage.BATCH_ADMISSION_PROTOCOL,
-                        project_storage.ORDINARY_PROJECT_CLAIM_PROTOCOL,
-                    )
-                }
-            )
-        return value
 
-    perform(contract)
+@app.command("inspection-identity")
+def inspection_identity(json_output: JsonOption = False) -> None:
+    """Report build identity, verified runtime and offline features for inspection."""
+    perform(inspection_identity_snapshot)
 
 
 @auth_app.command("status")
@@ -1421,11 +1376,32 @@ def runs_preview(
     pair_uid: Annotated[
         str | None, typer.Option(help="Scheduled pair occurrence ID.")
     ] = None,
+    selectors_json: Annotated[
+        str | None,
+        typer.Option(help="Ordered sealed preview selectors as a bounded JSON object."),
+    ] = None,
     json_output: JsonOption = False,
 ) -> None:
     """Inspect the exact screened payload of a sealed generative preparation."""
 
     def operation():
+        if selectors_json is not None:
+            if (
+                expected_seal is None
+                or any(member is not None for member in (item_id, trait_id, pair_uid))
+                or len(selectors_json.encode("utf-8")) > 16_384
+            ):
+                raise ValueError(
+                    "Select one bounded list with the original preparation seal."
+                )
+            selection = PreparedPreviewSelection.model_validate_json(selectors_json)
+            status = _get_run_status(run, store=store, control_preflight=True)
+            preview = (
+                preview_original_batch_requests
+                if status.generative_run is None
+                else preview_original_live_requests
+            )
+            return preview(run, store=store, seal=expected_seal, selection=selection)
         status = _get_run_status(run, store=store, control_preflight=True)
         if status.generative_run is None and expected_seal is not None:
             return preview_original_batch_request(
@@ -1450,7 +1426,10 @@ def runs_preview(
             pair_uid=pair_uid,
         )
 
-    perform(operation)
+    perform(
+        operation,
+        max_response_bytes=16 * 1024 * 1024 if selectors_json is not None else None,
+    )
 
 
 @runs_app.command("list")

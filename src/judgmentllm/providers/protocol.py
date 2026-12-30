@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from typing import Any, Literal, Protocol, Self
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self
 
 from pydantic import Field, JsonValue, field_validator, model_validator
 
@@ -30,10 +30,12 @@ from judgmentllm.persistence.receipts import (
     TypeSafeRejectionEvidenceV1,
 )
 from judgmentllm.planning import CapabilityProfile
-from judgmentllm.preparation.session import RequestDependency
 from judgmentllm.prompts import RenderedAssessmentPrompt
 from judgmentllm.providers.evidence import ProviderEvidence
 from judgmentllm.results import CategoryProbability
+
+if TYPE_CHECKING:
+    from judgmentllm.preparation.session import RequestDependency
 
 
 class ProviderError(RuntimeError):

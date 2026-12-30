@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from io import UnsupportedOperation
 from pathlib import Path
 from threading import Lock, Thread
-from typing import Any, Literal, TextIO, TypeVar, cast
+from typing import Any, TextIO, TypeVar, cast
 
 import typer
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
@@ -29,6 +29,9 @@ from judgmentllm._auth import (
 from judgmentllm._batch_progress import synchronous_heartbeat
 from judgmentllm._lifecycle_store import accepted_batch_remote_jobs
 from judgmentllm.auth import CredentialStatus, CredentialStatusV2
+from judgmentllm.cli_envelope import CommandOutcome, ControlError
+from judgmentllm.cli_envelope import ControlEnvelope as ControlEnvelope
+from judgmentllm.cli_envelope import Diagnostic as Diagnostic
 from judgmentllm.lifecycle import LifecycleError, ProgressEvent, _get_run_status  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.lifecycle_models import (
     BatchProgressEventV1,
@@ -39,7 +42,7 @@ from judgmentllm.lifecycle_models import (
     RunStatus,
     RunSummary,
 )
-from judgmentllm.models import StrictModel, VersionedModel
+from judgmentllm.models import StrictModel
 from judgmentllm.persistence.models import RunState
 from judgmentllm.scoring_control import (
     ScoringControlEnvelopeV1,
@@ -51,7 +54,6 @@ from judgmentllm.scoring_control import (
 )
 from judgmentllm.storage import StorageEstimateV1, StorageWriteError
 
-CommandOutcome = Literal["ok", "partial", "error"]
 _Model = TypeVar("_Model", bound=BaseModel)
 _TERMINAL_PHASES = {
     "validate": "Validating inputs",
@@ -69,30 +71,6 @@ _TERMINAL_PHASES = {
 }
 
 
-class ControlError(StrictModel):
-    """Safe command failure information, independent of durable run status."""
-
-    model_config = ConfigDict(frozen=True)
-
-    category: ErrorCategory
-    message: str
-    retryable: bool
-
-
-class ControlEnvelope(VersionedModel):
-    """One version-1 object on lifecycle JSON-mode stdout."""
-
-    model_config = ConfigDict(frozen=True)
-
-    command: str
-    status: CommandOutcome
-    run_id: str | None = None
-    run_status: RunState | None = None
-    artifacts: dict[str, str | None]
-    data: dict[str, JsonValue]
-    error: ControlError | None = None
-
-
 class _AuthStatusReport(StrictModel):
     """Private CLI presentation record; credential material is never accepted."""
 
@@ -101,17 +79,6 @@ class _AuthStatusReport(StrictModel):
     providers: tuple[CredentialStatus | CredentialStatusV2, ...]
     required_providers: tuple[ProviderId, ...]
     requirements_met: bool
-
-
-class Diagnostic(VersionedModel):
-    """Content-free JSONL stderr record; no arbitrary exception serialization."""
-
-    model_config = ConfigDict(frozen=True)
-
-    event: Literal["diagnostic", "progress"]
-    category: str
-    message: str
-    run_id: str | None = None
 
 
 @dataclass
@@ -138,6 +105,7 @@ _LIFECYCLE = {
     "auth",
     "providers",
     "installed-identity",
+    "inspection-identity",
     "capabilities",
 }
 _USAGE = {

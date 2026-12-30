@@ -19,56 +19,18 @@ from judgmentllm.decisions.records import (
     GeminiDecisionsLimitsV4,
     TypeSafeDecisionsLimitsV3,
 )
+from judgmentllm.lifecycle_errors import ErrorCategory as ErrorCategory
+from judgmentllm.lifecycle_errors import ErrorReason as ErrorReason
+from judgmentllm.lifecycle_errors import LifecycleError as LifecycleError
 from judgmentllm.models import ID, StrictModel, VersionedModel
 from judgmentllm.output_commitments import SchemaSelectionV2
 from judgmentllm.persistence.models import SHA256, ExecutionModel, RunState
 from judgmentllm.planning import CapabilityProfile, ValidationIssue
 from judgmentllm.preparation.store_identity import PreparationIdentity
-from judgmentllm.storage import StorageEstimateV1, StorageWriteError
+from judgmentllm.storage import StorageEstimateV1
 
 Count = Annotated[int, Field(ge=0)]
 ProgressCount = Annotated[int, Field(ge=0, le=2**31 - 1)]
-
-ErrorCategory = Literal[
-    "usage",
-    "validation",
-    "unsupported_capability",
-    "retry_account_unverified",
-    "not_found",
-    "execution",
-    "partial_completion",
-    "interrupted",
-    "internal",
-]
-ErrorReason = Literal[
-    "batch_approval_expired",
-    "batch_create_proof_mismatch",
-    "saved_request_reconstruction_failed",
-]
-
-
-class LifecycleError(RuntimeError):
-    """Safe provider-neutral error; never carries assessment or exception text."""
-
-    def __init__(
-        self,
-        category: ErrorCategory,
-        message: str,
-        *,
-        retryable: bool = False,
-        run_id: str | None = None,
-        store: str | None = None,
-        reason: ErrorReason | None = None,
-        storage_failure: StorageWriteError | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.category: ErrorCategory = category
-        self.message = message
-        self.retryable = retryable
-        self.run_id = run_id
-        self.store = store
-        self.reason: ErrorReason | None = reason
-        self.storage_failure = storage_failure
 
 
 class PublicModel(StrictModel):
