@@ -856,7 +856,7 @@ def main() -> None:
                     seconds_per_byte is not None
                     or comparative_read_only
                     or os.environ.get("JUDGMENTLLM_TEST_OPENAI_CUT")
-                    == "retry_wait_clock"
+                    in {"original_wait_clock", "retry_wait_clock"}
                 ):
                     from judgmentllm import native_batch
 

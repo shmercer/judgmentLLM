@@ -91,6 +91,7 @@ def test_study_waves_settle_more_than_thirty_two_jobs(tmp_path: Path) -> None:
         "--wait-seconds",
         "180",
         study=True,
+        cut="original_wait_clock",
         timeout_seconds=190,
     )
     assert settled["batch"]["accepted_jobs"] == count

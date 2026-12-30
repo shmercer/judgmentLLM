@@ -74,6 +74,7 @@ from judgmentllm.persistence.evidence import (
 )
 from judgmentllm.persistence.hashing import bytes_digest, semantic_digest
 from judgmentllm.persistence.models import (
+    ArtifactIdentity,
     AttemptRecord,
     IntegrityError,
     RetryAuthorizationError,
@@ -124,31 +125,39 @@ def _model_windows_cut_timestamps(
     monkeypatch.setattr(freezing, "_windows_change_time_reader", lambda: change_time)
 
 
-def test_portable_stream_accepts_distinct_windows_timestamp_meanings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = ArtifactStore(tmp_path / "portable", bounded_reads=True)
+@pytest.fixture
+def portable_artifact(tmp_path: Path) -> tuple[ArtifactStore, ArtifactIdentity, Path]:
     payload = b"original\n"
+    root = tmp_path / "portable"
+    objects = root / "objects"
+    for directory in (root, objects, objects / bytes_digest(payload)[:2]):
+        directory.mkdir(mode=0o700)
+    store = ArtifactStore(root, bounded_reads=True)
     artifact = store.put(payload)
     path = store.verify(artifact)
     assert path is not None
+    return store, artifact, path
+
+
+def test_portable_stream_accepts_distinct_windows_timestamp_meanings(
+    portable_artifact: tuple[ArtifactStore, ArtifactIdentity, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, artifact, path = portable_artifact
     _model_windows_cut_timestamps(path, monkeypatch)
 
     checked = managed_cuts._checked_portable_stream  # pyright: ignore[reportPrivateUsage]
     with checked(store.root, artifact) as (stream, digest):
         actual = stream.read()
         digest(actual)
-        assert actual == payload
+        assert actual == b"original\n"
 
 
 def test_portable_stream_rejects_modeled_windows_change_time_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    portable_artifact: tuple[ArtifactStore, ArtifactIdentity, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = ArtifactStore(tmp_path / "portable", bounded_reads=True)
-    payload = b"original\n"
-    artifact = store.put(payload)
-    path = store.verify(artifact)
-    assert path is not None
+    store, artifact, path = portable_artifact
     before = path.stat()
     change_time_offset = 0
     _model_windows_cut_timestamps(
@@ -168,7 +177,22 @@ def test_portable_stream_rejects_modeled_windows_change_time_only(
     after = path.stat()
     assert after.st_mtime_ns == before.st_mtime_ns
     assert after.st_ctime_ns == before.st_ctime_ns
-    assert path.read_bytes() == payload
+    assert path.read_bytes() == b"original\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses POSIX directory permissions")
+def test_portable_stream_rejects_group_writable_ancestry(
+    portable_artifact: tuple[ArtifactStore, ArtifactIdentity, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, artifact, path = portable_artifact
+    path.parent.chmod(0o770)
+    _model_windows_cut_timestamps(path, monkeypatch)
+
+    checked = managed_cuts._checked_portable_stream  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(IntegrityError, match="trusted directory permissions"):
+        with checked(store.root, artifact):
+            pytest.fail("Opened a snapshot through a group-writable directory")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Requires Windows NTFS metadata")
@@ -215,12 +239,12 @@ def test_portable_stream_checks_native_windows_metadata(
 @pytest.mark.parametrize("windows", [False, True])
 @pytest.mark.parametrize("change", ["metadata", "leaf", "ancestor", "root"])
 def test_portable_stream_rejects_changed_original(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool, change: str
+    portable_artifact: tuple[ArtifactStore, ArtifactIdentity, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    windows: bool,
+    change: str,
 ) -> None:
-    store = ArtifactStore(tmp_path / "portable", bounded_reads=True)
-    artifact = store.put(b"original\n")
-    path = store.verify(artifact)
-    assert path is not None
+    store, artifact, path = portable_artifact
     if windows:
         _model_windows_cut_timestamps(path, monkeypatch)
 
