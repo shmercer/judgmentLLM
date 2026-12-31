@@ -110,9 +110,9 @@ from judgmentllm.preparation import (
     PreparationError,
     PreparedRun,
     RequestDependency,
-    _load_manifest,  # pyright: ignore[reportPrivateUsage]
     open_prepared_run,
     preflight_run_write,  # pyright: ignore[reportPrivateUsage]
+    sealed_responses_context,
 )
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV4,
@@ -254,21 +254,12 @@ class ExecutionSession:
                 )
             original_context_sha256 = None
             capability_resolver = adapter.capabilities
-            if (
-                isinstance(adapter, OpenAIAdapter)
-                and expected_manifest_sha256 is not None
-                and expected_manifest_sha256 == run.manifest_sha256
-            ):
-                original = _load_manifest(self.bootstrap, run_id, unsealed=False)
-                if (
-                    isinstance(original, ExecutableRunManifestV4)
-                    and original.original_live_store_sha256 is not None
-                ):
-                    original_context_sha256 = original.transport_context_sha256
-                    capability_resolver = partial(
-                        adapter.capabilities,
-                        original_context_sha256=original_context_sha256,
-                    )
+            if isinstance(adapter, OpenAIAdapter):
+                original_context_sha256 = sealed_responses_context(self.bootstrap, run)
+                capability_resolver = partial(
+                    adapter.capabilities,
+                    original_context_sha256=original_context_sha256,
+                )
             self.prepared = open_prepared_run(
                 run_id,
                 store=store,
@@ -320,13 +311,13 @@ class ExecutionSession:
                                 "served tier conflicts with the sealed service policy"
                             )
                         self.tier_review_required |= tier.requires_tier_review
-            if (
-                isinstance(adapter, OpenAIAdapter)
-                and original_context_sha256 is not None
-            ):
-                adapter.validate_new_run(
-                    self.spec, original_context_sha256=original_context_sha256
+            if isinstance(adapter, OpenAIAdapter):
+                validate = (
+                    adapter.validate_new_run
+                    if manifest.original_live_store_sha256 is not None
+                    else adapter.validate
                 )
+                validate(self.spec, original_context_sha256=original_context_sha256)
             elif manifest.original_live_store_sha256 is not None:
                 getattr(adapter, "validate_new_run", adapter.validate)(self.spec)
             else:
@@ -442,10 +433,8 @@ class ExecutionSession:
         manifest = self.prepared.manifest
         resolve_capabilities = adapter.capabilities
         validate = adapter.validate
-        if (
-            isinstance(adapter, OpenAIAdapter)
-            and isinstance(manifest, ExecutableRunManifestV4)
-            and manifest.original_live_store_sha256 is not None
+        if isinstance(adapter, OpenAIAdapter) and isinstance(
+            manifest, ExecutableRunManifestV4
         ):
             original_context_sha256 = manifest.transport_context_sha256
             resolve_capabilities = partial(

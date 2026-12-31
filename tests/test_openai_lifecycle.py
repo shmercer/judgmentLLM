@@ -422,14 +422,100 @@ async def test_documented_responses_has_no_runtime_qualification_dependency(
         await adapter.aclose()
 
 
+@pytest.mark.parametrize("reviewed", (False, True), ids=("text", "historical-reviewed"))
 @pytest.mark.asyncio
 async def test_grouped_salvage_retry_inherits_production_protocol(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reviewed: bool
 ) -> None:
-    from judgmentllm.execution.retry import authorize_subset_retry
-    from judgmentllm.production_transport import TransportCommitmentV2
+    from test_production_transport import _reviewed_profile
 
-    spec, store, original, _ = setup_case(tmp_path, "responses")
+    from judgmentllm import lifecycle, production_registry, production_transport
+    from judgmentllm.execution.retry import authorize_subset_retry
+    from judgmentllm.persistence.hashing import bytes_digest
+    from judgmentllm.providers.reasoning import (
+        GenerationCapabilities,
+        GenerationParameterCapability,
+    )
+    from judgmentllm.service_tiers import ServiceQualificationScope
+
+    original_context_sha256 = None
+    original_payload_sha256 = None
+    if reviewed:
+        maximum = 128001
+        spec = production_spec(tmp_path / "inputs", explanations=False)
+        spec = spec.model_copy(
+            update={
+                "account_scope": None,
+                "strict_capabilities": True,
+                "generation": GenerationSpec(max_output_tokens=maximum),
+                "prompt": spec.prompt.model_copy(
+                    update={
+                        "structured_output": "native",
+                        "native_mechanism": "openai.responses.text.format",
+                    }
+                ),
+            }
+        )
+        context = production_context(spec)
+        profile = _reviewed_profile(
+            context,
+            service_scopes=(
+                ServiceQualificationScope(
+                    account_scope=None,
+                    tier="standard",
+                    default_feature_sets=(
+                        (
+                            "rubric_scores",
+                            "rubric_grouped",
+                            "assessment_presentation_v2",
+                        ),
+                        ("rubric_scores", "assessment_presentation_v2"),
+                    ),
+                ),
+            ),
+            generation=GenerationCapabilities(
+                provider="openai",
+                endpoint="responses",
+                model=spec.model,
+                max_output_tokens=GenerationParameterCapability(
+                    supported=True, maximum=maximum
+                ),
+                fixture_tested=True,
+                live_qualified=True,
+            ),
+        )
+        monkeypatch.setattr(production_registry, "_QUALIFIED_PROFILES", (profile,))
+        store = tmp_path / "reviewed"
+        original = OpenAIAdapter("responses", spec.model, context=context)
+
+        def historical_admission(*_args: object) -> bool:
+            return False
+
+        with monkeypatch.context() as historical:
+            historical.setattr(
+                production_transport, "documented_responses_live", historical_admission
+            )
+            with prepare_run(
+                spec,
+                store=store,
+                run_id="001",
+                capabilities=original.capabilities(spec),
+                transport_context=context,
+            ) as prepared:
+                manifest = prepared.manifest
+                assert isinstance(manifest, ExecutableRunManifestV4)
+                assert manifest.original_live_store_sha256 is None
+                original_context_sha256 = manifest.transport_context_sha256
+                dependency = next(prepared.iter_request_dependencies())
+                attempt_id = stable_id(
+                    "attempt", "001", dependency.request.request_uid, 1
+                )
+                receipt = prepared.transport_for_attempt(attempt_id)
+                assert isinstance(receipt, TransportCommitmentV2)
+                assert receipt.selection.authority_kind == "reviewed"
+                original_payload_sha256 = receipt.payload_sha256
+    else:
+        spec, store, original, _ = setup_case(tmp_path, "responses")
     await original.aclose()
     assert spec.rubric is not None
     traits = spec.rubric.traits
@@ -447,10 +533,13 @@ async def test_grouped_salvage_retry_inherits_production_protocol(
     calls: list[bytes] = []
 
     def respond(request: httpx2.Request) -> httpx2.Response:
+        if reviewed and not calls:
+            assert bytes_digest(request.content) == original_payload_sha256
         calls.append(request.content)
-        return httpx2.Response(
-            200, json=envelope("responses", json.dumps(output)), request=request
-        )
+        response = envelope("responses", json.dumps(output))
+        if reviewed:
+            response["model"] = spec.model
+        return httpx2.Response(200, json=response, request=request)
 
     adapter = OpenAIAdapter(
         "responses", spec.model, http_transport=httpx2.MockTransport(respond)
@@ -479,14 +568,28 @@ async def test_grouped_salvage_retry_inherits_production_protocol(
             task_ids=selected,
             operation_id="retry-invalid",
         )
-        await recover_run("001", store=store, adapter=adapter, spec=spec)
+        if reviewed:
+            await adapter.aclose()
+            recovery = OpenAIAdapter(
+                "responses", spec.model, http_transport=httpx2.MockTransport(respond)
+            )
+
+            def recovery_adapter(*_args: object, **_kwargs: object) -> OpenAIAdapter:
+                return recovery
+
+            monkeypatch.setattr(lifecycle, "_execution_adapter", recovery_adapter)
+            await lifecycle.aresume_run("001", store=store, spec=spec)
+        else:
+            await recover_run("001", store=store, adapter=adapter, spec=spec)
         assert len(calls) == 2
         assert get_run("001", store=store).run_status == "completed"
         with open_prepared_run(
             "001",
             store=store,
             spec=spec,
-            capabilities=adapter.capabilities(spec),
+            capabilities=adapter.capabilities(
+                spec, original_context_sha256=original_context_sha256
+            ),
             transport_context=adapter.transport_context,
         ) as prepared:
             attempts = prepared.repository.connection.execute(
@@ -498,7 +601,11 @@ async def test_grouped_salvage_retry_inherits_production_protocol(
                 second, TransportCommitmentV2
             )
             assert second.parent_commitment_sha256 == first.commitment_sha256
-            assert second.mechanism == first.mechanism == "text"
+            assert (
+                second.mechanism
+                == first.mechanism
+                == ("openai.responses.text.format" if reviewed else "text")
+            )
             assert len(tuple(prepared.repository.iter_evidence("001"))) == 2
     finally:
         await adapter.aclose()

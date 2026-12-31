@@ -1613,6 +1613,18 @@ def preflight_run_write(
         )
 
 
+def sealed_responses_context(repository: Repository, run: RunRecord) -> str | None:
+    if run.manifest_sha256 is None or (run.provider, run.endpoint) != (
+        "openai",
+        "responses",
+    ):
+        return None
+    manifest = _load_manifest(repository, run.run_id, unsealed=False)
+    if isinstance(manifest, ExecutableRunManifestV4):
+        return manifest.transport_context_sha256
+    return None
+
+
 def _verify_source_metadata(row: SourceRecord, source: SourceCommitment) -> None:
     expected_generation = source.generation.model_dump(exclude={"schema_version"})
     if (

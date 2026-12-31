@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Literal, TypeGuard, cast
 
@@ -42,15 +43,18 @@ from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
     open_prepared_run,
     preflight_run_write,  # pyright: ignore[reportPrivateUsage]
+    sealed_responses_context,
 )
 from judgmentllm.preparation.manifest import (
     ExecutableManifest,
+    ExecutableRunManifestV4,
     ExecutableRunManifestV8,
     ExecutableRunManifestV9,
 )
 from judgmentllm.prompts import RenderedPrompt, RenderedPromptV2
 from judgmentllm.providers import ProviderAdapter
 from judgmentllm.providers.batch_protocol import BatchAdapter
+from judgmentllm.providers.openai import OpenAIAdapter
 
 
 class RetryPolicy(ExecutionModel):
@@ -612,10 +616,17 @@ def prepare_subset_retry(
             ):
                 raise RetryAuthorizationError(message)
     checkpoint("before_retry_preparation", request_uid)
-    prepared_run.verify_compatibility(
-        capabilities=adapter.capabilities(prepared_run.spec)
-    )
-    adapter.validate(prepared_run.spec)
+    capabilities = adapter.capabilities
+    validate = adapter.validate
+    manifest = prepared_run.manifest
+    if isinstance(adapter, OpenAIAdapter) and isinstance(
+        manifest, ExecutableRunManifestV4
+    ):
+        original = manifest.transport_context_sha256
+        capabilities = partial(adapter.capabilities, original_context_sha256=original)
+        validate = partial(adapter.validate, original_context_sha256=original)
+    prepared_run.verify_compatibility(capabilities=capabilities(prepared_run.spec))
+    validate(prepared_run.spec)
     attempt_id = stable_id("attempt", run_id, request_uid, attempt_number)
     version = prepared_run.manifest.schema_version
     native_artifacts = ()
@@ -863,11 +874,19 @@ def authorize_subset_retry(
     with Repository(store) as bootstrap, ExecutorOwnership(bootstrap, run_id) as owner:
         assert owner.owner is not None
         owner_token = owner.owner.token
+        capability_resolver = adapter.capabilities
+        if isinstance(adapter, OpenAIAdapter):
+            capability_resolver = partial(
+                adapter.capabilities,
+                original_context_sha256=sealed_responses_context(
+                    bootstrap, bootstrap.get_run(run_id)
+                ),
+            )
         with open_prepared_run(
             run_id,
             store=store,
             spec=spec,
-            capability_resolver=adapter.capabilities,
+            capability_resolver=capability_resolver,
             use_frozen_snapshot=use_frozen_snapshot,
             owner_token=owner_token,
             transport_context=getattr(adapter, "transport_context", None),
