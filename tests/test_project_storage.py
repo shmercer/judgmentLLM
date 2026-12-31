@@ -6,12 +6,14 @@ import json
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 
 import pytest
+from fixture_artifacts import windows_fixture_home
 from typer.testing import CliRunner
 
 from judgmentllm import batch_job_plan, project_runs, project_storage
@@ -36,14 +38,17 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture
-def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    home = tmp_path / "home"
-    home.mkdir(mode=0o700)
-    monkeypatch.setattr(project_namespace, "default_base", lambda: home)
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     project = tmp_path / "shared"
     project.mkdir(mode=0o700)
     project.chmod(0o775)
-    return project / "run"
+    home = tmp_path / "home"
+    if sys.platform != "win32":
+        home.mkdir(mode=0o700)
+    authority = windows_fixture_home() if sys.platform == "win32" else nullcontext(home)
+    with authority as base:
+        monkeypatch.setattr(project_namespace, "default_base", lambda: base)
+        yield project / "run"
 
 
 def test_reservation_does_not_require_trusted_project_ancestry(project: Path) -> None:
@@ -976,7 +981,7 @@ def test_interrupted_directory_claim_requires_logged_identity_before_writes(
         with pytest.raises(KeyboardInterrupt):
             resume()
 
-    root = project.parents[1] / "home" / ".judgmentllm-projects" / "storage"
+    root = project_namespace.default_base() / ".judgmentllm-projects" / "storage"
     records = [
         project_storage.Reservation.model_validate_json(path.read_bytes())
         for path in (root / "reservations").iterdir()

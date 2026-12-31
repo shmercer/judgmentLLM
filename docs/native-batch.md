@@ -840,6 +840,30 @@ scope, deadline and approval checks with or without reporting.
 
 ### Preparation progress
 
+For a fresh managed CLI project slot, preparation first validates frozen input
+with the native Batch compiler. It rechecks the destination and input
+generations during final staging before committing the reservation. A detected
+input change during staging leaves the slot available for a corrected prepare.
+Once reserved, continue or inspect the same original so that its saved
+preparation and recovery evidence stays attached to the run.
+
+The two R clients use the same compiler to acquire a fresh project slot.
+The project lookup distinguishes fresh locations from existing reservations,
+including pending originals. A fresh lookup returns a selection tied to the
+observed parent, project and authority generation. The backend rechecks that
+selection, the authored files and the pair schedule during admission. The
+client writes its normal private receipt and prepares the admitted run
+identifier. The final compiler verifies the bound content, options and file
+generations before sealing while preserving the original configuration
+and source paths in the manifest.
+
+If preparation stops after the roster commit, continue with the saved
+original. A newly created public project directory can be published
+exclusively from its recorded identity. A conflicting directory stops
+recovery. A retry can discard private compiler scratch from an exited
+process and uncommitted staging for the same slot. Intentional standalone
+reservations still use their existing recovery path.
+
 `prepare_batch(..., progress=callback)` uses the same typed advisory frames.
 The synchronous callback should return promptly. The service emits a fixed
 sequence of local phase transitions, and `prepared` follows the durable seal

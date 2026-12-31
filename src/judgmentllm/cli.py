@@ -169,6 +169,7 @@ def main(
             protocols.extend(
                 (
                     project_storage.PROJECT_PROTOCOL,
+                    project_storage.BATCH_ADMISSION_PROTOCOL,
                     project_storage.ORDINARY_PROJECT_CLAIM_PROTOCOL,
                 )
             )
@@ -377,6 +378,7 @@ def execution_capabilities(json_output: JsonOption = False) -> None:
                     "features": (
                         *value.features,
                         project_storage.PROJECT_PROTOCOL,
+                        project_storage.BATCH_ADMISSION_PROTOCOL,
                         project_storage.ORDINARY_PROJECT_CLAIM_PROTOCOL,
                     )
                 }
@@ -941,6 +943,11 @@ class ProjectFind(StrictModel):
     location: project_storage.ProjectLocation | None
 
 
+class BatchProjectSelection(StrictModel):
+    original: str | None
+    selection: str | None
+
+
 class ProjectList(StrictModel):
     runs: tuple[project_storage.ProjectLocation, ...]
     next_cursor: str | None = None
@@ -986,6 +993,9 @@ def reserve_project(
     existing_only: Annotated[
         bool, typer.Option("--existing-only", hidden=True)
     ] = False,
+    expected_original: Annotated[
+        str | None, typer.Option("--expected-original", hidden=True)
+    ] = None,
     json_output: JsonOption = False,
 ) -> None:
     """Reserve private staging for a selected local project run."""
@@ -995,6 +1005,7 @@ def reserve_project(
             run,
             reference=reference,
             existing_only=existing_only,
+            expected_original=expected_original,
             owner="rubric"
             if run == "rubric"
             else "pairwise"
@@ -1009,13 +1020,23 @@ def reserve_project(
 def find_project(
     store: Annotated[Path, typer.Option("--store")],
     run: HandoffRunOption,
+    for_batch_preparation: Annotated[
+        bool, typer.Option("--for-batch-preparation", hidden=True)
+    ] = False,
     json_output: JsonOption = False,
 ) -> None:
     """Find local original preparation state without executing it."""
-    perform(
-        lambda: ProjectFind(location=project_storage.lookup(store, run, verified=True)),
-        inspect_on_error=False,
-    )
+
+    def resolve() -> ProjectFind | BatchProjectSelection:
+        if for_batch_preparation:
+            selected = project_storage.preparation_selection(store, run)
+            return BatchProjectSelection(
+                original=selected.original,
+                selection=selected.token() if selected.original is None else None,
+            )
+        return ProjectFind(location=project_storage.lookup(store, run, verified=True))
+
+    perform(resolve, inspect_on_error=False)
 
 
 @runs_app.command("project-reference")

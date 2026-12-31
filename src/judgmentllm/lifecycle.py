@@ -169,6 +169,7 @@ from judgmentllm.planning import (
     validate_run,
 )
 from judgmentllm.preparation import PreparationError, prepare_run
+from judgmentllm.preparation.freezing import AuthoredInputInvalid
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV8,
     ExecutableRunManifestV9,
@@ -591,6 +592,8 @@ def _errors(run_id: str | None = None, store: Path | None = None) -> Generator[N
             category, message = "unsupported_capability", str(error)
         elif isinstance(error, AuthorityBackpressure):
             category, message = "execution", str(error)
+        elif isinstance(error, AuthoredInputInvalid):
+            category, message = "validation", str(error)
         elif isinstance(error, (IntegrityError, PersistenceError, sqlite3.Error)):
             category, message = (
                 "execution",
@@ -1851,8 +1854,11 @@ def prepare_original_live(
     config: str | Path, *, run_id: str, store: str | Path
 ) -> RunStatus:
     """Seal an original-only V3 live run without touching provider credentials."""
+    from judgmentllm.project_runs import reject_other_preparation_for_batch
+
     root = Path(store).resolve()
     with _errors(run_id, root):
+        reject_other_preparation_for_batch(root)
         identifier = TypeAdapter(ID).validate_python(run_id)
         spec = _checked_spec(config)
         if (
@@ -1889,8 +1895,11 @@ def prepare_managed_generative_live(
     config: Path, *, run_id: str, store: Path, automatic_retry: bool = False
 ) -> RunStatus:
     """Seal ordinary generative inputs in the existing managed catalog."""
+    from judgmentllm.project_runs import reject_other_preparation_for_batch
+
     root = store.resolve()
     with _errors(run_id, root):
+        reject_other_preparation_for_batch(root)
         spec = _checked_spec(config)
         if (
             not isinstance(spec, RunSpecV3)
@@ -2019,9 +2028,11 @@ def prepare_grouped_decisions(
         prepare_decisions_run,
         prepare_managed_decisions_run,
     )
+    from judgmentllm.project_runs import reject_other_preparation_for_batch
 
     root = Path(store).resolve()
     with _errors(run_id, root):
+        reject_other_preparation_for_batch(root)
         try:
             prepare = (
                 prepare_managed_decisions_run
