@@ -353,6 +353,7 @@ async def test_installed_comparative_reasoning_keeps_forced_choice(
         {"mode": "adaptive"},
         {"effort": default},
         {"effort": "low"},
+        {"mode": no_upfront},
         {"effort": "low", "mode": no_upfront},
     )
     for index, reasoning in enumerate(cases):
