@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from datetime import datetime, timedelta, tzinfo
 from functools import partial
 from pathlib import Path
-from time import monotonic, sleep
+from select import select
 from typing import Any
 from unittest.mock import patch
 
@@ -136,6 +136,13 @@ def interrupt(session: AnthropicBatchSession, stage: str, identity: str) -> None
             create_forward = True
         elif fault == "lose_earlier_wave_evidence":
             session.store.reference_path(service.get("remove_wave_reference")).unlink()
+    if (
+        fault == "expire_after_wave_acceptance"
+        and stage == "after_ordinary_create_binding"
+    ):
+        service.record("DEADLINE", "accepted")
+        loop = asyncio.get_running_loop()
+        stack.enter_context(patch.object(loop, "time", lambda: session.budget.deadline))
     if fault == "trace_result_budget" and stage in (
         "after_anthropic_batch_admission",
         "after_batch_cursor",
@@ -203,11 +210,10 @@ def resolve_after_elapsed(
 def pause_after_wave_release(session: AnthropicBatchSession) -> None:
     close_session(session)
     assert session.original_waves and not session.ownership.owner
-    Path("wave-released").touch()
-    deadline = monotonic() + 30
-    while not Path("retry-writer-finished").exists():
-        assert monotonic() < deadline, "retry writer did not finish"
-        sleep(0.02)
+    sync = int(os.environ["JUDGMENTLLM_TEST_WAVE_SYNC_FD"])
+    os.write(sync, b"R")
+    assert select([sync], [], [], 60)[0], "Retry writer did not finish within 60s"
+    assert os.read(sync, 1) == b"W", "Retry writer closed before completion"
 
 
 async def advance_wait_clock(seconds: float) -> None:
@@ -443,7 +449,12 @@ with ExitStack() as stack:
         stack.enter_context(
             patch.object(InvocationBudget, "reconcile_step", elapse_after_forward_debit)
         )
-    if fault in ("fixed_submit_clock", "advance_wait_clock", "drift_wait_receipt"):
+    if fault in (
+        "fixed_submit_clock",
+        "advance_wait_clock",
+        "drift_wait_receipt",
+        "expire_after_wave_acceptance",
+    ):
 
         def fixed_clock(_: asyncio.BaseEventLoop) -> float:
             return 0.0

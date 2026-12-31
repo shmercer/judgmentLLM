@@ -553,9 +553,23 @@ def test_comparative_practical_request_boundary(tmp_path: Path) -> None:
     assert _proof(tmp_path, scope, seal, partial["original_jobs"][0]) == first
     ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
     assert _posts(service) == [("POST", BATCH)]
-    ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
+    advance = ("batch", "collect", *scope, "--wait", "--advance-waves")
+    bounded = ordinary(
+        tmp_path,
+        *advance,
+        "--wait-seconds",
+        "20",
+        fault="expire_after_wave_acceptance",
+        code=3,
+    )["data"]
+    assert bounded["batch"]["accepted_jobs"] == 2
+    assert bounded["batch"]["missing_members"] == 1
+    assert _posts(service) == [("POST", BATCH)] * 2
+    assert ("DEADLINE", "accepted") in service.events()
+    ordinary(tmp_path, *advance, fault="advance_wait_clock")
     final = _status(tmp_path, scope)
     assert _proof(tmp_path, scope, seal, final["original_jobs"][0]) == first
+    assert final["original_jobs"] == bounded["original_jobs"]
     assert final["batch"]["accepted_jobs"] == 2
     assert final["batch"]["missing_members"] == 0
     assert _posts(service) == [("POST", BATCH)] * 2
