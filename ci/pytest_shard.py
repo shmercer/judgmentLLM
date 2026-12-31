@@ -16,6 +16,8 @@ def pytest_collection_modifyitems(
 ) -> None:
     shard = config.getoption("--ordinary-shard")
     count = config.getoption("--ordinary-shard-count")
+    if not isinstance(shard, int) or not isinstance(count, int):
+        raise pytest.UsageError("Ordinary shard and shard count must be integers")
     if not 1 <= shard <= count:
         raise pytest.UsageError(f"Ordinary shard must be between 1 and {count}")
     selected: list[pytest.Item] = []
