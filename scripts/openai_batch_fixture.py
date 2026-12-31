@@ -33,6 +33,7 @@ import httpx2
 
 from judgmentllm._lifecycle_store import status_repository
 from judgmentllm.persistence.hashing import canonical_bytes
+from judgmentllm.project_runs import resolve
 
 
 def envelope(endpoint: str, output: str) -> dict[str, Any]:
@@ -139,7 +140,10 @@ class Service:
         explanation = (
             "Synthetic café " + (sample * (padding // len(sample) + 1))[:padding]
         )
-        with status_repository(Path(store)) as repo, self.connect() as db:
+        with (
+            status_repository(resolve(Path(store), "001")) as repo,
+            self.connect() as db,
+        ):
             for key, attempt in repo.connection.execute(
                 "SELECT member_key,attempt_id FROM batch_prepared_members ORDER BY position"
             ):
