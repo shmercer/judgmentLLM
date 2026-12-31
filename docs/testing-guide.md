@@ -31,10 +31,12 @@ uv run --offline --no-sync python ci/verify.py standard
 The runner uses a fresh temporary coverage dataset per run. The ordinary
 partition measures branches and the serial partition appends to that dataset.
 Coverage is reported once and the combined 85% floor applies. Hosted Standard
-also augments the serial dataset with coverage from the managed tests on the
-qualified Linux runtime. To reproduce that step from the qualified runtime's
-development environment, run `python ci/verify.py managed-coverage
---coverage-file <existing-serial-dataset>`. A failed test returns a failing
+collects an additional dataset from the managed tests on the qualified Linux
+runtime. To reproduce that dataset from the qualified runtime's development
+environment, run `python ci/verify.py managed --coverage-file <output-dataset>`.
+The `managed-coverage` command still augments an existing serial dataset for
+local comparisons. Add `--case-timings <directory>` to retain JUnit timings and
+print the slowest setup and test operations. A failed test returns a failing
 exit status before the final report.
 
 ## Verify affected contracts
