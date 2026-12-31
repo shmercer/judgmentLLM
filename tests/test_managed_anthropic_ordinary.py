@@ -752,6 +752,41 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
         gathered = collect_batch("ordinary", store=catalog.root)
         assert gathered.run_status == ("partial" if expire else "completed")
         audit = export_batch_provenance("ordinary", store=catalog.root)
+        if jobs == 2 and comparative and not expire:
+            assert export_batch_provenance("ordinary", store=catalog.root) == audit
+            projection = Path(audit.manifest_path)
+            projection.rename(projection.with_suffix(".saved"))
+            events = ledger.events()
+            with pytest.raises(LifecycleError):
+                export_batch_provenance(
+                    "ordinary", store=catalog.root, bundle_id=audit.manifest.bundle_id
+                )
+            recovered = export_batch_provenance("ordinary", store=catalog.root)
+            assert (
+                recovered.manifest.cut.source_manifest_sha256
+                == audit.manifest.cut.source_manifest_sha256
+            )
+            companions = {"members.jsonl", "results.jsonl"}
+            assert {
+                file.name: file.artifact.sha256
+                for file in recovered.manifest.files
+                if file.name in companions
+            } == {
+                file.name: file.artifact.sha256
+                for file in audit.manifest.files
+                if file.name in companions
+            }
+            assert Path(recovered.manifest_path).is_file()
+            assert (
+                export_batch_provenance(
+                    "ordinary",
+                    store=catalog.root,
+                    bundle_id=recovered.manifest.bundle_id,
+                )
+                == recovered
+            )
+            assert ledger.events() == events
+            audit = recovered
         if jobs == 2:
             original_pass = collect_batch(
                 "ordinary", store=catalog.root, original_only=True

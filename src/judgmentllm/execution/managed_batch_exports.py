@@ -49,6 +49,10 @@ from judgmentllm.preparation.manifest import (
 # pyright: reportPrivateUsage=false
 
 
+class _MissingAuditProjection(FileNotFoundError):
+    """The registered audit has no local projection manifest."""
+
+
 def _audit_model(manifest: ExecutableRunManifest) -> type[BatchAuditManifestV1]:
     if isinstance(manifest, ExecutableRunManifestV20):
         return BatchAuditManifestV5
@@ -313,10 +317,15 @@ def export_managed_batch_audit(
         cut = _current_cut(reader, run_id, seal)
         reusable = _reusable_current_audit(reader, run_id, cut, model)
         if reusable is not None:
-            named = read_managed_batch_audit(
-                reader, projection, run_id, reusable.bundle_id, seal, model
-            )
-            return report(reader, projection, named)
+            try:
+                named = read_managed_batch_audit(
+                    reader, projection, run_id, reusable.bundle_id, seal, model
+                )
+            except _MissingAuditProjection:
+                # An unnamed current export can publish from the checked catalog.
+                pass
+            else:
+                return report(reader, projection, named)
         bundle = _render_audit(reader, projection, manifest, run_id, cut, model)
     raw = canonical_bytes(bundle)
     reference = f"batch/audits/{bundle.bundle_id}.json"
@@ -359,7 +368,12 @@ def read_managed_batch_audit(
         or {file.name for file in bundle.files} != _V1_COMPANIONS
     ):
         raise IntegrityError("Managed Batch audit lacks its original published cut")
-    published = projection.read_reference(reference, max_bytes=BATCH_METADATA_MAX_BYTES)
+    try:
+        published = projection.read_reference(
+            reference, max_bytes=BATCH_METADATA_MAX_BYTES
+        )
+    except FileNotFoundError as error:
+        raise _MissingAuditProjection from error
     raw = canonical_bytes(bundle)
     if published != raw:
         raise IntegrityError(
