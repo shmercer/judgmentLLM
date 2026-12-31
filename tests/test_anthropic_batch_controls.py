@@ -125,8 +125,9 @@ def assert_reasoning(
         ["format"] if effort is None else ["format", "effort"]
     )
     assert params["output_config"].get("effort") == effort
-    if "mode" in requested:
-        assert params["thinking"] == {"type": "adaptive"}
+    mode = requested.get("mode")
+    if mode is not None:
+        assert params["thinking"] == {"type": mode}
     else:
         assert "thinking" not in params
     settings = manifest.generation.model_dump(mode="json")["settings"]
@@ -141,8 +142,9 @@ def assert_reasoning(
         assert policy.capabilities.documented_default_effort == default
         assert policy.capabilities.documented_default_mode == "adaptive"
         assert policy.capabilities == capability.reasoning
-        assert capability.reasoning.modes == ("adaptive",)
-        assert capability.reasoning.restricted_modes == ()
+        alternate = (mode,) if mode in {"disabled", "between_tools"} else ()
+        assert capability.reasoning.modes == ("adaptive", *alternate)
+        assert capability.reasoning.restricted_modes == alternate
     else:
         assert "reasoning" not in settings
         assert "reasoning" not in capability.model_dump(mode="json")
@@ -345,9 +347,16 @@ async def test_installed_comparative_reasoning_keeps_forced_choice(
     data["pairs"]["path"] = str(pairs)
     baseline = None
     identities: list[tuple[str, str, str]] = []
-    for index, reasoning in enumerate(
-        ({}, {"mode": "adaptive"}, {"effort": default}, {"effort": "low"})
-    ):
+    no_upfront = "disabled" if model == HAIKU else "between_tools"
+    cases: tuple[dict[str, str], ...] = (
+        {},
+        {"mode": "adaptive"},
+        {"effort": default},
+        {"effort": "low"},
+        {"mode": no_upfront},
+        {"effort": "low", "mode": no_upfront},
+    )
+    for index, reasoning in enumerate(cases):
         _, store = prepare(tmp_path / str(index), data, reasoning)
         scope = ("--store", str(store), "--run", "001")
         crosswalk = offline_cli(tmp_path, "batch", "crosswalk", *scope)["data"]["rows"]
@@ -417,7 +426,9 @@ async def test_installed_comparative_reasoning_keeps_forced_choice(
             assert baseline is None or science == baseline
             baseline = science
         await assert_sdk_post(body)
-    assert all(len(set(column)) == 4 for column in zip(*identities, strict=True))
+    assert all(
+        len(set(column)) == len(cases) for column in zip(*identities, strict=True)
+    )
 
 
 @requires_private_linux_store
@@ -442,3 +453,35 @@ def test_installed_approval_keeps_original_scope(
     assert error["category"] == "validation"
     study_cli(tmp_path, "batch", "submit", *scope, code=2)
     assert service.events() == []
+
+
+def test_rubric_batch_opt_in_projects_exemplar_annotations(tmp_path: Path) -> None:
+    data = direct_config(tmp_path, HAIKU, "scores_first", "one_trait_score_explanation")
+    anchor = data["exemplars"][0]
+    anchor["scores"]["thesis_statement"] = "1"
+    anchor["rationales"]["thesis_statement"] = "Thesis-only rationale."
+    for label, project in (("legacy", False), ("projected", True)):
+        if project:
+            data["prompt"]["exemplar_projection"] = "request_traits"
+        config, _ = prepare(tmp_path / label, data, {})
+        preview = offline_cli(
+            config.parent,
+            "templates",
+            "preview",
+            "--config",
+            str(config),
+            "--item-id",
+            "essay_demo_001",
+            "--trait",
+            "introductory_sentence",
+        )["data"]
+        text = preview["text"]
+        assert "It introduces the topic." in text
+        assert ("Thesis-only rationale." not in text) == project
+        scores = [
+            json.loads(line.removeprefix("Scores: "))
+            for line in text.splitlines()
+            if line.startswith("Scores: ")
+        ]
+        assert len(scores) == 2
+        assert ("thesis_statement" not in scores[0]) == project

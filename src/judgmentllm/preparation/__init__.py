@@ -12,6 +12,7 @@ import sqlite3
 import uuid
 from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal, cast
 
@@ -386,7 +387,7 @@ def _manifest(
                 "native-capable preparation requires transport context"
             )
         manifest_data.update(
-            transport_context_sha256=context_digest(transport_context),
+            transport_context_sha256=context_digest(transport_context, spec=spec),
             initial_transport_count=0,
             initial_transport_sha256="0" * 64,
         )
@@ -666,6 +667,16 @@ def prepare_run(
             ):
                 raise PreparationError(
                     "Managed live retry requires a supported V3 live route."
+                )
+            if (
+                _managed_live_auto
+                and context_protocol(transport_context) == "production"
+            ):
+                from judgmentllm.production_transport import ProductionContext
+
+                assert isinstance(transport_context, ProductionContext)
+                transport_context = replace(
+                    transport_context, managed_live_automatic_retry=True
                 )
         elif _managed_scope is not None:
             from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
@@ -1602,6 +1613,18 @@ def preflight_run_write(
         )
 
 
+def sealed_responses_context(repository: Repository, run: RunRecord) -> str | None:
+    if run.manifest_sha256 is None or (run.provider, run.endpoint) != (
+        "openai",
+        "responses",
+    ):
+        return None
+    manifest = _load_manifest(repository, run.run_id, unsealed=False)
+    if isinstance(manifest, ExecutableRunManifestV4):
+        return manifest.transport_context_sha256
+    return None
+
+
 def _verify_source_metadata(row: SourceRecord, source: SourceCommitment) -> None:
     expected_generation = source.generation.model_dump(exclude={"schema_version"})
     if (
@@ -2023,6 +2046,16 @@ def _reopen_prepared_run(
             manifest = checked_manifest or _load_manifest(
                 repository, run_id, unsealed=unsealed
             )
+            if (
+                manifest.managed_live_retry is not None
+                and manifest.managed_live_retry.automatic_retry
+            ):
+                from judgmentllm.production_transport import ProductionContext
+
+                if isinstance(transport_context, ProductionContext):
+                    transport_context = replace(
+                        transport_context, managed_live_automatic_retry=True
+                    )
             if manifest.original_live_store_sha256 is not None:
                 from judgmentllm.preparation.store_identity import (
                     original_live_store_digest,

@@ -565,6 +565,48 @@ def test_pure_preparation_never_discovers_credentials(
     assert "low 雪" not in repr(wire.output_commitment)
 
 
+@pytest.mark.parametrize("pairwise", [False, True])
+def test_explicit_responses_live_uses_no_qualification_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pairwise: bool
+) -> None:
+    from judgmentllm import production_registry, production_transport
+    from judgmentllm.providers.openai import OpenAIAdapter
+
+    spec, dep, records = case(
+        tmp_path,
+        policy="native",
+        grouped=False,
+        pairwise=pairwise,
+        generation=GenerationSpec(max_output_tokens=64),
+    )
+    spec = spec.model_copy(update={"account_scope": None})
+    context = production_context(spec)
+    identity = physical_identity("run-001", dep.request.request_uid, "attempt-001")
+
+    def lookup(kind: str, ident: str) -> ResponseItem | PairTask:
+        if kind == "pair":
+            assert dep.request.pair is not None
+            return dep.request.pair
+        return records[ident]
+
+    before = prepare_production_request(spec, dep, identity, context, lookup=lookup)
+    adapter = OpenAIAdapter(spec.endpoint, spec.model, context=context)
+    expected = adapter.capabilities(spec)
+    assert before.output_commitment.selection.authority_kind == "documented"
+
+    def forbidden(*args: object) -> None:
+        raise AssertionError("ordinary Responses live accessed qualification history")
+
+    monkeypatch.setattr(production_registry, "_profile_for", forbidden)
+    monkeypatch.setattr(production_transport, "_profile_for", forbidden)
+    adapter.validate_new_run(spec)
+    assert adapter.capabilities(spec) == expected
+    after = prepare_production_request(spec, dep, identity, context, lookup=lookup)
+    assert after.payload == before.payload
+    assert after.transport_commitment == before.transport_commitment
+    assert after.output_commitment == before.output_commitment
+
+
 def test_output_ingress_sanitizes_invalid_private_configuration(tmp_path: Path) -> None:
     spec, dep, _ = case(tmp_path)
     context = production_context(spec)
@@ -642,6 +684,73 @@ def test_reviewed_profiles_reject_incomplete_or_conflicting_qualification(
     with pytest.raises(ValueError) as exc:
         _reviewed_profile(context, **change)
     assert "private-" not in str(exc.value)
+
+
+def test_documented_responses_reopens_exact_reviewed_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm import production_registry, production_transport
+    from judgmentllm.providers.reasoning import (
+        GenerationCapabilities,
+        GenerationParameterCapability,
+    )
+
+    maximum = 128001
+    spec, dependency, items = case(
+        tmp_path, policy="native", generation=GenerationSpec(max_output_tokens=maximum)
+    )
+    spec.account_scope = None
+    spec.strict_capabilities = True
+    context = production_context(spec)
+    scope = ServiceQualificationScope(
+        account_scope=None,
+        tier="standard",
+        default_feature_sets=(
+            ("rubric_scores", "rubric_grouped", "assessment_presentation_v2"),
+        ),
+    )
+    capabilities = GenerationCapabilities(
+        provider="openai",
+        endpoint="responses",
+        model=spec.model,
+        max_output_tokens=GenerationParameterCapability(
+            supported=True, maximum=maximum
+        ),
+        fixture_tested=True,
+        live_qualified=True,
+    )
+    reviewed = _reviewed_profile(
+        context, service_scopes=(scope,), generation=capabilities
+    )
+    monkeypatch.setattr(production_registry, "_QUALIFIED_PROFILES", (reviewed,))
+    identity = physical_identity(
+        "run-001", dependency.request.request_uid, "attempt-001"
+    )
+
+    def lookup(_kind: Literal["response", "pair"], identifier: str) -> ResponseItem:
+        return items[identifier]
+
+    def historical_generation(_spec: RunSpecV3, _context: ProductionContext) -> bool:
+        return False
+
+    with monkeypatch.context() as previous:
+        previous.setattr(
+            production_transport, "documented_responses_live", historical_generation
+        )
+        original = prepare_production_request(
+            spec, dependency, identity, context, lookup=lookup
+        )
+    assert original.transport_commitment.selection.authority_kind == "reviewed"
+    frozen = TransportCommitmentV2.model_validate_json(
+        original.transport_commitment.model_dump_json()
+    )
+    reopened = prepare_production_request(
+        spec, dependency, identity, context, lookup=lookup, frozen=frozen
+    )
+    assert reopened.transport_commitment == frozen
+    assert reopened.payload == original.payload
+    with pytest.raises(TransportIntegrityError):
+        prepare_production_request(spec, dependency, identity, context, lookup=lookup)
 
 
 def test_known_unsupported_auto_and_changed_registry_replay(

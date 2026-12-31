@@ -37,7 +37,12 @@ SIGNATURE_MARKER = "synthetic-screened-haiku-signature"
 
 
 def comparative_case(
-    root: Path, model: str, effort: str | None = None, *, repeats: int = 1
+    root: Path,
+    model: str,
+    effort: str | None = None,
+    *,
+    repeats: int = 1,
+    reasoning_mode: str = "adaptive",
 ) -> tuple[Service, tuple[str, ...], Path, list[dict[str, Any]]]:
     original = records(CJ / "pairs_demo.jsonl")[0]
     reversal = records(CJ / "pairs_reversal_demo.jsonl")[0]
@@ -62,7 +67,7 @@ def comparative_case(
     spec["pairs"]["path"] = str(pairs)
     spec["capture"] = "full" if model == HAIKU else "minimal"
     if effort is not None:
-        spec["generation"]["reasoning"] = {"effort": effort, "mode": "adaptive"}
+        spec["generation"]["reasoning"] = {"effort": effort, "mode": reasoning_mode}
     service, scope, manifest = prepare_case(root, spec)
     service.set("pairwise", True)
     return service, scope, manifest, schedule

@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Literal
 
-from judgmentllm.config import RunSpecification, RunSpecV2, RunSpecV4
+from judgmentllm.config import RunSpecification, RunSpecV2, RunSpecV3, RunSpecV4
+from judgmentllm.exemplar_rendering import request_exemplars
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.output_commitments import SchemaSelectionV2, build_output_commitment
 from judgmentllm.planning import PlannedRequest
@@ -33,7 +34,12 @@ def render_request(
         else None
     )
     options: dict[str, Any] = dict(
-        exemplars=spec.exemplars,
+        exemplars=request_exemplars(
+            spec.exemplars,
+            request.trait_ids,
+            project=isinstance(spec, RunSpecV3)
+            and spec.prompt.exemplar_projection == "request_traits",
+        ),
         explanations=spec.execution.explanations,
         allow_ties=spec.allow_ties,
         preset=spec.prompt.preset,

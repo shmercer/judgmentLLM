@@ -1330,8 +1330,14 @@ def runs_live_retry(
 
         async def advance():
             async with asyncio.timeout(deadline_seconds):
-                spec, seal, _ = _managed_live_spec(root, run)
-                adapter = _managed_live_adapter(spec)
+                spec, seal, automatic, original_context_sha256 = _managed_live_spec(
+                    root, run
+                )
+                adapter = _managed_live_adapter(
+                    spec,
+                    automatic_retry=automatic,
+                    original_context_sha256=original_context_sha256,
+                )
                 try:
                     if action == "outcome":
                         raise AssertionError

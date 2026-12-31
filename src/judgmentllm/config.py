@@ -230,6 +230,9 @@ class PromptSpecV3(PromptSpecV2):
     """Explicit native route intent; never an arbitrary provider request body."""
 
     native_mechanism: NativeTransportMechanism | None = None
+    exemplar_projection: Literal["request_traits"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     cache_breakpoints: list[CacheBreakpoint] | None = Field(
         default=None, min_length=1, max_length=4, exclude_if=lambda value: value is None
     )
@@ -478,6 +481,15 @@ class RunSpecV3(_RunSpecFields[Literal[3], PromptSpecV3]):
     def transport_settings(self) -> RunSpecV3:
         route = (self.provider, self.endpoint, self.model)
         batch = self.execution.mode == "batch_native" and self.execution.tier is None
+        if self.prompt.exemplar_projection is not None and (
+            self.task_kind != "rubric"
+            or not batch
+            or self.prompt.structured_output != "native"
+            or self.execution.cache_policy != "off"
+        ):
+            raise ValueError(
+                "prompt.exemplar_projection requires cache-off native rubric Batch"
+            )
         anthropic_batch = (
             batch
             and route[:2] == ("anthropic", "messages")

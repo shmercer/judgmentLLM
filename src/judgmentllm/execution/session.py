@@ -10,6 +10,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import cast
 
@@ -111,8 +112,12 @@ from judgmentllm.preparation import (
     RequestDependency,
     open_prepared_run,
     preflight_run_write,  # pyright: ignore[reportPrivateUsage]
+    sealed_responses_context,
 )
-from judgmentllm.preparation.manifest import ExecutableRunManifestV8
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV4,
+    ExecutableRunManifestV8,
+)
 from judgmentllm.prompts import RenderedPrompt, RenderedPromptV2
 from judgmentllm.providers import (
     PreparedRequest,
@@ -122,6 +127,7 @@ from judgmentllm.providers import (
     ProviderError,
     ProviderResponse,
 )
+from judgmentllm.providers.openai import OpenAIAdapter
 from judgmentllm.providers.protocol import (
     ProviderAcknowledgmentV2,
     ProviderAcknowledgmentV3,
@@ -246,11 +252,19 @@ class ExecutionSession:
                 raise PreparationError(
                     "bound Decisions start requires the original preparation"
                 )
+            original_context_sha256 = None
+            capability_resolver = adapter.capabilities
+            if isinstance(adapter, OpenAIAdapter):
+                original_context_sha256 = sealed_responses_context(self.bootstrap, run)
+                capability_resolver = partial(
+                    adapter.capabilities,
+                    original_context_sha256=original_context_sha256,
+                )
             self.prepared = open_prepared_run(
                 run_id,
                 store=store,
                 spec=spec,
-                capability_resolver=adapter.capabilities,
+                capability_resolver=capability_resolver,
                 use_frozen_snapshot=use_frozen_snapshot,
                 owner_token=self.token,
                 transport_context=getattr(adapter, "transport_context", None),
@@ -297,7 +311,14 @@ class ExecutionSession:
                                 "served tier conflicts with the sealed service policy"
                             )
                         self.tier_review_required |= tier.requires_tier_review
-            if manifest.original_live_store_sha256 is not None:
+            if isinstance(adapter, OpenAIAdapter):
+                validate = (
+                    adapter.validate_new_run
+                    if manifest.original_live_store_sha256 is not None
+                    else adapter.validate
+                )
+                validate(self.spec, original_context_sha256=original_context_sha256)
+            elif manifest.original_live_store_sha256 is not None:
                 getattr(adapter, "validate_new_run", adapter.validate)(self.spec)
             else:
                 adapter.validate(self.spec)
@@ -408,10 +429,24 @@ class ExecutionSession:
                 )
             ):
                 raise IntegrityError("original live store changed during execution")
-        current = self.adapter.capabilities(self.spec)
+        adapter = self.adapter
+        manifest = self.prepared.manifest
+        resolve_capabilities = adapter.capabilities
+        validate = adapter.validate
+        if isinstance(adapter, OpenAIAdapter) and isinstance(
+            manifest, ExecutableRunManifestV4
+        ):
+            original_context_sha256 = manifest.transport_context_sha256
+            resolve_capabilities = partial(
+                adapter.capabilities, original_context_sha256=original_context_sha256
+            )
+            validate = partial(
+                adapter.validate, original_context_sha256=original_context_sha256
+            )
+        current = resolve_capabilities(self.spec)
         self.prepared.verify_compatibility(capabilities=current)
         self.prepared.capabilities = current
-        self.adapter.validate(self.spec)
+        validate(self.spec)
 
     def prepare_attempt(
         self, dependency: RequestDependency, attempt_id: str, *, initial: bool = False

@@ -292,7 +292,35 @@ class OpenAIAdapter:
             generation=production_generation_capabilities(scope),
         )
 
-    def capabilities(self, spec: RunSpecification) -> CapabilityProfile:
+    def _uses_documented_admission(
+        self, spec: RunSpecification, original_context_sha256: str | None
+    ) -> bool:
+        from judgmentllm.production_transport import (
+            documented_responses_live,
+            production_context_digest,
+        )
+
+        if not isinstance(spec, RunSpecV3) or not documented_responses_live(
+            spec, self.transport_context
+        ):
+            return False
+        if (
+            original_context_sha256 is None
+            or original_context_sha256
+            == production_context_digest(
+                self.transport_context, profile_independent=True
+            )
+        ):
+            return True
+        if original_context_sha256 != production_context_digest(self.transport_context):
+            raise ProviderIntegrityError(
+                "OpenAI adapter context differs from the sealed original"
+            )
+        return False
+
+    def capabilities(
+        self, spec: RunSpecification, *, original_context_sha256: str | None = None
+    ) -> CapabilityProfile:
         if spec.cache_policy_version == 3 and isinstance(spec, RunSpecV3):
             from judgmentllm.production_transport import cache_candidate_capabilities
 
@@ -314,7 +342,11 @@ class OpenAIAdapter:
         )
         from judgmentllm.providers.reasoning import generation_capabilities
 
-        profile = self.capabilities_for(spec.provider, spec.endpoint, spec.model)
+        profile = (
+            CapabilityProfile(modes=("live",))
+            if self._uses_documented_admission(spec, original_context_sha256)
+            else self.capabilities_for(spec.provider, spec.endpoint, spec.model)
+        )
         existing = profile.generation
         if (
             existing is None
@@ -346,7 +378,9 @@ class OpenAIAdapter:
             }
         )
 
-    def validate(self, spec: RunSpecification) -> None:
+    def validate(
+        self, spec: RunSpecification, *, original_context_sha256: str | None = None
+    ) -> None:
         if (spec.provider, spec.endpoint, spec.model) != (
             "openai",
             self.endpoint,
@@ -364,7 +398,12 @@ class OpenAIAdapter:
             service_policy(spec)
         except ValueError:
             raise OpenAIConfigurationError(("execution.tier",)) from None
-        report = validate_run(spec, capabilities=self.capabilities(spec))
+        report = validate_run(
+            spec,
+            capabilities=self.capabilities(
+                spec, original_context_sha256=original_context_sha256
+            ),
+        )
         if not report.valid:
             raise OpenAIConfigurationError(
                 tuple(
@@ -380,9 +419,11 @@ class OpenAIAdapter:
             self._concurrency = concurrency
             self._invoked = deque(self._invoked, maxlen=2 * concurrency)
 
-    def validate_new_run(self, spec: RunSpecification) -> None:
-        """Check new tier entitlement without changing sealed historical validation."""
-        self.validate(spec)
+    def validate_new_run(
+        self, spec: RunSpecification, *, original_context_sha256: str | None = None
+    ) -> None:
+        """Check tier entitlement with the original authority when continuing a seal."""
+        self.validate(spec, original_context_sha256=original_context_sha256)
         from judgmentllm.cache_policy import validate_openai_off
 
         if spec.cache_policy_version == 2:
@@ -393,7 +434,11 @@ class OpenAIAdapter:
         assert spec.schema_version == 3
         from judgmentllm.production_registry import _profile_for
 
-        reviewed = _profile_for(self.transport_context.scope)
+        reviewed = (
+            None
+            if self._uses_documented_admission(spec, original_context_sha256)
+            else _profile_for(self.transport_context.scope)
+        )
         try:
             validate_service_support(
                 service_policy(spec),
@@ -595,7 +640,11 @@ class OpenAIAdapter:
         if (
             prepared.transport_commitment.context_kind != self.transport_context.kind
             or prepared.transport_commitment.context_sha256
-            != production_context_digest(self.transport_context)
+            != production_context_digest(
+                self.transport_context,
+                profile_independent=prepared.uses_documented_responses_live
+                and not self.transport_context.managed_live_automatic_retry,
+            )
             or prepared.transport_plan.identity.submission_id != submission_id
             or prepared.transport_plan.identity.correlation_id != correlation_id
             or openai_sdk_version() != self.transport_context.scope.sdk_version

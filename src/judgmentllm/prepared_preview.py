@@ -62,7 +62,10 @@ from judgmentllm.preparation.decisions import (
 )
 from judgmentllm.preparation.freezing import FileSignature, require_signature, signature
 from judgmentllm.preparation.index import iter_records
-from judgmentllm.preparation.manifest import configuration_digest
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV4,
+    configuration_digest,
+)
 from judgmentllm.preparation.session import (
     PreparedRun,
     RequestDependency,
@@ -1595,23 +1598,54 @@ def _preview_original_live(
         spec = load_run_spec(manifest.configuration_location)
         if not isinstance(spec, RunSpecV3):
             raise IntegrityError("Original live preview requires a V3 specification.")
+        from judgmentllm.providers.openai import OpenAIAdapter
+
+        original_context_sha256 = (
+            manifest.transport_context_sha256
+            if isinstance(manifest, ExecutableRunManifestV4)
+            else None
+        )
         if repository.managed_authority:
-            adapter = _managed_live_adapter(spec)
+            adapter = _managed_live_adapter(
+                spec,
+                automatic_retry=bool(
+                    manifest.managed_live_retry
+                    and manifest.managed_live_retry.automatic_retry
+                ),
+                original_context_sha256=original_context_sha256,
+            )
+            capabilities = (
+                adapter.capabilities(
+                    spec, original_context_sha256=original_context_sha256
+                )
+                if isinstance(adapter, OpenAIAdapter)
+                else adapter.capabilities(spec)
+            )
             prepared = _reopen_prepared_run(
                 repository,
                 run_id,
                 scope=None,
                 spec=spec,
-                capabilities=adapter.capabilities(spec),
+                capabilities=capabilities,
                 transport_context=adapter.transport_context,
             )
         else:
             inspection.close()
+            if isinstance(manifest, ExecutableRunManifestV4) and (
+                spec.provider,
+                spec.endpoint,
+            ) == ("openai", "responses"):
+                adapter = OpenAIAdapter(spec.endpoint, spec.model)
+                capabilities = adapter.capabilities(
+                    spec, original_context_sha256=original_context_sha256
+                )
+            else:
+                capabilities = _profile(spec, None)
             prepared = open_prepared_run(
                 run_id,
                 store=store,
                 spec=spec,
-                capabilities=_profile(spec, None),
+                capabilities=capabilities,
                 transport_context=_production_context(spec),
             )
         with prepared:

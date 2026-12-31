@@ -485,7 +485,11 @@ class PreparedRun:
                 )
             if (
                 self.transport_context is None
-                or context_digest(self.transport_context)
+                or context_digest(
+                    self.transport_context,
+                    spec=self.spec if self.spec.schema_version == 3 else None,
+                    frozen_digest=self.manifest.transport_context_sha256,
+                )
                 != self.manifest.transport_context_sha256
             ):
                 raise PreparationError("committed transport context is incompatible")

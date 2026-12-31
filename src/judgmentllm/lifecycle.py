@@ -171,6 +171,7 @@ from judgmentllm.planning import (
 from judgmentllm.preparation import PreparationError, prepare_run
 from judgmentllm.preparation.freezing import AuthoredInputInvalid
 from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV4,
     ExecutableRunManifestV8,
     ExecutableRunManifestV9,
     ExecutableRunManifestV10,
@@ -1912,7 +1913,7 @@ def prepare_managed_generative_live(
                 "Choose a supported managed generative live configuration.",
             )
         _require_presentation(spec)
-        adapter = _managed_live_adapter(spec)
+        adapter = _managed_live_adapter(spec, automatic_retry=automatic_retry)
         if not directory_uses_authority(root):
             root.parent.mkdir(parents=True, exist_ok=True)
             ManagedCatalog(root).bootstrap()
@@ -1938,7 +1939,12 @@ def prepare_managed_generative_live(
         return status
 
 
-def _managed_live_adapter(spec: RunSpecV3):
+def _managed_live_adapter(
+    spec: RunSpecV3,
+    *,
+    automatic_retry: bool = False,
+    original_context_sha256: str | None = None,
+):
     from judgmentllm.execution.managed_live import LiveAdapter
     from judgmentllm.providers.anthropic import AnthropicAdapter
     from judgmentllm.providers.gemini import GeminiAdapter
@@ -1953,14 +1959,32 @@ def _managed_live_adapter(spec: RunSpecV3):
         raise LifecycleError(
             "unsupported_capability", "Managed live retry is unavailable on this route."
         )
-    adapter: LiveAdapter = kind(
+    if kind is OpenAIAdapter:
+        from judgmentllm.production_transport import production_context_for_identity
+
+        adapter = OpenAIAdapter(
+            spec.endpoint,
+            spec.model,
+            concurrency=spec.execution.concurrency,
+            context=production_context_for_identity(
+                spec.provider,
+                spec.endpoint,
+                spec.model,
+                managed_live_automatic_retry=automatic_retry,
+            ),
+        )
+        adapter.validate_new_run(spec, original_context_sha256=original_context_sha256)
+        return adapter
+    other: LiveAdapter = kind(
         spec.endpoint, spec.model, concurrency=spec.execution.concurrency
     )
-    adapter.validate_new_run(spec)
-    return adapter
+    other.validate_new_run(spec)
+    return other
 
 
-def _managed_live_spec(root: Path, run_id: str) -> tuple[RunSpecV3, str, bool]:
+def _managed_live_spec(
+    root: Path, run_id: str
+) -> tuple[RunSpecV3, str, bool, str | None]:
     from judgmentllm.preparation import _load_manifest, _restore_context  # pyright: ignore[reportPrivateUsage]
 
     with status_repository(root) as repository:
@@ -1980,6 +2004,9 @@ def _managed_live_spec(root: Path, run_id: str) -> tuple[RunSpecV3, str, bool]:
             spec,
             repository.get_manifest(run_id).artifact.sha256,
             policy.automatic_retry,
+            manifest.transport_context_sha256
+            if isinstance(manifest, ExecutableRunManifestV4)
+            else None,
         )
 
 
@@ -2191,7 +2218,9 @@ async def aresume_run(
                         "validation",
                         "Managed generative advance uses its exact saved preparation.",
                     )
-                saved, seal, automatic = _managed_live_spec(managed_root, identifier)
+                saved, seal, automatic, original_context_sha256 = _managed_live_spec(
+                    managed_root, identifier
+                )
                 if any(
                     expected is not None and expected != seal
                     for expected in (expected_manifest_sha256, _preparation_seal)
@@ -2199,7 +2228,11 @@ async def aresume_run(
                     raise LifecycleError(
                         "validation", "Saved managed live seal differs."
                     )
-                adapter = _managed_live_adapter(saved)
+                adapter = _managed_live_adapter(
+                    saved,
+                    automatic_retry=automatic,
+                    original_context_sha256=original_context_sha256,
+                )
                 try:
                     if _bound_progress is not None:
                         _bound_progress.mode = reference.mode

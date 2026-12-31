@@ -320,12 +320,12 @@ def _install_transport(
             )
         return httpx.Response(200, json=body)
 
-    original = provider.OpenAIAdapter
+    original = provider.OpenAIAdapter.__init__
 
-    def factory(*args: Any, **kwargs: Any) -> provider.OpenAIAdapter:
-        return original(*args, **kwargs, http_transport=httpx.MockTransport(handler))
+    def init(adapter: provider.OpenAIAdapter, *args: Any, **kwargs: Any) -> None:
+        original(adapter, *args, **kwargs, http_transport=httpx.MockTransport(handler))
 
-    monkeypatch.setattr(provider, "OpenAIAdapter", factory)
+    monkeypatch.setattr(provider.OpenAIAdapter, "__init__", init)
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-qualification-credential")
 
     # Proactor wakeups inspect existing sockets with isinstance(). Keep the
@@ -1063,14 +1063,15 @@ def test_terminal_invalid_harness_continues_in_fresh_process_without_resend(
 import asyncio
 import json
 import sys
-from collections.abc import Generator
 from pathlib import Path
 sys.path.insert(0, sys.argv[1] + "/src")
 sys.path.insert(0, sys.argv[1] + "/tests")
 import pytest
-from fixture_artifacts import snapshot
 from judgmentllm import qualification as q
 from test_openai_qualification import _install_transport
+
+class TerminalInterruption(RuntimeError):
+    pass
 
 async def main():
     patch = pytest.MonkeyPatch()
@@ -1082,8 +1083,8 @@ async def main():
         import judgmentllm.lifecycle as lifecycle
         original = lifecycle.export_run_results
         def stop_after_first(*args, **kwargs):
-            result = original(*args, **kwargs)
-            raise RuntimeError("synthetic terminal process interruption")
+            original(*args, **kwargs)
+            raise TerminalInterruption("synthetic terminal process interruption")
         patch.setattr(lifecycle, "export_run_results", stop_after_first)
     try:
         try:
@@ -1091,43 +1092,36 @@ async def main():
                 directory, authorized_plan_sha256=digest,
                 authorized_source_commit=plan.source_commit, accept_billable_calls=True,
             )
-        except RuntimeError:
+        except TerminalInterruption:
             if sys.argv[3] != "interrupt":
                 raise
             report = q.report_plan(directory)
+        else:
+            if sys.argv[3] == "interrupt":
+                raise AssertionError("terminal interruption did not occur")
         print(json.dumps({"sent": len(sent), "report": report}))
     finally:
         patch.undo()
 asyncio.run(main())
 """
-    first = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            "-c",
-            code,
-            str(repository),
-            str(directory),
-            "interrupt",
-        ],
-        cwd=directory.parent,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=60,
-    )
-    initial = json.loads(first.stdout)
+
+    def child(phase: str) -> dict[str, Any]:
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", code, str(repository), str(directory), phase],
+            cwd=directory.parent,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, (
+            f"Qualification {phase} exited {result.returncode}\n{result.stderr[-3000:]}"
+        )
+        return json.loads(result.stdout)
+
+    initial = child("interrupt")
     assert initial["sent"] == initial["report"]["physical_send_attempts"] == 1
     assert initial["report"]["calls"][0]["assessment_continuation_allowed"] is True
-    resumed = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(repository), str(directory), "resume"],
-        cwd=directory.parent,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=60,
-    )
-    final = json.loads(resumed.stdout)
+    final = child("resume")
     assert final["sent"] == 7
     assert final["report"]["physical_send_attempts"] == 8
     assert all(

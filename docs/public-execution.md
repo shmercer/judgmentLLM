@@ -32,6 +32,12 @@ The existing OpenAI Responses native comparative Batch seal supports
 before creating a run. Compatible alternate identifiers can still use
 supported contracts such as the OpenAI Responses native rubric Batch route.
 
+The ordinary OpenAI Responses Live path can use documented native output
+with default service, caching off, an explicit output token cap and automatic
+retry disabled. The documented contract applies to eligible rubric and
+comparative requests. A saved Live original continues under its sealed
+transport context, including earlier reviewed settings.
+
 OpenAI Responses and Anthropic Messages accept semantic, opt-in cache
 breakpoints with supported native output in ordinary live, managed bulk-live,
 and managed native Batch. Preparation and preview remain offline. Existing

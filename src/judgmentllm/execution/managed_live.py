@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Generator, Iterable
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from shutil import copyfileobj
 from tempfile import TemporaryFile
@@ -77,6 +78,7 @@ from judgmentllm.preparation import (
     _reopen_prepared_run,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.preparation.freezing import SealedRequestReconstructionError
+from judgmentllm.preparation.manifest import ExecutableRunManifestV4
 from judgmentllm.preparation.native import retain_transport_content
 from judgmentllm.preparation.session import PreparedRun
 from judgmentllm.providers.anthropic import AnthropicAdapter, AnthropicRequestRejected
@@ -485,6 +487,29 @@ def cancel_managed_live(root: Path, run_id: str) -> None:
         cancel_owned(repository, run_id, executor.owner.token)
 
 
+def _reopen_owned_live(
+    repository: AuthorityRepository, run_id: str, adapter: LiveAdapter, owner_token: str
+) -> tuple[PreparedRun, str | None]:
+    original_context_sha256 = None
+    capability_resolver = adapter.capabilities
+    if isinstance(adapter, OpenAIAdapter):
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        if isinstance(manifest, ExecutableRunManifestV4):
+            original_context_sha256 = manifest.transport_context_sha256
+            capability_resolver = partial(
+                adapter.capabilities, original_context_sha256=original_context_sha256
+            )
+    prepared = _reopen_prepared_run(
+        repository,
+        run_id,
+        scope=None,
+        capability_resolver=capability_resolver,
+        owner_token=owner_token,
+        transport_context=adapter.transport_context,
+    )
+    return prepared, original_context_sha256
+
+
 async def advance_managed_live_originals(
     root: Path,
     run_id: str,
@@ -506,16 +531,10 @@ async def advance_managed_live_originals(
                     "Managed live run differs from its saved preparation."
                 )
             try:
-                prepared = opened.enter_context(
-                    _reopen_prepared_run(
-                        repository,
-                        run_id,
-                        scope=None,
-                        capability_resolver=adapter.capabilities,
-                        owner_token=executor.owner.token,
-                        transport_context=adapter.transport_context,
-                    )
+                prepared, original_context_sha256 = _reopen_owned_live(
+                    repository, run_id, adapter, executor.owner.token
                 )
+                opened.enter_context(prepared)
             except SealedRequestReconstructionError:
                 raise LifecycleError(
                     "execution",
@@ -537,7 +556,12 @@ async def advance_managed_live_originals(
                 active is not None and live_operation_open(repository, run_id, active)
             ):
                 return
-            adapter.validate_new_run(spec)
+            if isinstance(adapter, OpenAIAdapter):
+                adapter.validate_new_run(
+                    spec, original_context_sha256=original_context_sha256
+                )
+            else:
+                adapter.validate_new_run(spec)
             bulk = None
             if spec.execution.mode == "bulk_live":
                 if (
@@ -727,16 +751,10 @@ async def advance_managed_live_retry(
                 raise IntegrityError(
                     "Managed live retry differs from its saved preparation."
                 )
-            prepared = opened.enter_context(
-                _reopen_prepared_run(
-                    repository,
-                    run_id,
-                    scope=None,
-                    capability_resolver=adapter.capabilities,
-                    owner_token=executor.owner.token,
-                    transport_context=adapter.transport_context,
-                )
+            prepared, original_context_sha256 = _reopen_owned_live(
+                repository, run_id, adapter, executor.owner.token
             )
+            opened.enter_context(prepared)
             spec = prepared.spec
             if (
                 not isinstance(spec, RunSpecV3)
@@ -749,7 +767,12 @@ async def advance_managed_live_retry(
                 automatic or action == "resume"
             ):
                 return latest_live_operation(repository, run_id)
-            adapter.validate_new_run(spec)
+            if isinstance(adapter, OpenAIAdapter):
+                adapter.validate_new_run(
+                    spec, original_context_sha256=original_context_sha256
+                )
+            else:
+                adapter.validate_new_run(spec)
         if action == "resume":
             if selection is not None:
                 raise IntegrityError("Resume uses the registered live retry selection.")

@@ -46,11 +46,16 @@ def test_unsupported_native_comparative_preparation(tmp_path: Path) -> None:
         {"generation": {"max_output_tokens": CAP, "temperature": 0}},
         {"generation": {"max_output_tokens": CAP, "top_p": 1}},
         {"generation": {"max_output_tokens": CAP, "reasoning": {"effort": "none"}}},
-        {"generation": {"max_output_tokens": CAP, "reasoning": {"mode": "disabled"}}},
+        {
+            "generation": {
+                "max_output_tokens": CAP,
+                "reasoning": {"mode": "between_tools"},
+            }
+        },
         {"prompt": baseline["prompt"] | {"native_mechanism": None}},
     ):
         config.write_text(json.dumps(baseline | override), encoding="utf-8")
-        cli(
+        result = cli(
             tmp_path,
             "batch",
             "prepare",
@@ -60,7 +65,8 @@ def test_unsupported_native_comparative_preparation(tmp_path: Path) -> None:
             mode="closed",
             code=2,
         )
-    assert not (tmp_path / "store" / "runs").exists()
+        assert result["status"] == "error", override
+        assert not (tmp_path / "store" / "runs").exists(), override
 
 
 def expected_wire(
