@@ -13,6 +13,7 @@ from typing import Any, Literal
 import httpx2
 import pytest
 from test_managed_decisions_cut import private_directory as private_directory
+from test_openai_responses_batch_study import companion, records
 
 from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import (
@@ -43,6 +44,8 @@ from judgmentllm.persistence.authority_repository import authority_repository
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import fact
+from judgmentllm.preparation import _load_manifest
+from judgmentllm.preparation.manifest import ExecutableRunManifestV14
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from scripts.anthropic_batch_fixture import Service, installed, write_case
 
@@ -51,6 +54,103 @@ def _serial_wave_seal(
     partition: AnthropicOrdinaryPartitionV1, job_limit: int | None
 ) -> AnthropicOrdinaryPartitionV1:
     return partition.model_copy(update={"max_in_flight_jobs": job_limit or 1})
+
+
+@pytest.mark.parametrize(
+    ("layout", "keys"),
+    [
+        ("scores_first", ["scores", "explanations"]),
+        ("explanations_first", ["explanations", "scores"]),
+    ],
+)
+def test_managed_haiku_original_waves_forward_separated_rubric(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    layout: str,
+    keys: list[str],
+) -> None:
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    config = write_case(private_directory / "inputs", capture="full")
+    authored = json.loads(config.read_bytes())
+    authored["model"] = "claude-haiku-5-5"
+    authored["execution"].update(
+        explanations=True,
+        concurrency=1,
+        batch_capacity={"basis": "available", "amount": 1},
+    )
+    authored["generation"] = {"max_output_tokens": 1024}
+    authored["prompt"].update(
+        structured_output="native",
+        native_mechanism="anthropic.messages.output_config.format",
+        output_order=layout,
+    )
+    config.write_text(json.dumps(authored), encoding="utf-8")
+    trait_ids = [row["trait_id"] for row in authored["rubric"]["traits"]]
+    answer = {
+        "scores": [{"trait_id": trait, "category_label": "001"} for trait in trait_ids],
+        "explanations": [
+            {"trait_id": trait, "text": "Synthetic rationale."} for trait in trait_ids
+        ],
+    }
+    ledger = Service(private_directory / "provider.sqlite")
+    ledger.set("message_override", json.dumps({key: answer[key] for key in keys}))
+    original = AnthropicBatchAdapter.__init__
+
+    def initialize(
+        self: AnthropicBatchAdapter, context: AnthropicBatchContextV1, **kwargs: Any
+    ) -> None:
+        kwargs["fixture_transport"] = httpx2.MockTransport(ledger.request)
+        original(self, context, **kwargs)
+
+    monkeypatch.setattr(AnthropicBatchAdapter, "__init__", initialize)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
+    run, store = "managed-layout", catalog.root
+    with installed(ledger, admit_legacy=False):
+        prepared = prepare_batch(
+            config,
+            run_id=run,
+            store=store,
+            job_size=BatchJobSizeV1(max_requests=1, max_input_bytes=65536),
+        )
+        assert prepared.original_jobs is not None
+        assert len(prepared.original_jobs) == 2
+        assert prepared.anthropic_capacity is not None
+        assert prepared.anthropic_capacity.max_in_flight_jobs == 1
+        with authority_repository(catalog, read_only=True) as reader:
+            manifest = _load_manifest(reader, run, unsealed=False)
+            assert isinstance(manifest, ExecutableRunManifestV14)
+            assert manifest.ordinary_partition is not None
+            assert manifest.ordinary_partition.original_admission == "provider_capacity"
+        assert submit_batch(run, store=store).batch.accepted_jobs == 1
+        settled = collect_batch(
+            run,
+            store=store,
+            wait=True,
+            advance_waves=True,
+            original_only=True,
+        )
+        assert settled.batch.accepted_jobs == 2 and settled.batch.missing_members == 0
+        assert ledger.events().count(("POST", "/v1/messages/batches")) == 2
+        for ordinal in (1, 2):
+            [request] = json.loads(ledger.body(ordinal))["requests"]
+            params = request["params"]
+            assert "thinking" not in params and "effort" not in params["output_config"]
+            schema = params["output_config"]["format"]["schema"]
+            assert list(schema["properties"]) == schema["required"] == keys
+        saved = export_batch_provenance(run, store=store)
+        assert (
+            export_batch_provenance(
+                run, store=store, bundle_id=saved.manifest.bundle_id
+            )
+            == saved
+        )
+        members = records(companion(saved.model_dump(mode="json"), "members.jsonl"))
+        assert len(members) == 2 and all(row["evidence"]["usage"] for row in members)
+        with authority_repository(catalog, read_only=True) as reader:
+            results = tuple(reader.iter_results(run))
+            assert len(results) == 2 * len(trait_ids)
+            assert {row.status for row in results} == {"complete"}
 
 
 @pytest.mark.parametrize("resume", [False, True], ids=["same-pass", "fresh-pass"])

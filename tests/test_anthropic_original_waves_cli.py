@@ -87,15 +87,9 @@ def test_study_comparative_lowest_controls_forward_and_reopen(
     assert len(members) == 2 and all(member["evidence"]["usage"] for member in members)
 
 
-@pytest.mark.parametrize(
-    ("layout", "keys"),
-    [
-        ("scores_first", ["scores", "explanations"]),
-        ("explanations_first", ["explanations", "scores"]),
-    ],
-)
-def test_study_haiku_default_reasoning_forwards_order(
-    tmp_path: Path, layout: str, keys: list[str]
+@pytest.mark.parametrize("layout", ["scores_first", "explanations_first"])
+def test_legacy_haiku_original_waves_refuse_separated_rubric(
+    tmp_path: Path, layout: str
 ) -> None:
     Service(tmp_path / "service.sqlite").set("original_wave_requests", 1)
     config = direct_config(tmp_path, HAIKU, layout)
@@ -108,40 +102,9 @@ def test_study_haiku_default_reasoning_forwards_order(
     config["input"] = {"path": str(authored), "format": "jsonl"}
     service, scope, manifest = prepare_case(tmp_path, config)
     assert json.loads(manifest.read_bytes())["batch_shard_count"] == 2
-    traits = [trait["trait_id"] for trait in config["rubric"]["traits"]]
-    scores = [{"trait_id": trait, "category_label": "1"} for trait in traits]
-    explanations = [
-        {"trait_id": trait, "text": f"Synthetic evidence for {trait}."}
-        for trait in traits
-    ]
-    answer = {"scores": scores, "explanations": explanations}
-    service.set("message_override", json.dumps({key: answer[key] for key in keys}))
-    ordinary(tmp_path, "batch", "submit", *scope, code=3)
-    assert _posts(service) == [("POST", BATCH)]
-    [request] = json.loads(service.body())["requests"]
-    params = request["params"]
-    assert "thinking" not in params and "effort" not in params["output_config"]
-    schema = params["output_config"]["format"]["schema"]
-    assert list(schema["properties"]) == schema["required"] == keys
-    ordinary(
-        tmp_path,
-        "batch",
-        "collect",
-        *scope,
-        "--wait",
-        "--advance-waves",
-        "--original-only",
-    )
-    assert _posts(service) == [("POST", BATCH)] * 2
-    report = _audit(tmp_path, scope)
-    saved = _audit(tmp_path, scope, "--bundle-id", report["manifest"]["bundle_id"])
-    assert saved["manifest"] == report["manifest"]
-    results = records(companion(saved, "results.jsonl"))
-    assert len(results) == 2 * len(traits)
-    assert {row["trait_id"] for row in results} == set(traits)
-    assert {row["status"] for row in results} == {"complete"}
-    members = records(companion(saved, "members.jsonl"))
-    assert len(members) == 2 and all(member["evidence"]["usage"] for member in members)
+    denied = ordinary(tmp_path, "batch", "submit", *scope, code=2)
+    assert "limited to offline preparation" in denied["error"]["message"]
+    assert _posts(service) == []
 
 
 def _audit(root: Path, scope: tuple[str, ...], *args: str) -> dict[str, Any]:
