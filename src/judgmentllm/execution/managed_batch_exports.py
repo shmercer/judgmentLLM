@@ -23,7 +23,11 @@ from judgmentllm.persistence.authority_repository import (
     AuthorityRepository,
     authority_repository,
 )
-from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
 from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import (
     BATCH_METADATA_MAX_BYTES,
@@ -43,6 +47,10 @@ from judgmentllm.preparation.manifest import (
 )
 
 # pyright: reportPrivateUsage=false
+
+
+class _MissingAuditProjection(FileNotFoundError):
+    """The registered audit has no local projection manifest."""
 
 
 def _audit_model(manifest: ExecutableRunManifest) -> type[BatchAuditManifestV1]:
@@ -243,6 +251,44 @@ def has_unpublished_batch_projection(
     return True
 
 
+def _reusable_current_audit(
+    reader: AuthorityRepository,
+    run_id: str,
+    cut: BatchAuditCutV1,
+    model: type[BatchAuditManifestV1],
+) -> BatchAuditManifestV1 | None:
+    row = reader.connection.execute(
+        "SELECT r.relative_name, r.sha256 FROM authority_references r "
+        "JOIN authority_objects o ON o.sha256=r.sha256 "
+        "JOIN authority_content_stages s ON s.stage_id=o.stage_id "
+        "WHERE r.run_id=? AND r.relative_name LIKE 'batch/audits/%.json' "
+        "ORDER BY s.rowid DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    reference, digest = row
+    saved = read_reference(reader, run_id, reference, model, registered=True)
+    if saved is None or digest != bytes_digest(canonical_bytes(saved)):
+        raise IntegrityError("The published Batch audit receipt failed verification.")
+    if saved.cut != cut.model_copy(
+        update={"event_high_water_mark": saved.cut.event_high_water_mark}
+    ):
+        return None
+    # The audit's own immutable registration can advance the event frontier.
+    # Any other event may change the projection even with unchanged result counts.
+    intervening = reader.connection.execute(
+        "SELECT kind, entity_kind, entity_id FROM events "
+        "WHERE run_id=? AND event_seq>? ORDER BY event_seq LIMIT 2",
+        (run_id, saved.cut.event_high_water_mark),
+    ).fetchall()
+    if intervening and [tuple(row) for row in intervening] != [
+        ("artifact_registered", "artifact", digest)
+    ]:
+        return None
+    return saved
+
+
 def export_managed_batch_audit(
     run_id: str, root: Path, *, bundle_id: str | None
 ) -> BatchAuditReportV1:
@@ -269,6 +315,17 @@ def export_managed_batch_audit(
             return report(reader, projection, named)
 
         cut = _current_cut(reader, run_id, seal)
+        reusable = _reusable_current_audit(reader, run_id, cut, model)
+        if reusable is not None:
+            try:
+                named = read_managed_batch_audit(
+                    reader, projection, run_id, reusable.bundle_id, seal, model
+                )
+            except _MissingAuditProjection:
+                # An unnamed current export can publish from the checked catalog.
+                pass
+            else:
+                return report(reader, projection, named)
         bundle = _render_audit(reader, projection, manifest, run_id, cut, model)
     raw = canonical_bytes(bundle)
     reference = f"batch/audits/{bundle.bundle_id}.json"
@@ -311,7 +368,12 @@ def read_managed_batch_audit(
         or {file.name for file in bundle.files} != _V1_COMPANIONS
     ):
         raise IntegrityError("Managed Batch audit lacks its original published cut")
-    published = projection.read_reference(reference, max_bytes=BATCH_METADATA_MAX_BYTES)
+    try:
+        published = projection.read_reference(
+            reference, max_bytes=BATCH_METADATA_MAX_BYTES
+        )
+    except FileNotFoundError as error:
+        raise _MissingAuditProjection from error
     raw = canonical_bytes(bundle)
     if published != raw:
         raise IntegrityError(

@@ -34,7 +34,7 @@ Repository = "https://github.com/shmercer/judgmentllm"
 Issues = "https://github.com/shmercer/judgmentllm/issues"
 
 [project.scripts]
-judgmentllm = "judgmentllm.cli:app"
+judgmentllm = "judgmentllm.cli_entry:main"
 
 [project.optional-dependencies]
 openai = ["openai>=3.42.1,<4"]

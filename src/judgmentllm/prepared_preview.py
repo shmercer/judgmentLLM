@@ -247,6 +247,21 @@ class PreparedRequestPreviewV1(VersionedModel):
     )
 
 
+class PreparedPreviewSelector(StrictModel):
+    item_id: str | None = Field(default=None, min_length=1, max_length=256)
+    trait_id: str | None = Field(default=None, min_length=1, max_length=256)
+    pair_uid: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+class PreparedPreviewSelection(StrictModel):
+    selectors: tuple[PreparedPreviewSelector, ...] = Field(min_length=1, max_length=16)
+
+
+class PreparedPreviewReports(VersionedModel):
+    prepared_preview_selection_version: Literal[1] = 1
+    reports: tuple[PreparedRequestPreviewV1, ...]
+
+
 def _selected(
     prepared: PreparedRun,
     item_id: str | None,
@@ -1497,6 +1512,34 @@ def preview_original_live_request(
     pair_uid: str | None = None,
 ) -> PreparedRequestPreviewV1:
     """Read selected original live payloads from a verified preparation."""
+    return _preview_original_live(
+        run_id, store, seal, ((item_id, trait_id, pair_uid),), multiple=False
+    )[0]
+
+
+def preview_original_live_requests(
+    run_id: str, *, store: Path, seal: str, selection: PreparedPreviewSelection
+) -> PreparedPreviewReports:
+    """Read several selections against the same sealed generative preparation."""
+    selectors = tuple(
+        (entry.item_id, entry.trait_id, entry.pair_uid) for entry in selection.selectors
+    )
+    return PreparedPreviewReports(
+        reports=_preview_original_live(run_id, store, seal, selectors, multiple=True)
+    )
+
+
+_PreviewSelector = tuple[str | None, str | None, str | None]
+
+
+def _preview_original_live(
+    run_id: str,
+    store: Path,
+    seal: str,
+    selectors: tuple[_PreviewSelector, ...],
+    *,
+    multiple: bool,
+) -> tuple[PreparedRequestPreviewV1, ...]:
     from judgmentllm.config import load_run_spec
 
     # Reuse lifecycle error translation and adapter selection for read-only
@@ -1530,17 +1573,25 @@ def preview_original_live_request(
             raise ValueError(
                 "preview requires the exact original live preparation seal"
             )
-        if (
-            run.task_kind == "rubric"
-            and (item_id is None or pair_uid is not None)
-            or run.task_kind == "pairwise"
-            and (pair_uid is None or item_id is not None)
-        ):
-            raise ValueError(
-                "select item_id for rubric or an exact pair_uid for pairwise"
-            )
+        for item_id, trait_id, pair_uid in selectors:
+            if (
+                run.task_kind == "rubric"
+                and (item_id is None or pair_uid is not None)
+                or run.task_kind == "pairwise"
+                and (
+                    pair_uid is None
+                    or item_id is not None
+                    or (multiple and trait_id is not None)
+                )
+            ):
+                raise ValueError(
+                    "select item_id for rubric or an exact pair_uid for pairwise"
+                )
         if manifest.capture == "minimal":
-            return PreparedRequestPreviewV1(availability="minimal_capture")
+            return tuple(
+                PreparedRequestPreviewV1(availability="minimal_capture")
+                for _ in selectors
+            )
         spec = load_run_spec(manifest.configuration_location)
         if not isinstance(spec, RunSpecV3):
             raise IntegrityError("Original live preview requires a V3 specification.")
@@ -1574,27 +1625,78 @@ def preview_original_live_request(
             report = _report(spec, protocol).model_copy(
                 update={"preparation_run_id": run_id}
             )
-            selected = _selected(prepared, item_id, trait_id, pair_uid)
-            artifacts = _bounded_artifacts(
-                report, _original_live_entries(prepared, selected)
+            selections = (
+                _preview_selections(prepared, selectors)
+                if multiple
+                else (_selected(prepared, *selectors[0]),)
             )
-            if not artifacts:
-                raise LifecycleError(
-                    "not_found", "Selection is absent from prepared membership."
+            reports: list[PreparedRequestPreviewV1] = []
+            available = _PREVIEW_BYTE_LIMIT - 2048
+            location = store.resolve()
+            for selected in selections:
+                selected_report = _original_live_report(
+                    prepared, report, selected, spec, location
                 )
-            try:
-                if private_preview_content(report.model_dump()) or any(
-                    private_preview_content(a.entry.model_dump()) for a in artifacts
-                ):
-                    raise _Withheld
-                selected_report = report.model_copy(
-                    update={
-                        "requests": tuple(_read_entry(prepared, a) for a in artifacts)
-                    }
+                if multiple:
+                    available -= (
+                        len(selected_report.model_dump_json().encode("utf-8")) + 1
+                    )
+                    if available < 0:
+                        raise _PreviewLimitError(_REPORT_LIMIT)
+                reports.append(selected_report)
+            return tuple(reports)
+
+
+def _preview_selections(
+    prepared: PreparedRun, selectors: tuple[_PreviewSelector, ...]
+) -> tuple[Iterator[RequestDependency], ...]:
+    by_selector: dict[_PreviewSelector, list[RequestDependency]] = {
+        selector: [] for selector in selectors
+    }
+    matched = 0
+    for dependency in prepared.iter_request_dependencies():
+        keys: set[_PreviewSelector] = set()
+        for task in dependency.request.tasks:
+            if task.item_id is not None:
+                keys.add((task.item_id, task.trait_id, None))
+                keys.add((task.item_id, None, None))
+            if task.pair_uid is not None:
+                keys.add((None, None, task.pair_uid))
+        for key in keys.intersection(by_selector):
+            matched += 1
+            if matched > 512:
+                raise _PreviewLimitError(_REPORT_LIMIT)
+            by_selector[key].append(dependency)
+    return tuple(iter(by_selector[selector]) for selector in selectors)
+
+
+def _original_live_report(
+    prepared: PreparedRun,
+    report: PreparedRequestPreviewV1,
+    selected: Iterator[RequestDependency],
+    spec: RunSpecV3,
+    location: Path,
+) -> PreparedRequestPreviewV1:
+    artifacts = _bounded_artifacts(report, _original_live_entries(prepared, selected))
+    if not artifacts:
+        raise LifecycleError(
+            "not_found", "Selection is absent from prepared membership."
+        )
+    try:
+        if private_preview_content(report.model_dump()) or any(
+            private_preview_content(a.entry.model_dump()) for a in artifacts
+        ):
+            raise _Withheld
+        selected_report = report.model_copy(
+            update={
+                "requests": tuple(
+                    _read_entry(prepared, artifact) for artifact in artifacts
                 )
-                return _with_storage(selected_report, spec, store.resolve())
-            except _Withheld:
-                return PreparedRequestPreviewV1(availability="withheld")
+            }
+        )
+        return _with_storage(selected_report, spec, location)
+    except _Withheld:
+        return PreparedRequestPreviewV1(availability="withheld")
 
 
 def preview_original_batch_request(
@@ -1607,6 +1709,31 @@ def preview_original_batch_request(
     pair_uid: str | None = None,
 ) -> PreparedRequestPreviewV1:
     """Read the committed provider member from the original managed Batch."""
+    return _preview_original_batch(
+        run_id, store, seal, ((item_id, trait_id, pair_uid),), multiple=False
+    )[0]
+
+
+def preview_original_batch_requests(
+    run_id: str, *, store: Path, seal: str, selection: PreparedPreviewSelection
+) -> PreparedPreviewReports:
+    """Resolve ordered selectors in one verified preparation and membership scan."""
+    selectors = tuple(
+        (entry.item_id, entry.trait_id, entry.pair_uid) for entry in selection.selectors
+    )
+    return PreparedPreviewReports(
+        reports=_preview_original_batch(run_id, store, seal, selectors, multiple=True)
+    )
+
+
+def _preview_original_batch(
+    run_id: str,
+    store: Path,
+    seal: str,
+    selectors: tuple[_PreviewSelector, ...],
+    *,
+    multiple: bool,
+) -> tuple[PreparedRequestPreviewV1, ...]:
     from judgmentllm.lifecycle import _errors  # pyright: ignore[reportPrivateUsage]
 
     # Keep the seal check and artifact reads in the same checked repository.
@@ -1630,17 +1757,25 @@ def preview_original_batch_request(
             raise ValueError(
                 "preview requires the exact original managed Batch preparation seal"
             )
-        if (
-            manifest.task_kind == "rubric"
-            and (item_id is None or pair_uid is not None)
-            or manifest.task_kind == "pairwise"
-            and (pair_uid is None or item_id is not None)
-        ):
-            raise ValueError(
-                "select item_id for rubric or an exact pair_uid for pairwise"
-            )
+        for item_id, trait_id, pair_uid in selectors:
+            if (
+                manifest.task_kind == "rubric"
+                and (item_id is None or pair_uid is not None)
+                or manifest.task_kind == "pairwise"
+                and (
+                    pair_uid is None
+                    or item_id is not None
+                    or (multiple and trait_id is not None)
+                )
+            ):
+                raise ValueError(
+                    "select item_id for rubric or an exact pair_uid for pairwise"
+                )
         if manifest.capture == "minimal":
-            return PreparedRequestPreviewV1(availability="minimal_capture")
+            return tuple(
+                PreparedRequestPreviewV1(availability="minimal_capture")
+                for _ in selectors
+            )
         capability_resolver = None
         if isinstance(manifest, ExecutableRunManifestV13):
             from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
@@ -1662,9 +1797,22 @@ def preview_original_batch_request(
             report = _report(prepared.spec, manifest.batch_context.protocol).model_copy(
                 update={"preparation_run_id": run_id}
             )
+            try:
+                selections = (
+                    _preview_selections(prepared, selectors)
+                    if multiple
+                    else (_selected(prepared, *selectors[0]),)
+                )
+            except _PreviewLimitError as error:
+                raise LifecycleError("validation", str(error)) from None
+            ordered = [
+                {dependency.request.request_uid: dependency for dependency in selection}
+                for selection in selections
+            ]
             chosen = {
-                d.request.request_uid: d
-                for d in _selected(prepared, item_id, trait_id, pair_uid)
+                uid: member
+                for selection in ordered
+                for uid, member in selection.items()
             }
 
             def entries() -> Iterator[_SelectedArtifacts]:
@@ -1717,21 +1865,45 @@ def preview_original_batch_request(
 
             try:
                 artifacts = _bounded_artifacts(report, entries())
-                if not artifacts or chosen:
+                if any(not selection for selection in ordered) or chosen:
                     raise LifecycleError(
                         "not_found", "Selection is absent from prepared membership."
                     )
-                if private_preview_content(report.model_dump()) or any(
-                    private_preview_content(a.entry.model_dump()) for a in artifacts
-                ):
-                    raise _Withheld
-                return report.model_copy(
-                    update={
-                        "requests": tuple(_read_entry(prepared, a) for a in artifacts)
-                    }
-                )
-            except _Withheld:
-                return PreparedRequestPreviewV1(availability="withheld")
+                if private_preview_content(report.model_dump()):
+                    return tuple(
+                        PreparedRequestPreviewV1(availability="withheld")
+                        for _ in selectors
+                    )
+                # Each committed artifact is verified and read once, including
+                # when two rubric selectors share a request group.
+                emitted: dict[str, PreparedRequestEntry | None] = {}
+                for artifact in artifacts:
+                    uid = artifact.entry.request_uid
+                    try:
+                        if private_preview_content(artifact.entry.model_dump()):
+                            raise _Withheld
+                        emitted[uid] = _read_entry(prepared, artifact)
+                    except _Withheld:
+                        emitted[uid] = None
+                reports: list[PreparedRequestPreviewV1] = []
+                available = _PREVIEW_BYTE_LIMIT - 2048
+                for selection in ordered:
+                    matched = tuple(
+                        entry for uid, entry in emitted.items() if uid in selection
+                    )
+                    selected_report = (
+                        PreparedRequestPreviewV1(availability="withheld")
+                        if any(entry is None for entry in matched)
+                        else report.model_copy(update={"requests": matched})
+                    )
+                    if multiple:
+                        available -= (
+                            len(selected_report.model_dump_json().encode("utf-8")) + 1
+                        )
+                        if available < 0:
+                            raise _PreviewLimitError(_REPORT_LIMIT)
+                    reports.append(selected_report)
+                return tuple(reports)
             except _PreviewLimitError as error:
                 raise LifecycleError("validation", str(error)) from None
 

@@ -197,14 +197,14 @@ def audit(source: Path, output: Path) -> dict[str, Any]:
         == (clean / "README.md").read_text(encoding="utf-8").strip()
     )
     (entry,) = (n for n in first if n.endswith(".dist-info/entry_points.txt"))
-    assert b"judgmentllm = judgmentllm.cli:app" in first[entry]
+    assert b"judgmentllm = judgmentllm.cli_entry:main" in first[entry]
     assert b"judgmentllm-keyring" not in first[entry]
     assert "judgmentllm/_gemini_batch_keyring.py" in first
     assert "judgmentllm/keyring.py" not in first
     assert "src/judgmentllm/keyring.py" not in source_files
     assert tomllib.loads(source_files["pyproject.toml"].decode())["project"][
         "scripts"
-    ] == {"judgmentllm": "judgmentllm.cli:app"}
+    ] == {"judgmentllm": "judgmentllm.cli_entry:main"}
     (license_name,) = (n for n in first if n.endswith(".dist-info/licenses/LICENSE"))
     assert first[license_name] == (clean / "LICENSE").read_bytes()
     for name, raw in (first | source_files).items():
