@@ -62,6 +62,7 @@ jobs:
           overwrite: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() }}
+        continue-on-error: true
         with:
           name: standard-timings-ordinary-${{ matrix.shard }}
           path: ${{ runner.temp }}/standard-timings/*.xml
@@ -110,6 +111,7 @@ jobs:
           overwrite: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() }}
+        continue-on-error: true
         with:
           name: standard-timings-serial
           path: ${{ runner.temp }}/standard-timings/*.xml
@@ -155,6 +157,7 @@ jobs:
           overwrite: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ always() }}
+        continue-on-error: true
         with:
           name: standard-timings-managed
           path: ${{ runner.temp }}/standard-timings/*.xml
