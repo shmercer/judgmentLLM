@@ -44,7 +44,7 @@ from judgmentllm.persistence.authority_repository import authority_repository
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import fact
-from judgmentllm.preparation import _load_manifest
+from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.manifest import ExecutableRunManifestV14
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from scripts.anthropic_batch_fixture import Service, installed, write_case

@@ -348,7 +348,7 @@ async def test_installed_comparative_reasoning_keeps_forced_choice(
     baseline = None
     identities: list[tuple[str, str, str]] = []
     no_upfront = "disabled" if model == HAIKU else "between_tools"
-    cases = (
+    cases: tuple[dict[str, str], ...] = (
         {},
         {"mode": "adaptive"},
         {"effort": default},
