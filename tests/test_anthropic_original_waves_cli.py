@@ -103,7 +103,7 @@ def test_legacy_haiku_original_waves_refuse_separated_rubric(
     service, scope, manifest = prepare_case(tmp_path, config)
     assert json.loads(manifest.read_bytes())["batch_shard_count"] == 2
     denied = ordinary(tmp_path, "batch", "submit", *scope, code=2)
-    assert "limited to offline preparation" in denied["error"]["message"]
+    assert denied["error"]["category"] == "validation"
     assert _posts(service) == []
 
 
