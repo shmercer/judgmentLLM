@@ -30,6 +30,7 @@ from judgmentllm.batch_models import (
     AnthropicBatchCreateProofV1,
     AnthropicOriginalJobV1,
     AnthropicStudyCapacityV1,
+    BatchCollectionDiagnosticV1,
     BatchControlOptionsV1,
     BatchDiagnosticV1,
     BatchMockOptions,
@@ -100,6 +101,7 @@ from judgmentllm.lifecycle import (
     _no_event_loop,  # pyright: ignore[reportPrivateUsage]
     export_managed_preparation,
 )
+from judgmentllm.lifecycle_errors import BatchCollectionInterrupted
 from judgmentllm.lifecycle_models import BatchProgress, LifecycleError, RetrySelection
 from judgmentllm.persistence.authority import directory_uses_authority
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
@@ -1864,8 +1866,14 @@ async def _control_managed_batch(
     )
 
     with _errors(identifier, root), ExitStack() as ownership:
+        provider = None
+        if seal is None:
+            with status_repository(root) as repository:
+                provider = repository.get_run(identifier).provider
         original_owner = None
-        if original_only:
+        if original_only and provider == "openai":
+            budget.original_jobs_only = True
+        elif original_only:
             from judgmentllm.execution.anthropic_batch_retry import read_plan
             from judgmentllm.persistence.authority import ManagedCatalog
             from judgmentllm.persistence.authority_execution import managed_executor
@@ -1892,11 +1900,10 @@ async def _control_managed_batch(
                         "Original-only Anthropic Batch operation refused: a retry is registered",
                     )
         interrupted = False
+        stream_interrupted = False
         receipt = None
         try:
             if seal is None:
-                with status_repository(root) as repository:
-                    provider = repository.get_run(identifier).provider
                 if provider == "anthropic" and limits is None:
                     from judgmentllm.execution._managed_anthropic_ordinary import (
                         run_managed_anthropic_ordinary,
@@ -1934,6 +1941,8 @@ async def _control_managed_batch(
                     collect=action in ("collect", "resume"),
                     fault=fault,
                 )
+        except BatchCollectionInterrupted:
+            interrupted = stream_interrupted = True
         except (
             BudgetExhausted,
             OSError,
@@ -1944,6 +1953,14 @@ async def _control_managed_batch(
         if (progress := managed_collection_progress()) is not None:
             progress.verifying()
         status = _batch_status(identifier, root)
+        if stream_interrupted:
+            status = status.model_copy(
+                update={
+                    "batch_collection_diagnostic": BatchCollectionDiagnosticV1(
+                        code="batch_stream_interrupted"
+                    ),
+                }
+            )
         scheduled = budget.scheduled
         if scheduled is not None:
             scheduled.pending |= bool(
@@ -1968,9 +1985,14 @@ async def _control_managed_batch(
             and status.batch.recovery_required
         ):
             status = status.model_copy(update={"outcome": "partial"})
-        if original_only:
+        if original_owner is not None:
             return _managed_original_anthropic_audit(identifier, root, budget, status)
-        if seal is None and action in ("collect", "resume", "wait") and not interrupted:
+        if (
+            seal is None
+            and action in ("collect", "resume", "wait")
+            and not interrupted
+            and not original_only
+        ):
             _retain_managed_retry_audit(root, status)
         return status
 
@@ -2016,6 +2038,8 @@ def _managed_original_anthropic_audit(
     from judgmentllm.execution.managed_batch_exports import export_managed_batch_audit
 
     scheduled = budget.scheduled
+    if scheduled is not None:
+        scheduled.owned_original_anthropic = True
     if scheduled is not None and _batch_wait_pending(status, scheduled):
         next_poll = asyncio.get_running_loop().time()
         if not scheduled.local_progress:
@@ -2059,6 +2083,7 @@ async def _control_managed_gemini_batch(
     retry: tuple[str, str, Sequence[str] | None] | None = None,
     require_first: bool = False,
     essay_scope: bool = False,
+    original_jobs_only: bool = False,
 ) -> BatchRunStatusV1:
     from judgmentllm.execution._managed_gemini import run_managed_gemini
 
@@ -2077,6 +2102,7 @@ async def _control_managed_gemini_batch(
                 retry=retry,
                 require_first=require_first,
                 essay_scope=essay_scope,
+                original_jobs_only=original_jobs_only,
             )
         except ManagedSchedulingStopped:
             pending, failed = True, False
@@ -2089,7 +2115,11 @@ async def _control_managed_gemini_batch(
                 status.provider_pressure
                 and not status.batch.accepted_collection_pending
             )
-        if not pending and action in ("collect", "resume", "wait"):
+        if (
+            not pending
+            and action in ("collect", "resume", "wait")
+            and not original_jobs_only
+        ):
             _retain_managed_retry_audit(root, status)
         if failed:
             return status.model_copy(update={"outcome": "error"})
@@ -2269,6 +2299,10 @@ async def _control(
             raise LifecycleError(
                 "validation", "original_only requires batch collect or resume"
             )
+        if original_only and scheduled is not None and scheduled.advance_waves:
+            raise LifecycleError(
+                "validation", "Original-only Batch cannot advance waves"
+            )
         if gemini_retry_download and (
             action != "collect" or gemini_developer_seal is None
         ):
@@ -2389,13 +2423,12 @@ async def _control(
                     expected_create_proof_sha256,
                     submit_limits,
                 ),
-                excluded=(use_frozen_snapshot, publish_settled_cut, original_only),
+                excluded=(use_frozen_snapshot, publish_settled_cut),
             )
             if (
                 configured_gemini is not None
                 and gemini_vertex_seal is None
                 and not gemini_retry_download
-                and not original_only
             ):
                 return await _control_managed_gemini_batch(
                     action,
@@ -2407,6 +2440,7 @@ async def _control(
                     options=options,
                     scheduled=scheduled,
                     fault=_fault,
+                    original_jobs_only=original_only,
                 )
             return await _control_managed_batch(
                 action,
@@ -2603,6 +2637,8 @@ async def _control(
             )
             if original_only:
                 assert result.owned_status is not None
+                if scheduled is not None:
+                    scheduled.owned_original_anthropic = True
                 return result.owned_status
             return _anthropic_control_status(identifier, root, budget, result)
         if (
@@ -3945,7 +3981,7 @@ async def _schedule_batch_wait(
         status = await run_pass(scheduled, pass_options)
         if not _batch_wait_pending(status, scheduled):
             return status
-        if original_only:
+        if original_only and scheduled.owned_original_anthropic:
             if reporter is not None:
                 reporter.observe(status)
             next_poll = scheduled.original_next_poll_at

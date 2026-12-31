@@ -101,7 +101,17 @@ from judgmentllm.providers.gemini_batch import GeminiBatchAdapter, create_body
 from judgmentllm.storage import storage_write
 
 
+class GeminiCreateDeferred(Exception):
+    """No new create intent was admitted in the current wait window."""
+
+
 class ManagedGeminiOperations:
+    def can_advance_original(self) -> bool:
+        # A short polling window should leave time to receive and commit a
+        # create acknowledgement. This is an admission floor, not a deadline
+        # extension or a guarantee that the provider will acknowledge in time.
+        return self.dispatch != "advance" or self.budget.remaining() >= 3
+
     def __init__(
         self,
         owner: ManagedExecutor,
@@ -549,6 +559,8 @@ class ManagedGeminiOperations:
                 digest=bytes.fromhex(uploaded.sha256),
             ),
         )
+        if not self.can_advance_original():
+            raise GeminiCreateDeferred
         receipt = await self._send(shard, uploaded)
         assert isinstance(receipt, GeminiBatchCreateReceiptV1)
         return receipt

@@ -42,7 +42,10 @@ from judgmentllm.execution._gemini_study_retry import (
     register_managed_retry,
     retry_shards,
 )
-from judgmentllm.execution._managed_gemini_operations import ManagedGeminiOperations
+from judgmentllm.execution._managed_gemini_operations import (
+    GeminiCreateDeferred,
+    ManagedGeminiOperations,
+)
 from judgmentllm.execution._managed_gemini_results import (
     collect_gemini_study_file,
     fail_gemini_source,
@@ -99,6 +102,7 @@ async def run_managed_gemini(
     retry: tuple[str, str, Sequence[str] | None] | None = None,
     require_first: bool = False,
     essay_scope: bool = False,
+    original_jobs_only: bool = False,
 ) -> tuple[bool, bool]:
     with (
         managed_executor(
@@ -171,7 +175,7 @@ async def run_managed_gemini(
             dispatch = "retry"
         elif action == "submit":
             dispatch = "submit"
-        elif budget.advances_original_waves:
+        elif budget.advances_original_waves and not original_jobs_only:
             dispatch = "advance"
         adapter = GeminiBatchAdapter._developer_live(
             manifest.batch_context, configured=True
@@ -196,7 +200,8 @@ async def run_managed_gemini(
                     action, ops, prepared, manifest, scheduled
                 )
                 if (
-                    manifest.native_batch_retry_version == 1
+                    not original_jobs_only
+                    and manifest.native_batch_retry_version == 1
                     and (
                         action in ("submit", "resume") or budget.advances_original_waves
                     )
@@ -208,7 +213,7 @@ async def run_managed_gemini(
                     )
                     if advanced is not None:
                         return advanced
-                if action != "submit":
+                if action != "submit" and not original_jobs_only:
                     child_pending, child_failed = await _collect_retry_jobs(
                         action, ops, prepared, manifest
                     )
@@ -277,6 +282,8 @@ async def run_managed_gemini(
                 if collected != "released" or dispatch is None:
                     return collected == "more", collected == "failed"
             return False, False
+        except GeminiCreateDeferred:
+            return True, False
         except (BudgetExhausted, OSError):
             if scheduled is not None:
                 scheduled.interrupted = True
@@ -632,7 +639,11 @@ async def _drive_provider_capacity(
             pending = True
             continue
         # A new file needs start, finalize and metadata, followed by create.
-        if budget.options.max_io_steps - budget.steps < (4 if uploaded is None else 2):
+        if (
+            not ops.can_advance_original()
+            or budget.options.max_io_steps - budget.steps
+            < (4 if uploaded is None else 2)
+        ):
             pending = True
             continue
         with owner.repository(read_only=True) as repository:
@@ -641,6 +652,9 @@ async def _drive_provider_capacity(
                 continue
         try:
             receipt = await ops.submit(prepared, shard, uploaded)
+        except GeminiCreateDeferred:
+            pending = True
+            continue
         except ProcessingCapacityBusy:
             record_capacity_deferral(owner, shard.shard_id)
             pending = True

@@ -538,7 +538,23 @@ class BatchRetryOutcomeV1(EvidenceModel):
     actual_charge_usd: float | None = None
 
 
+class BatchCollectionDiagnosticV1(EvidenceModel):
+    schema_version: Literal[1] = 1
+    code: Literal[
+        "batch_source_binding",
+        "batch_source_framing",
+        "batch_row_rejected",
+        "batch_source_prefix",
+        "batch_source_eof",
+        "batch_collection_storage",
+        "batch_stream_interrupted",
+    ]
+
+
 class BatchRunStatusV1(EvidenceModel):
+    batch_collection_diagnostic: BatchCollectionDiagnosticV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     cancel_pass: ManagedBatchCancelPassV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

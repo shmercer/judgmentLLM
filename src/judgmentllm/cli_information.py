@@ -40,6 +40,7 @@ def optional_protocols() -> list[str]:
             "anthropic-messages-original-audit-v1",
             "batch-retry-request-uid-file-v1",
             "managed-native-batch-retry-v1",
+            "managed-native-batch-original-collection-v1",
             "managed-execution-controls-v1",
             "managed-native-batch-openai-cancel-v1",
             "managed-native-batch-anthropic-cancel-v1",

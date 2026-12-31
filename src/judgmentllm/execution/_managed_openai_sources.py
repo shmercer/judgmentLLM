@@ -42,6 +42,7 @@ from judgmentllm.execution.openai_batch import (
     source_id,
     verify_ready_role,
 )
+from judgmentllm.lifecycle_errors import BatchCollectionInterrupted, LifecycleError
 from judgmentllm.openai_batch_transport import PreparedOpenAIBatchRequest
 from judgmentllm.persistence.authority import ReservedEvidence
 from judgmentllm.persistence.authority_execution import ManagedExecutor
@@ -50,7 +51,11 @@ from judgmentllm.persistence.hashing import (
     canonical_bytes,
     semantic_digest,
 )
-from judgmentllm.persistence.models import IntegrityError, SubmissionRecord
+from judgmentllm.persistence.models import (
+    IntegrityError,
+    PersistenceError,
+    SubmissionRecord,
+)
 from judgmentllm.persistence.native_batch import (
     fact,
     latest,
@@ -60,8 +65,14 @@ from judgmentllm.persistence.native_batch import (
 )
 from judgmentllm.preparation.manifest import ExecutableRunManifestV13
 from judgmentllm.preparation.session import PreparedRun, RequestDependency
+from judgmentllm.providers.batch_protocol import (
+    BatchEvidenceWithheld,
+    BatchSourceOverrun,
+)
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 from judgmentllm.providers.openai_batch_response import OpenAIBatchResponse
+from judgmentllm.providers.protocol import ProviderIntegrityError
+from judgmentllm.storage import StorageWriteError
 
 StudyMember = tuple[BatchMemberV1, RequestDependency, PreparedOpenAIBatchRequest]
 StudyMembers = Mapping[str, StudyMember]
@@ -126,19 +137,29 @@ async def collect_openai_sources(
         ):
             indexed.verify_roster(budget.read_ready)
     for ready, pinned in pending:
-        if not await _collect_file(
-            owner,
-            adapter,
-            budget,
-            manifest,
-            spec,
-            submission,
-            ready,
-            pinned,
-            receipt,
-            members,
-            indexed,
-        ):
+        try:
+            collected = await _collect_file(
+                owner,
+                adapter,
+                budget,
+                manifest,
+                spec,
+                submission,
+                ready,
+                pinned,
+                receipt,
+                members,
+                indexed,
+            )
+        except StorageWriteError:
+            raise
+        except PersistenceError:
+            raise LifecycleError(
+                "execution",
+                "The original Batch result could not be verified or committed in local storage.",
+                reason="batch_collection_storage",
+            ) from None
+        if not collected:
             return
 
     with owner.repository() as repository:
@@ -181,6 +202,30 @@ async def collect_openai_sources(
             )
 
 
+async def _result_metadata(
+    adapter: OpenAIBatchAdapter,
+    budget: InvocationBudget,
+    file_id: str,
+    source: str,
+    *,
+    final: bool,
+) -> tuple[tuple[str, str, int], int | None]:
+    operation = "file_metadata_final" if final else "file_metadata_initial"
+    try:
+        with adapter.diagnose(operation, source):
+            if final:
+                return await budget.call(partial(adapter.file_metadata, file_id)), None
+            return await budget.call(partial(adapter.result_file_metadata, file_id))
+    except (BatchEvidenceWithheld, ProviderIntegrityError):
+        raise LifecycleError(
+            "execution",
+            "The original Batch result-file metadata failed verification.",
+            reason="batch_source_eof" if final else "batch_source_binding",
+        ) from None
+    except OSError:
+        raise BatchCollectionInterrupted from None
+
+
 async def _collect_file(
     owner: ManagedExecutor,
     adapter: OpenAIBatchAdapter,
@@ -198,11 +243,12 @@ async def _collect_file(
     job = submission.submission_id
     file_id = status.file_for(ready.role)
     if file_id is None:
-        raise IntegrityError(
-            "Managed OpenAI Batch result-file identity is unavailable."
+        raise LifecycleError(
+            "execution",
+            "The original Batch result-file identity is unavailable.",
+            reason="batch_source_binding",
         )
-    with adapter.diagnose("file_metadata_initial", key):
-        meta, expiry = await budget.call(partial(adapter.result_file_metadata, file_id))
+    meta, expiry = await _result_metadata(adapter, budget, file_id, key, final=False)
     binding = OpenAIBatchSourceBindingV1(
         ready=ready,
         create_receipt_sha256=bytes_digest(canonical_bytes(receipt)),
@@ -213,7 +259,11 @@ async def _collect_file(
     )
     record_limit = manifest.batch_context.limits.max_record_bytes
     if binding.byte_size > manifest.batch_context.max_source_bytes:
-        raise IntegrityError("Managed OpenAI source exceeds its sealed byte limit.")
+        raise LifecycleError(
+            "execution",
+            "The original Batch result file exceeds its sealed byte limit.",
+            reason="batch_source_binding",
+        )
     initial = BatchCursorV1(
         run_id=run_id,
         submission_id=job,
@@ -277,7 +327,11 @@ async def _collect_file(
             or current.submission_id != job
             or current.source_id != key
         ):
-            raise IntegrityError("Managed OpenAI Batch source binding changed.")
+            raise LifecycleError(
+                "execution",
+                "The original Batch result-file binding changed.",
+                reason="batch_source_binding",
+            )
     if current.exhausted:
         return True
 
@@ -303,8 +357,10 @@ async def _collect_file(
                     return False
                 line, separator, tail = buffered.partition(b"\n")
                 if not line.strip() or len(line) + len(separator) > record_limit:
-                    raise IntegrityError(
-                        "Managed OpenAI Batch source has invalid record framing."
+                    raise LifecycleError(
+                        "execution",
+                        "The original Batch result file contains invalid record framing.",
+                        reason="batch_source_framing",
                     )
                 raw = bytes(line)
                 scope.start_row(len(raw))
@@ -313,8 +369,10 @@ async def _collect_file(
                     with members.use_managed_repository(scope.repository):
                         screened = adapter.screen_result(raw, indexed)
                         if screened is None:
-                            raise IntegrityError(
-                                "Managed OpenAI Batch member failed evidence screening."
+                            raise LifecycleError(
+                                "execution",
+                                "An original Batch result row failed evidence screening.",
+                                reason="batch_row_rejected",
                             )
                         name = screened[0]
                         member = indexed.member(name)
@@ -322,8 +380,10 @@ async def _collect_file(
                 else:
                     screened = adapter.screen_result(raw, expected_wires)
                     if screened is None:
-                        raise IntegrityError(
-                            "Managed OpenAI Batch member failed evidence screening."
+                        raise LifecycleError(
+                            "execution",
+                            "An original Batch result row failed evidence screening.",
+                            reason="batch_row_rejected",
                         )
                     name = screened[0]
                     member, dependency, wire = members[name]
@@ -337,7 +397,11 @@ async def _collect_file(
                     following.position == current.position
                     and following.prefix_sha256 != current.prefix_sha256
                 ):
-                    raise IntegrityError("Managed OpenAI Batch result prefix changed.")
+                    raise LifecycleError(
+                        "execution",
+                        "The original Batch result prefix no longer matches its saved cursor.",
+                        reason="batch_source_prefix",
+                    )
                 if cursor.position >= current.position:
                     commit_managed_batch_row(
                         owner,
@@ -364,8 +428,10 @@ async def _collect_file(
                 buffered = bytearray(tail)
                 continue
             if len(buffered) >= record_limit:
-                raise IntegrityError(
-                    "Managed OpenAI Batch result record exceeds its byte limit."
+                raise LifecycleError(
+                    "execution",
+                    "An original Batch result record exceeds its sealed byte limit.",
+                    reason="batch_source_framing",
                 )
             scope.before_source_read()
             try:
@@ -374,31 +440,44 @@ async def _collect_file(
                     chunk = await budget.call(read_chunk)
             except StopAsyncIteration:
                 eof = True
+            except (BatchEvidenceWithheld, BatchSourceOverrun, ProviderIntegrityError):
+                raise LifecycleError(
+                    "execution",
+                    "The original Batch result stream failed transport verification.",
+                    reason="batch_source_framing",
+                ) from None
+            except OSError:
+                raise BatchCollectionInterrupted from None
             else:
                 received += len(chunk)
                 if received > binding.byte_size:
-                    raise IntegrityError(
-                        "Managed OpenAI Batch source exceeded its advertised length."
+                    raise LifecycleError(
+                        "execution",
+                        "The original Batch result stream exceeded its advertised length.",
+                        reason="batch_source_eof",
                     )
                 buffered.extend(chunk)
                 if scope.progress is not None:
                     scope.progress.receive(len(chunk))
         scope.close()
-    except (BudgetExhausted, IntegrityError, OSError):
+    except (BudgetExhausted, LifecycleError, PersistenceError, OSError):
         scope.flush()
         raise
     finally:
         scope.discard()
         await budget.close_reader(stream)
 
-    with adapter.diagnose("file_metadata_final", key):
-        final = await budget.call(partial(adapter.file_metadata, file_id))
+    final, _ = await _result_metadata(adapter, budget, file_id, key, final=True)
     if (
         received != binding.byte_size
         or cursor.position < current.position
         or final != meta
     ):
-        raise IntegrityError("Managed OpenAI Batch source changed before verified EOF.")
+        raise LifecycleError(
+            "execution",
+            "The original Batch result file changed before verified EOF.",
+            reason="batch_source_eof",
+        )
     with owner.repository() as repository:
 
         def finish_source() -> None:

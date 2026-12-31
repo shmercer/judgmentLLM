@@ -1277,6 +1277,11 @@ def register_commands(app: typer.Typer) -> None:
                 raise LifecycleError(
                     "validation", "--original-only requires batch collect or resume"
                 )
+            if original_only and advance_waves:
+                raise LifecycleError(
+                    "validation",
+                    "--original-only cannot be combined with --advance-waves",
+                )
             if gemini_retry_download and (name != "collect" or wait):
                 raise LifecycleError(
                     "validation",

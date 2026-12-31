@@ -394,6 +394,8 @@ async def _drive_direct(
         await collect_original(
             action, owner, budget, adapter, prepared, manifest, shard, approval, intents
         )
+    if budget.original_jobs_only:
+        return known
     result = await drive_managed_openai_retry(
         action,
         owner,

@@ -132,6 +132,7 @@ class CollectWaitPass:
     advance_retry: bool = False
     local_progress: bool = False
     original_next_poll_at: float | None = None
+    owned_original_anthropic: bool = False
 
     @property
     def advances_jobs(self) -> bool:
@@ -157,6 +158,7 @@ class InvocationBudget:
         self.waiting = waiting
         self.scheduled: CollectWaitPass | None = None
         self.resume_existing_retry = False
+        self.original_jobs_only = False
         self.deadline = (
             asyncio.get_running_loop().time() if entered is None else entered
         ) + self.options.deadline_seconds

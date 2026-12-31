@@ -538,6 +538,58 @@ def test_managed_gemini_holds_lost_create_across_repeated_controls(
         assert not service.calls(1)
 
 
+def test_original_only_collects_accepted_siblings_after_short_wave_wait(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, catalog, kwargs = _case(
+        private_directory, monkeypatch, True, provider_capacity=True, allowance=16_384
+    )
+    for slot in (0, 1):
+        service.set("hold_job", True, slot)
+
+    def lose_third_ack(stage: str, _identity: str) -> None:
+        if stage == "after_batch_forward" and service.calls(2)[-1:] == ["create"]:
+            raise Interrupted
+
+    with installed(service, developer_wire=True, configured=True):
+        assert submit_batch("001", **kwargs).batch.accepted_jobs == 2
+        for slot in (0, 1):
+            service.set("hold_job", False, slot)
+        short = collect_batch(
+            "001", wait=True, advance_waves=True, wait_seconds=1, **kwargs
+        )
+        assert short.batch.accepted_jobs == 2
+        assert short.batch.unresolved_operations == 0
+        assert not service.calls(2)
+        with pytest.raises(Interrupted):
+            collect_batch(
+                "001",
+                wait=True,
+                advance_waves=True,
+                wait_seconds=15,
+                _fault=lose_third_ack,
+                **kwargs,
+            )
+        held = get_batch_status("001", store=catalog.root)
+        assert held.batch.accepted_jobs == 2 and held.batch.unresolved_operations == 1
+        recovered = resume_batch("001", original_only=True, **kwargs)
+        assert recovered.outcome == "partial"
+        assert recovered.batch.accepted_jobs == 2
+        assert (
+            recovered.batch.unresolved_operations
+            == recovered.batch.missing_members
+            == 1
+        )
+        assert not recovered.batch.accepted_collection_pending
+        assert service.calls(2) == ["start", "finalize", "input", "create"]
+        assert (
+            get_batch_status("001", store=catalog.root).batch.unresolved_operations == 1
+        )
+        audit = export_batch_provenance("001", store=catalog.root)
+        assert audit.manifest.cut.member_receipt_count == 2
+
+
 def test_managed_gemini_inspects_terminal_failure_without_dispatch_authority(
     private_directory: Path,
     monkeypatch: pytest.MonkeyPatch,
