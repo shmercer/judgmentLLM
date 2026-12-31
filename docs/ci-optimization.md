@@ -3,23 +3,29 @@
 ## Standard verification
 
 Every pull request to `main` runs **Standard verification** in GitHub Actions
-on Ubuntu/Python 3.11. Two ordinary shards run alongside the serial job.
-A stable hash of each ordinary pytest node ID assigns it to one shard. Each
-shard uses four pytest-xdist workers and has a 120-minute limit. The serial job
-uses one pytest process and has a 90-minute limit. After the Python 3.11
-serial tests, that job verifies the pinned Linux managed runtime and runs the
-managed tests in a separate single-process environment using private ext4
-scratch. When the runner mounts its workspace without barriers, the job uses
-a disposable ext4 fixture volume mounted with barriers for synthetic coverage.
-It combines their
-branch coverage with the serial dataset before upload. The installed native
-qualification on the required platforms is a separate acceptance check.
+on Ubuntu. Ruff, Pyright and documentation checks run before the test jobs.
+Six Python 3.11 ordinary shards run alongside two Python 3.11 serial lanes and
+the qualified Linux managed-runtime job. The ordinary shards use a deterministic
+collection-time partition weighted by retained hosted per-case timings.
+The profile uses Standard run 52877414916 and rounds observed costs to seconds.
+It gives unprofiled tests a default weight so they join the same partition.
+Each ordinary shard uses four pytest-xdist workers and has a 120-minute limit.
+The serial lanes separate study lifecycle tests from the other serial tests.
+The serial and qualified managed jobs each use one pytest process on separate
+runners and have 90-minute limits.
+The managed job verifies the pinned runtime and runs the same managed test
+selection using private ext4 scratch. When the runner mounts its workspace
+without barriers, jobs use a disposable ext4 fixture volume mounted with
+barriers for synthetic coverage. Installed native qualification on the
+required platforms is a separate acceptance check.
 
-The required job checks that the ordinary matrix and serial job succeeded, runs
-Ruff, Pyright and documentation checks once, and combines all three coverage
-datasets from the same workflow run. It reports coverage.py's combined statement and branch percentage
+The required job checks that static verification and every test job succeeded
+and combines all nine expected coverage datasets from the same workflow run.
+It reports coverage.py's combined statement and branch percentage
 and fails below **85%**. **90%** is an aspiration. Failed or cancelled test
 jobs and missing or empty coverage inputs cannot satisfy the required check.
+Each test job retains an optional per-case timing report for comparing shard
+load and locating expensive setup or execution.
 For local commands, see the [testing guide](testing-guide.md).
 
 ## Extended verification

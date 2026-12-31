@@ -1,5 +1,6 @@
 """Installed original waves at practical study capacity."""
 
+import subprocess
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -81,19 +82,28 @@ def test_study_waves_settle_more_than_thirty_two_jobs(tmp_path: Path) -> None:
     assert prepared["original_jobs"][-1]["split_reason"] == "end_of_run"
     page = cli(tmp_path, "batch", "status", *selection, "--original-job-offset", "32")
     assert [job["ordinal"] for job in page["original_jobs"]] == [32, 33, 34]
-    settled = cli(
-        tmp_path,
-        "batch",
-        "collect",
-        *selection,
-        "--wait",
-        "--advance-waves",
-        "--wait-seconds",
-        "180",
-        study=True,
-        cut="original_wait_clock",
-        timeout_seconds=190,
-    )
+    # The wait clock is synthetic. Give real SDK and storage operations their
+    # own process watchdog, including verification under shared runner load.
+    try:
+        settled = cli(
+            tmp_path,
+            "batch",
+            "collect",
+            *selection,
+            "--wait",
+            "--advance-waves",
+            "--wait-seconds",
+            "180",
+            study=True,
+            cut="original_wait_clock",
+            timeout_seconds=420,
+        )
+    except subprocess.TimeoutExpired as error:
+        calls = Counter(method for method, _ in service.events())
+        pytest.fail(
+            f"Offline {count}-job collect exceeded the {error.timeout:g}s process "
+            f"watchdog. Fixture event counts: {dict(calls)}."
+        )
     assert settled["batch"]["accepted_jobs"] == count
     assert settled["batch"]["missing_members"] == 0
     assert sum(job["collected_members"] for job in settled["original_jobs"]) == count
