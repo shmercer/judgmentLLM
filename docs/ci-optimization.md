@@ -4,11 +4,15 @@
 
 Every pull request to `main` runs **Standard verification** in GitHub Actions
 on Ubuntu. Ruff, Pyright and documentation checks run before the test jobs.
-Four Python 3.11 ordinary shards run alongside the Python 3.11 serial job and
-the qualified Linux managed-runtime job. A stable hash of each ordinary pytest
-node ID assigns it to one shard. Each ordinary shard uses four pytest-xdist
-workers and has a 120-minute limit. The serial and qualified managed jobs
-each use one pytest process on separate runners and have 90-minute limits.
+Six Python 3.11 ordinary shards run alongside two Python 3.11 serial lanes and
+the qualified Linux managed-runtime job. The ordinary shards use a deterministic
+collection-time partition weighted by retained hosted per-case timings.
+The profile uses Standard run 52877414916 and rounds observed costs to seconds.
+It gives unprofiled tests a default weight so they join the same partition.
+Each ordinary shard uses four pytest-xdist workers and has a 120-minute limit.
+The serial lanes separate study lifecycle tests from the other serial tests.
+The serial and qualified managed jobs each use one pytest process on separate
+runners and have 90-minute limits.
 The managed job verifies the pinned runtime and runs the same managed test
 selection using private ext4 scratch. When the runner mounts its workspace
 without barriers, jobs use a disposable ext4 fixture volume mounted with
@@ -16,7 +20,7 @@ barriers for synthetic coverage. Installed native qualification on the
 required platforms is a separate acceptance check.
 
 The required job checks that static verification and every test job succeeded
-and combines all six expected coverage datasets from the same workflow run.
+and combines all nine expected coverage datasets from the same workflow run.
 It reports coverage.py's combined statement and branch percentage
 and fails below **85%**. **90%** is an aspiration. Failed or cancelled test
 jobs and missing or empty coverage inputs cannot satisfy the required check.

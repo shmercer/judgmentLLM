@@ -94,6 +94,7 @@ def verify(
     *,
     shard: int | None = None,
     shard_count: int = 2,
+    serial_group: str | None = None,
     case_timings: Path | None = None,
 ) -> int:
     from coverage.exceptions import DataError
@@ -153,6 +154,14 @@ def verify(
             )
 
         def serial(*options: str) -> None:
+            if serial_group is not None:
+                options = (
+                    *options,
+                    "-p",
+                    "ci.pytest_shard",
+                    "--serial-group",
+                    serial_group,
+                )
             pytest("serial", SERIAL, "-n", "0", *options)
 
         try:
@@ -281,7 +290,8 @@ def main() -> int:
     parser.add_argument(
         "--shard", type=int, help="Hosted ordinary shard, starting at one."
     )
-    parser.add_argument("--shard-count", type=int, choices=(2, 4), default=2)
+    parser.add_argument("--shard-count", type=int, choices=(2, 4, 6, 8), default=2)
+    parser.add_argument("--serial-group", choices=("study-lifecycle", "other"))
     parser.add_argument(
         "--case-timings",
         type=Path,
@@ -292,12 +302,14 @@ def main() -> int:
         parser.error("--shard requires the ordinary or python-ordinary lane")
     if args.shard is not None and not 1 <= args.shard <= args.shard_count:
         parser.error(f"--shard must be between 1 and {args.shard_count}")
+    if args.serial_group is not None and args.lane not in ("serial", "python-serial"):
+        parser.error("--serial-group requires the serial or python-serial lane")
     coverage_counts = {
         "ordinary": (1,),
         "serial": (1,),
         "managed": (1,),
         "managed-coverage": (1,),
-        "report": (3, 6),
+        "report": (3, 6, 9),
     }.get(args.lane, (0,))
     coverage_files = [path.resolve() for path in args.coverage_file]
     if (
@@ -312,6 +324,7 @@ def main() -> int:
         coverage_files,
         shard=args.shard,
         shard_count=args.shard_count,
+        serial_group=args.serial_group,
         case_timings=args.case_timings.resolve() if args.case_timings else None,
     )
 

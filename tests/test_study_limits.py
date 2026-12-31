@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -16,21 +17,63 @@ from typing import Any
 
 import httpx2
 import pytest
+from fixture_artifacts import snapshot
+from google_historical import study_pin
 from reasoning_fixture import response_body
-from study_fixture import KEY, assessment, authorization, seal
+from study_fixture import KEY, PACKAGE, SOURCE, assessment, authorization, seal
 from test_study_native import offline as offline
 
 from judgmentllm import keyring
 from judgmentllm.config import RunSpecV3
 from judgmentllm.persistence.hashing import canonical_bytes
-from judgmentllm.study import cli, execution
+from judgmentllm.study import cli, execution, plans
 from judgmentllm.study.budget import BudgetLedger
+from judgmentllm.study.definitions import SUITES
 from judgmentllm.study.execution import adapter_for
 from judgmentllm.study.records import Authorization, Case, Proposal
 
 
 @pytest.fixture
 def prepared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pilot: tuple[Path, Proposal]
+) -> tuple[Path, Path, Proposal, list[str]]:
+    return prepare_cases(tmp_path, monkeypatch, pilot)
+
+
+def use_short_roster(patch: pytest.MonkeyPatch) -> None:
+    # These controls exercise an early stop or continuation within the first
+    # few cases. The full-roster admission and completion tests use pilot.
+    suite = "native_pilot"
+    _, ceiling, elapsed = SUITES[suite]
+    selections = plans.suite_selections(suite)[:3]
+    patch.setitem(SUITES, suite, (len(selections), ceiling, elapsed))
+    patch.setattr(plans, "suite_selections", {suite: selections}.__getitem__)
+
+
+@pytest.fixture(scope="session")
+def short_pilot(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Generator[tuple[Path, Proposal]]:
+    directory = tmp_path_factory.mktemp("short-study-pilot") / "proposal"
+    with pytest.MonkeyPatch.context() as patch:
+        study_pin(patch)
+        patch.setattr(plans, "_source_commit", lambda: SOURCE)
+        use_short_roster(patch)
+        proposal = plans.build_proposal(PACKAGE, directory, "native_pilot")
+    before, model = snapshot(directory), proposal.model_dump_json()
+    yield directory, proposal
+    assert snapshot(directory) == before and proposal.model_dump_json() == model
+
+
+@pytest.fixture
+def short_prepared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_pilot: tuple[Path, Proposal]
+) -> tuple[Path, Path, Proposal, list[str]]:
+    use_short_roster(monkeypatch)
+    return prepare_cases(tmp_path, monkeypatch, short_pilot)
+
+
+def prepare_cases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pilot: tuple[Path, Proposal]
 ) -> tuple[Path, Path, Proposal, list[str]]:
     directory, proofs = tmp_path / "proposal", tmp_path / "proofs"
@@ -292,12 +335,12 @@ def test_cli_limit_validation_and_readonly_admission(
 )
 @pytest.mark.asyncio
 async def test_denied_admission_budget_and_state_never_lookup(
-    prepared: tuple[Path, Path, Proposal, list[str]],
+    short_prepared: tuple[Path, Path, Proposal, list[str]],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     gate: str,
 ) -> None:
-    directory, proofs, proposal, sent = prepared
+    directory, proofs, proposal, sent = short_prepared
     campaign = tmp_path / "campaign"
     consent = authorization(proposal)
     if gate == "consent":
@@ -358,12 +401,12 @@ async def test_denied_admission_budget_and_state_never_lookup(
 )
 @pytest.mark.asyncio
 async def test_limit_retains_validation_failures_and_uncertainty(
-    prepared: tuple[Path, Path, Proposal, list[str]],
+    short_prepared: tuple[Path, Path, Proposal, list[str]],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    directory, proofs, proposal, sent = prepared
+    directory, proofs, proposal, sent = short_prepared
     campaign = tmp_path / "campaign"
 
     def adapter(spec: RunSpecV3, guard: execution._StudyGuard) -> Any:
@@ -526,9 +569,9 @@ def test_separate_process_resume_and_recovery_never_replace_requests(
 
 @pytest.mark.asyncio
 async def test_pause_never_exhausts_budget_and_resuming_rechecks_it(
-    prepared: tuple[Path, Path, Proposal, list[str]], tmp_path: Path
+    short_prepared: tuple[Path, Path, Proposal, list[str]], tmp_path: Path
 ) -> None:
-    directory, proofs, proposal, sent = prepared
+    directory, proofs, proposal, sent = short_prepared
     calls: list[Case] = []
     for case in proposal.calls:
         assert case.price is not None
