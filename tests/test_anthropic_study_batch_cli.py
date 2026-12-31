@@ -8,6 +8,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import pytest
@@ -35,6 +36,7 @@ def cli(
     code: int = 0,
     progress: list[BatchProgressEventV1] | None = None,
     timeout: float | None = None,
+    wave_sync_fd: int | None = None,
 ) -> dict[str, Any]:
     wheel = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
     python = Path(wheel or sys.executable)
@@ -51,6 +53,8 @@ def cli(
         "--json",
     ]
     env = {"HOME": str(root), "TMPDIR": str(root), "PATH": os.defpath}
+    if wave_sync_fd is not None:
+        env["JUDGMENTLLM_TEST_WAVE_SYNC_FD"] = str(wave_sync_fd)
     if mode == "ambient":
         env["ANTHROPIC_API_KEY"] = "synthetic-anthropic-ambient"
     elif mode in ("ordinary", "ordinary-replaced"):
@@ -70,6 +74,7 @@ def cli(
             f"{' '.join(args[:2])} elapsed_seconds=%e peak_rss_kib=%M",
             *command,
         ]
+    started = monotonic()
     result = subprocess.run(
         command,
         cwd=root,
@@ -78,6 +83,7 @@ def cli(
         capture_output=True,
         text=True,
         timeout=timeout if timeout is not None else (3600 if resource_case else 60),
+        pass_fds=() if wave_sync_fd is None else (wave_sync_fd,),
     )
     assert not (root / "forbidden-io").exists()
     for marker in (
@@ -87,7 +93,29 @@ def cli(
         WORKSPACE,
     ):
         assert marker not in result.stdout + result.stderr
-    assert result.returncode == code, (result.stdout, result.stderr)
+    if result.returncode != code:
+        try:
+            envelope = json.loads(result.stdout)
+        except ValueError:
+            summary = result.stdout[-1200:]
+        else:
+            data: dict[str, Any] = envelope.get("data") or {}
+            jobs: list[dict[str, Any]] = data.get("original_jobs") or []
+            summary = json.dumps(
+                {
+                    "status": envelope.get("status"),
+                    "run_status": envelope.get("run_status"),
+                    "error": envelope.get("error"),
+                    "batch": data.get("batch"),
+                    "collection": data.get("collection"),
+                    "original_job_states": [job["state"] for job in jobs],
+                }
+            )
+        pytest.fail(
+            f"{' '.join(args[:2])} exited {result.returncode}, expected {code}, "
+            f"after {monotonic() - started:.2f}s\n"
+            f"{summary}\n{result.stderr[-1800:]}"
+        )
     if code == 77:
         assert not result.stdout
         return {}
