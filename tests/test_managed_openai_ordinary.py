@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta, tzinfo
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +13,13 @@ from openai_batch_fixture import Service, install, specification
 from test_managed_decisions_cut import private_directory as private_directory
 from test_openai_batch_retry_selection import error_row
 from test_openai_comparative_batch_cli import study_config
+from test_openai_original_waves_cli import POSTS, posts, prepare
+from test_openai_responses_batch_study import cli
 
 from judgmentllm.batch_cli import _batch_status_summary  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
+    BatchMemberReceiptV1,
     BatchMockOptions,
     OpenAIJobOptionsV1,
     OpenAIOrdinaryPartitionV1,
@@ -45,6 +49,147 @@ from judgmentllm.persistence.hashing import (
 )
 from judgmentllm.planning import stable_id
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+
+def test_managed_original_only_wait_keeps_existing_identity(
+    private_directory: Path,
+) -> None:
+    selection, service, _ = prepare(
+        private_directory,
+        requests=2,
+        expected_jobs=1,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        managed_catalog=True,
+        job_options=("--max-job-requests", "2"),
+    )
+    invoke = partial(cli, private_directory, "batch", study=True)
+    submitted = invoke("submit", *selection)
+    original_job = submitted["original_jobs"][0]["acceptance"]
+    rejected = invoke(
+        "collect",
+        *selection,
+        "--wait",
+        "--original-only",
+        "--advance-waves",
+        full_envelope=True,
+        exit_code=2,
+    )
+    assert rejected["status"] == "error" and posts(service) == POSTS
+    result = invoke("collect", *selection, "--wait", "--original-only")
+    assert result["original_jobs"][0]["acceptance"] == original_job
+    assert result["batch"]["missing_members"] == 0
+    assert posts(service) == POSTS
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["independent", "grouped"])
+def test_managed_responses_resumes_at_request_id_with_9_nibble(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, grouped: bool
+) -> None:
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    trait_count = 2 if grouped else 1
+    config = specification(
+        private_directory, responses=3, traits=trait_count, explanations=grouped
+    ).model_dump(mode="json")
+    if grouped:
+        config["model"] = "gpt-6.1-terra"
+        config["prompt"]["output_order"] = "scores_first"
+    config["prompt"].update(
+        structured_output="native", native_mechanism="openai.responses.text.format"
+    )
+    config["generation"] = {"max_output_tokens": 1024}
+    traits = config["rubric"]["traits"]
+    answer = {
+        "scores": [
+            {
+                "trait_id": trait["trait_id"],
+                "category_label": trait["levels"][0]["label"],
+            }
+            for trait in traits
+        ]
+    }
+    if grouped:
+        answer["explanations"] = [
+            {"trait_id": trait["trait_id"], "text": "Synthetic rationale."}
+            for trait in traits
+        ]
+    spec = private_directory / "spec.json"
+    spec.write_text(json.dumps(config), encoding="utf-8")
+    service = Service(private_directory / "synthetic.sqlite")
+    service.set("stream_uploads", True)
+    install(monkeypatch, service)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-batch-key")
+    prepare_batch(
+        spec,
+        store=catalog.root,
+        run_id="responses",
+        openai_job_options=OpenAIJobOptionsV1(max_requests=3),
+    )
+    with (
+        authority_repository(catalog, read_only=True) as repository,
+        service.connect() as ledger,
+    ):
+        members = repository.connection.execute(
+            "SELECT member_key FROM batch_prepared_members"
+        )
+        ledger.executemany(
+            "INSERT INTO outputs VALUES (?,?)",
+            [(row[0], json.dumps(answer)) for row in members],
+        )
+    submitted = submit_batch("responses", store=catalog.root)
+    assert submitted.batch.accepted_jobs == 1
+    output_id = "file-output_1"
+    first, second, third = service.file(output_id)[0].splitlines(keepends=True)
+    row = json.loads(second)
+    row["response"]["request_id"] = "01234567-89ab-9cde-8fab-0123456789ab"
+    row["response"]["body"]["output"].insert(
+        0, {"id": "rs_synthetic", "type": "reasoning", "summary": []}
+    )
+    source = first + canonical_bytes(row) + b"\n" + third
+    service.file(output_id, body=source, declared=len(source))
+
+    def receipts() -> tuple[BatchMemberReceiptV1, ...]:
+        with authority_repository(catalog, read_only=True) as repository:
+            return tuple(
+                BatchMemberReceiptV1.model_validate_json(raw)
+                for (raw,) in repository.connection.execute(
+                    "SELECT record_json FROM batch_member_receipts ORDER BY rowid"
+                )
+            )
+
+    partial = collect_batch(
+        "responses",
+        store=catalog.root,
+        original_only=True,
+        options=BatchControlOptionsV1(max_result_rows=1),
+    )
+    assert partial.batch.missing_members == 2
+    (first_receipt,) = receipts()
+    finished = resume_batch("responses", store=catalog.root, original_only=True)
+    assert finished.batch.accepted_jobs == 1
+    assert finished.batch.missing_members == finished.batch.unresolved_operations == 0
+    assert finished.run_status == "completed"
+    assert submitted.original_jobs and finished.original_jobs
+    accepted = submitted.original_jobs[0].acceptance
+    assert accepted is not None and finished.original_jobs[0].acceptance == accepted
+    admitted = receipts()
+    assert len(admitted) == 3 and admitted[0] == first_receipt
+    assert {
+        (item.usage.input_tokens, item.usage.output_tokens) for item in admitted
+    } == {(20, 10)}
+    assert len({item.usage.attempt_id for item in admitted}) == 3
+    assert {item.identity.submission_id for item in admitted} == {
+        accepted.submission_id
+    }
+    with authority_repository(catalog, read_only=True) as repository:
+        results = tuple(repository.iter_results("responses"))
+    assert len(results) == 3 * trait_count
+    assert all(result.status == "complete" for result in results)
+    assert [event for event in service.events() if event[0] == "POST"] == [
+        ("POST", "/v1/files"),
+        ("POST", "/v1/batches"),
+    ]
 
 
 @pytest.mark.parametrize(

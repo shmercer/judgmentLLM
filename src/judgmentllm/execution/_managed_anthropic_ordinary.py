@@ -662,7 +662,11 @@ async def _drive_waves(
             partition.envelope_version == 2
             and partition.original_admission == "provider_capacity"
         )
-        if candidate is None and (action != "submit" or managed_retry):
+        if (
+            candidate is None
+            and not budget.original_jobs_only
+            and (action != "submit" or managed_retry)
+        ):
             advancing_retry = managed_retry and (
                 action in ("submit", "resume") or budget.advances_original_waves
             )

@@ -1219,7 +1219,7 @@ def register_commands(app: typer.Typer) -> None:
             bool,
             typer.Option(
                 "--original-only",
-                help="Require an ordinary Anthropic wave run without a registered retry.",
+                help="Collect accepted OpenAI or Gemini originals, or require Anthropic originals without a registered retry.",
             ),
         ] = False,
         progress_jsonl: Annotated[
@@ -1276,11 +1276,6 @@ def register_commands(app: typer.Typer) -> None:
             if original_only and name not in ("collect", "resume"):
                 raise LifecycleError(
                     "validation", "--original-only requires batch collect or resume"
-                )
-            if original_only and advance_waves:
-                raise LifecycleError(
-                    "validation",
-                    "--original-only cannot be combined with --advance-waves",
                 )
             if gemini_retry_download and (name != "collect" or wait):
                 raise LifecycleError(

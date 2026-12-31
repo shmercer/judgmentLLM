@@ -1388,34 +1388,37 @@ class OpenAIBatchSession(BatchSession):
     def _committed_withheld_digest(
         self, submission_id: str, source: str, position: int, prefix: str
     ) -> str | None:
-        withheld = super()._withheld_result_digest(source, position)
-        cursor = BatchCursorV1(
-            run_id=self.run_id,
-            submission_id=submission_id,
-            source_id=source,
-            position=position + 1,
-            prefix_sha256=semantic_digest(
-                "batch-result-prefix-step-v1", [prefix, position, withheld]
-            ),
-        )
-        record = canonical_bytes(cursor)
-        receipt = bytes_digest(record)
         # A withheld marker alone can survive an interruption before cursor commit.
-        committed = self.repository.connection.execute(
-            "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? "
-            "AND receipt_sha256=? AND record_json=?",
-            (self.run_id, source, receipt, record.decode()),
-        ).fetchone()
-        if committed is None:
-            return None
-        if (
-            self.store.verify(self.repository.get_artifact(self.run_id, receipt))
-            is None
+        for withheld in (
+            super()._withheld_result_digest(source, position),
+            responses_withheld_digest(source, position),
         ):
-            raise IntegrityError(
-                "legacy OpenAI Batch cursor requires a retained artifact"
+            cursor = BatchCursorV1(
+                run_id=self.run_id,
+                submission_id=submission_id,
+                source_id=source,
+                position=position + 1,
+                prefix_sha256=extend_result_prefix(prefix, position, withheld),
             )
-        return withheld
+            record = canonical_bytes(cursor)
+            receipt = bytes_digest(record)
+            committed = self.repository.connection.execute(
+                "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? "
+                "AND receipt_sha256=? AND record_json=?",
+                (self.run_id, source, receipt, record.decode()),
+            ).fetchone()
+            if committed is not None:
+                if (
+                    self.store.verify(
+                        self.repository.get_artifact(self.run_id, receipt)
+                    )
+                    is None
+                ):
+                    raise IntegrityError(
+                        "OpenAI Batch cursor requires a retained artifact"
+                    )
+                return withheld
+        return None
 
     def fail_source(
         self,
@@ -2146,7 +2149,7 @@ class OpenAIBatchSession(BatchSession):
                                         if screened is not None
                                         else None,
                                     )
-                            legacy_withheld = (
+                            committed_withheld = (
                                 self._committed_withheld_digest(
                                     submission.submission_id, source, position, prefix
                                 )
@@ -2159,7 +2162,7 @@ class OpenAIBatchSession(BatchSession):
                             )
                             response = screened[1] if screened is not None else None
                             if (
-                                legacy_withheld is None
+                                committed_withheld is None
                                 and self.adapter.endpoint == "responses"
                                 and isinstance(response, OpenAIBatchResponse)
                                 and response.kind == "provider_error"
@@ -2183,8 +2186,8 @@ class OpenAIBatchSession(BatchSession):
                                         prior,
                                         response.failure_category,
                                     )
-                            if legacy_withheld is not None:
-                                digest = legacy_withheld
+                            if committed_withheld is not None:
+                                digest = committed_withheld
                             elif screened is None:
                                 digest = self._withheld_result_digest(source, position)
                             elif position < target:

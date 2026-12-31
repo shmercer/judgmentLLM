@@ -1927,8 +1927,9 @@ def test_responses_collects_uuid_request_id(
 
 
 @pytest.mark.parametrize("endpoint", ["responses", "chat.completions"])
+@pytest.mark.parametrize("nibble", ["4", "9"])
 def test_batch_result_request_id_screening(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, endpoint: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, endpoint: str, nibble: str
 ) -> None:
     from judgmentllm.openai_batch_transport import (
         PreparedOpenAIBatchRequest,
@@ -1963,7 +1964,7 @@ def test_batch_result_request_id_screening(
     assert omitted is not None and omitted[1].raw == legacy[1].raw
     assert null is not None and null[1].raw == legacy[1].raw
 
-    uuid = "01234567-89ab-4cde-8fab-0123456789ab"
+    uuid = f"01234567-89ab-{nibble}cde-8fab-0123456789ab"
     response["request_id"] = uuid
     raw = canonical_bytes(row)
     observed = adapter.screen_result(raw, expected)
@@ -2017,6 +2018,7 @@ def test_batch_result_request_id_screening(
     "case",
     [
         "unchanged-prefix",
+        "responses-withheld-prefix",
         "changed-accepted-row",
         "legacy-missing",
         "legacy-hash-only",
@@ -2044,9 +2046,11 @@ def test_responses_upgrade_replays_withheld_uuid(
         json.loads, service.file("file-output_1")[0].splitlines()
     )
     legacy_id = "req_" + "x" * 32
-    withheld["response"]["request_id"] = "01234567-89ab-4cde-8fab-0123456789ab"
+    versioned = case == "responses-withheld-prefix"
+    nibble = "9" if versioned else "4"
+    withheld["response"]["request_id"] = f"01234567-89ab-{nibble}cde-8fab-0123456789ab"
     accepted["response"]["request_id"] = legacy_id
-    unread["response"]["request_id"] = "01234567-89ab-4cde-9fab-0123456789ac"
+    unread["response"]["request_id"] = "01234567-89ab-9cde-9fab-0123456789ac"
     data = b"".join(
         json.dumps(row).encode() + b"\n" for row in (withheld, accepted, unread)
     )
@@ -2057,10 +2061,20 @@ def test_responses_upgrade_replays_withheld_uuid(
 
     with monkeypatch.context() as old_reader:
         # Reproduce the pinned reader's field check and committed digest.
-        old_reader.setattr(
-            openai_batch_response, "_RESPONSE_REQUEST_UUID_V4", re.compile(r"(?!)")
+        prior_shape = (
+            re.compile(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+            )
+            if versioned
+            else re.compile(r"(?!)")
         )
-        old_reader.setattr(OpenAIBatchSession, "_withheld_result_digest", legacy_digest)
+        old_reader.setattr(
+            openai_batch_response, "_RESPONSE_REQUEST_UUID_SHAPE", prior_shape
+        )
+        if not versioned:
+            old_reader.setattr(
+                OpenAIBatchSession, "_withheld_result_digest", legacy_digest
+            )
         status = collect_batch(
             "001",
             store=store,

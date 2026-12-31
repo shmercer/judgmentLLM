@@ -168,35 +168,6 @@ def posts(service: Any):
     return [event for event in service.events() if event[0] == "POST"]
 
 
-def test_managed_original_only_wait_keeps_existing_identity(tmp_path: Path) -> None:
-    selection, service, _ = prepare(
-        tmp_path,
-        requests=2,
-        expected_jobs=1,
-        reduced_jobs=False,
-        legacy_envelope=False,
-        managed_catalog=True,
-        job_options=("--max-job-requests", "2"),
-    )
-    invoke = partial(cli, tmp_path, "batch", study=True)
-    submitted = invoke("submit", *selection)
-    original_job = submitted["original_jobs"][0]["acceptance"]
-    rejected = invoke(
-        "collect",
-        *selection,
-        "--wait",
-        "--original-only",
-        "--advance-waves",
-        full_envelope=True,
-        exit_code=2,
-    )
-    assert rejected["status"] == "error" and posts(service) == POSTS
-    result = invoke("collect", *selection, "--wait", "--original-only")
-    assert result["original_jobs"][0]["acceptance"] == original_job
-    assert result["batch"]["missing_members"] == 0
-    assert posts(service) == POSTS
-
-
 def named_audit(root: Path, selection: tuple[str, ...]):
     audit = cli(root, "results", "provenance", *selection)
     bundle = audit["manifest"]["bundle_id"]

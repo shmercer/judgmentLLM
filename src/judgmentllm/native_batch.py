@@ -1871,8 +1871,12 @@ async def _control_managed_batch(
             with status_repository(root) as repository:
                 provider = repository.get_run(identifier).provider
         original_owner = None
+        budget.original_jobs_only = original_only
         if original_only and provider == "openai":
-            budget.original_jobs_only = True
+            if budget.advances_original_waves:
+                raise LifecycleError(
+                    "validation", "Original-only OpenAI Batch cannot advance waves"
+                )
         elif original_only:
             from judgmentllm.execution.anthropic_batch_retry import read_plan
             from judgmentllm.persistence.authority import ManagedCatalog
@@ -2088,6 +2092,10 @@ async def _control_managed_gemini_batch(
     from judgmentllm.execution._managed_gemini import run_managed_gemini
 
     with _errors(identifier, root):
+        if original_jobs_only and scheduled is not None and scheduled.advance_waves:
+            raise LifecycleError(
+                "validation", "Original-only Gemini Batch cannot advance waves"
+            )
         try:
             pending, failed = await run_managed_gemini(
                 action,
@@ -2298,10 +2306,6 @@ async def _control(
         if original_only and action not in ("collect", "wait", "resume"):
             raise LifecycleError(
                 "validation", "original_only requires batch collect or resume"
-            )
-        if original_only and scheduled is not None and scheduled.advance_waves:
-            raise LifecycleError(
-                "validation", "Original-only Batch cannot advance waves"
             )
         if gemini_retry_download and (
             action != "collect" or gemini_developer_seal is None

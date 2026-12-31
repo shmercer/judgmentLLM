@@ -3038,6 +3038,17 @@ identified original jobs can be collected. A short advancing wait can stop
 before admitting a new create so a later explicit advance can use the saved
 upload. A create already forwarded without a receipt remains unresolved.
 
+Anthropic original-only collection retains its existing meaning. An explicit
+`--advance-waves` can send eligible original jobs while scientific retries
+remain excluded.
+
+An OpenAI Responses Batch success can carry an opaque, lowercase UUID-shaped
+`response.request_id` with a `4` or `9` in the version position. The collector
+accepts these observed forms for that field and still binds the result to the
+original job and sealed `custom_id`. It applies the ordinary credential screening
+before retaining the row. Use the corrected backend when resuming a source
+that contains the `9` form.
+
 A managed OpenAI collection error can include
 `data.batch_collection_diagnostic` with schema version 1 and a fixed
 `code` for the failed check. A disconnected download returns partial with
