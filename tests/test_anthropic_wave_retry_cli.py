@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from socket import SHUT_WR, socketpair
 
 import pytest
 from fixture_artifacts import snapshot
@@ -22,7 +23,6 @@ from test_anthropic_original_waves_cli import (
 )
 from test_anthropic_study_batch_cli import BATCH, HAIKU, SONNET, cli
 from test_anthropic_study_batch_cli import pytestmark as pytestmark
-from test_cli_process_safety import wait_file
 from test_openai_responses_batch_study import companion, records
 
 from judgmentllm.persistence.hashing import (
@@ -203,8 +203,9 @@ def test_installed_original_only_reports_owned_status(
 
     # Register and retain a retry after the reader closes its owned session
     # but before it can build or emit its JSON response.
-    marker = tmp_path / "retry-writer-finished"
-    with ThreadPoolExecutor(max_workers=1) as executor:
+    controller, worker = socketpair()
+    with controller, worker, ThreadPoolExecutor(max_workers=1) as executor:
+        controller.settimeout(60)
         response = executor.submit(
             ordinary,
             tmp_path,
@@ -216,9 +217,20 @@ def test_installed_original_only_reports_owned_status(
             if code
             else "retry_after_wave_release",
             code=code,
+            timeout=150,
+            wave_sync_fd=worker.fileno(),
         )
+        # Wake the reader promptly if the subprocess exits before releasing ownership.
+        response.add_done_callback(lambda _: worker.sendall(b"E"))
         try:
-            wait_file(tmp_path / "wave-released")
+            try:
+                signal = controller.recv(1)
+            except TimeoutError:
+                pytest.fail("Original-only CLI did not release ownership within 60s")
+            if signal == b"E":
+                response.result()
+                pytest.fail("Original-only CLI exited without releasing ownership")
+            assert signal == b"R"
             ordinary(
                 tmp_path,
                 "batch",
@@ -236,7 +248,8 @@ def test_installed_original_only_reports_owned_status(
             assert _posts(service) == [("POST", BATCH)] * (jobs + 1)
             assert _status(tmp_path, scope)["batch"]["jobs"] == jobs + 1
         finally:
-            marker.touch()
+            controller.sendall(b"W")
+            controller.shutdown(SHUT_WR)
         observed = response.result()["data"]
 
     assert observed["batch"] == before["batch"]
