@@ -31,8 +31,8 @@ from unittest.mock import patch
 
 import httpx2
 
+from judgmentllm._lifecycle_store import status_repository
 from judgmentllm.persistence.hashing import canonical_bytes
-from judgmentllm.persistence.repository import ReadOnlyRepository
 
 
 def envelope(endpoint: str, output: str) -> dict[str, Any]:
@@ -139,7 +139,7 @@ class Service:
         explanation = (
             "Synthetic café " + (sample * (padding // len(sample) + 1))[:padding]
         )
-        with ReadOnlyRepository(store) as repo, self.connect() as db:
+        with status_repository(Path(store)) as repo, self.connect() as db:
             for key, attempt in repo.connection.execute(
                 "SELECT member_key,attempt_id FROM batch_prepared_members ORDER BY position"
             ):
