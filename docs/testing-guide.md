@@ -34,6 +34,10 @@ Coverage is reported once and the combined 85% floor applies. Hosted Standard
 collects an additional dataset from the managed tests on the qualified Linux
 runtime. To reproduce that dataset from the qualified runtime's development
 environment, run `python ci/verify.py managed --coverage-file <output-dataset>`.
+To reproduce a hosted ordinary partition, run `python ci/verify.py ordinary
+--shard 1 --shard-count 6 --coverage-file <output-dataset>`. For a hosted serial
+partition, run `python ci/verify.py serial --serial-group study-lifecycle
+--coverage-file <output-dataset>` or select `other`.
 The `managed-coverage` command still augments an existing serial dataset for
 local comparisons. Add `--case-timings <directory>` to retain JUnit timings and
 print the slowest setup and test operations. A failed test returns a failing
