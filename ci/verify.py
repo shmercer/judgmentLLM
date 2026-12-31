@@ -93,6 +93,7 @@ def verify(
     coverage_files: Sequence[Path] = (),
     *,
     shard: int | None = None,
+    shard_count: int = 2,
     case_timings: Path | None = None,
 ) -> int:
     from coverage.exceptions import DataError
@@ -138,6 +139,8 @@ def verify(
                     "ci.pytest_shard",
                     "--ordinary-shard",
                     str(shard),
+                    "--ordinary-shard-count",
+                    str(shard_count),
                 )
             pytest(
                 "ordinary",
@@ -168,7 +171,7 @@ def verify(
                 partition = ordinary if lane == "ordinary" else serial
                 partition(*COVERAGE)
                 shutil.copyfile(environment["COVERAGE_FILE"], coverage_files[0])
-            elif lane == "managed-coverage":
+            elif lane in ("managed", "managed-coverage"):
                 run(
                     sys.executable,
                     "-c",
@@ -187,11 +190,12 @@ def verify(
                         for path in sorted(ROOT.glob("tests/test_managed*.py"))
                     ),
                 )
-                combined = scratch / "combined-serial.data"
-                merge_coverage(
-                    combined, (coverage_files[0], Path(environment["COVERAGE_FILE"]))
-                )
-                shutil.copyfile(combined, coverage_files[0])
+                measured = Path(environment["COVERAGE_FILE"])
+                if lane == "managed-coverage":
+                    combined = scratch / "combined-serial.data"
+                    merge_coverage(combined, (coverage_files[0], measured))
+                    measured = combined
+                shutil.copyfile(measured, coverage_files[0])
             elif lane == "report":
                 merge_coverage(Path(environment["COVERAGE_FILE"]), coverage_files)
                 run(sys.executable, *COVERAGE_REPORT)
@@ -261,6 +265,7 @@ def main() -> int:
             "resources",
             "ordinary",
             "serial",
+            "managed",
             "managed-coverage",
             "report",
         ),
@@ -270,12 +275,13 @@ def main() -> int:
         type=Path,
         action="append",
         default=[],
-        help="Ordinary or serial output, serial data to augment, or a report input.",
+        help="Lane output, serial data to augment, or a report input.",
     )
     parser.add_argument("--workers", type=int, choices=range(1, 9), default=4)
     parser.add_argument(
-        "--shard", type=int, choices=(1, 2), help="Hosted ordinary shard."
+        "--shard", type=int, help="Hosted ordinary shard, starting at one."
     )
+    parser.add_argument("--shard-count", type=int, choices=(2, 4), default=2)
     parser.add_argument(
         "--case-timings",
         type=Path,
@@ -284,25 +290,28 @@ def main() -> int:
     args = parser.parse_args()
     if args.shard is not None and args.lane not in ("ordinary", "python-ordinary"):
         parser.error("--shard requires the ordinary or python-ordinary lane")
-    coverage_count = {
-        "ordinary": 1,
-        "serial": 1,
-        "managed-coverage": 1,
-        "report": 3,
-    }.get(args.lane, 0)
+    if args.shard is not None and not 1 <= args.shard <= args.shard_count:
+        parser.error(f"--shard must be between 1 and {args.shard_count}")
+    coverage_counts = {
+        "ordinary": (1,),
+        "serial": (1,),
+        "managed": (1,),
+        "managed-coverage": (1,),
+        "report": (3, 6),
+    }.get(args.lane, (0,))
     coverage_files = [path.resolve() for path in args.coverage_file]
     if (
-        len(set(coverage_files)) != coverage_count
-        or len(coverage_files) != coverage_count
+        len(set(coverage_files)) != len(coverage_files)
+        or len(coverage_files) not in coverage_counts
     ):
-        parser.error(
-            f"{args.lane} requires {coverage_count} distinct --coverage-file paths"
-        )
+        counts = " or ".join(map(str, coverage_counts))
+        parser.error(f"{args.lane} requires {counts} distinct --coverage-file paths")
     return verify(
         args.lane,
         args.workers,
         coverage_files,
         shard=args.shard,
+        shard_count=args.shard_count,
         case_timings=args.case_timings.resolve() if args.case_timings else None,
     )
 
