@@ -7,13 +7,14 @@ import socket
 import threading
 import uuid
 from collections.abc import Callable, Generator, Iterable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from judgmentllm.batch_models import BatchOperationIntentV1
 from judgmentllm.persistence._authority_io import (
     FileIdentity,
     catalog_lock,
+    checked_apfs_generation,
     identity,
     named_identity,
     sync_file,
@@ -22,8 +23,10 @@ from judgmentllm.persistence._authority_io import (
 )
 from judgmentllm.persistence.authority import (
     AuthorityBackpressure,
+    AuthorityIdentityError,
     AuthorityNotReady,
     ManagedCatalog,
+    binding_apfs_volume,
 )
 from judgmentllm.persistence.authority_batch import (
     ManagedBatchApprovalV1,
@@ -37,6 +40,7 @@ from judgmentllm.persistence.authority_repository import (
 from judgmentllm.persistence.bulk import BulkReservation
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
+    IntegrityError,
     OwnerInfo,
     OwnershipError,
     SubmissionRecord,
@@ -49,13 +53,75 @@ from judgmentllm.persistence.runtime_provenance import record_managed_runtime_pr
 from judgmentllm.storage import StorageWriteError, storage_write
 
 
+class ExecutorLockIdentityError(AuthorityIdentityError, OwnershipError):
+    """The saved executor fence could not be verified."""
+
+
 def _require_lock(path: Path, descriptor: int, generation: FileIdentity) -> None:
     verify_trusted_directory(path.parent)
     if (
         named_identity(path) != generation
         or identity(os.fstat(descriptor)) != generation
     ):
-        raise OwnershipError("Managed run requires its original executor lock.")
+        raise ExecutorLockIdentityError(
+            "original_executor_lock_changed",
+            "Managed run requires its original executor lock.",
+        )
+
+
+@contextmanager
+def _open_executor_lock(
+    path: Path, expected: FileIdentity | None = None
+) -> Generator[int]:
+    with ExitStack() as resources:
+        try:
+            descriptor = resources.enter_context(verified_descriptor(path, expected))
+        except OSError as exc:
+            raise ExecutorLockIdentityError(
+                "original_storage_unavailable",
+                "The original executor lock could not be opened.",
+            ) from exc
+        except IntegrityError as exc:
+            raise ExecutorLockIdentityError(
+                "original_executor_lock_changed",
+                "Managed run requires its original executor lock.",
+            ) from exc
+        yield descriptor
+
+
+def _executor_record(
+    repository: AuthorityRepository, path: Path, generation: FileIdentity
+) -> tuple[str, str]:
+    volume = binding_apfs_volume(repository.original_generation)
+    if volume is None:
+        return str(generation[0]), str(generation[1])
+    try:
+        if generation[0] != named_identity(repository.root)[0]:
+            raise IntegrityError("Executor lock is on a different volume.")
+        link, birth = checked_apfs_generation(path, generation)
+    except OSError as exc:
+        raise ExecutorLockIdentityError(
+            "original_storage_unavailable",
+            "The original executor lock identity could not be read.",
+        ) from exc
+    except IntegrityError as exc:
+        raise ExecutorLockIdentityError(
+            "original_executor_lock_changed",
+            "Managed run requires its original executor lock.",
+        ) from exc
+    # The activation format selects the encoding of these immutable TEXT
+    # fields. Existing numeric device/inode rows retain their original meaning.
+    return f"apfs-v2:{volume}", f"{link}:{birth}"
+
+
+def _require_executor_record(
+    recorded: tuple[object, ...], current: tuple[str, str]
+) -> None:
+    if recorded != current:
+        raise ExecutorLockIdentityError(
+            "original_executor_lock_changed",
+            "Managed run requires its original executor lock.",
+        )
 
 
 def managed_executor_is_active(repository: AuthorityRepository, run_id: str) -> bool:
@@ -65,10 +131,13 @@ def managed_executor_is_active(repository: AuthorityRepository, run_id: str) -> 
     ).fetchone()
     if recorded is None:
         return False
-    generation = (int(recorded[0]), int(recorded[1]))
     path = run_directory_path(repository.root, run_id) / "executor.lock"
-    with verified_descriptor(path, generation) as descriptor:
+    with _open_executor_lock(path) as descriptor:
+        generation = identity(os.fstat(descriptor))
         _require_lock(path, descriptor, generation)
+        _require_executor_record(
+            tuple(recorded), _executor_record(repository, path, generation)
+        )
         try:
             with catalog_lock(descriptor):
                 return False
@@ -408,22 +477,24 @@ def managed_executor(
                 pass
         else:
             verify_trusted_directory(path.parent)
-        opened = verified_descriptor(path)
-        with opened as descriptor:
+        with _open_executor_lock(path) as descriptor:
             generation = identity(os.fstat(descriptor))
-            if prior is not None and tuple(prior) != tuple(map(str, generation)):
-                raise OwnershipError("Managed run requires its original executor lock.")
+            if prior is not None:
+                _require_executor_record(
+                    tuple(prior), _executor_record(repository, path, generation)
+                )
     # Always acquire the per-run fence before returning to the catalog. Holding
     # the catalog fence while waiting for another executor would invert locks.
-    with verified_descriptor(path, generation) as descriptor, catalog_lock(descriptor):
+    with _open_executor_lock(path, generation) as descriptor, catalog_lock(descriptor):
         with authority_repository(catalog) as repository:
             _require_lock(path, descriptor, generation)
             bound = repository.connection.execute(
                 "SELECT device,inode FROM authority_executor_locks WHERE run_id=?",
                 (run_id,),
             ).fetchone()
-            if bound is not None and tuple(bound) != tuple(map(str, generation)):
-                raise OwnershipError("Managed run requires its original executor lock.")
+            record = _executor_record(repository, path, generation)
+            if bound is not None:
+                _require_executor_record(tuple(bound), record)
             if admit is not None:
                 admit(repository)
             if bound is None:
@@ -445,7 +516,7 @@ def managed_executor(
                     if bound is None:
                         repository.connection.execute(
                             "INSERT INTO authority_executor_locks VALUES (?,?,?)",
-                            (run_id, *map(str, generation)),
+                            (run_id, *record),
                         )
                     repository.set_owner(run_id, owner)
             binding = repository.original_generation

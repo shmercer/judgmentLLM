@@ -90,6 +90,7 @@ from judgmentllm.execution.retry import (
     require_additional_attempts,
     require_explicit_retry_account,
 )
+from judgmentllm.lifecycle_errors import storage_identity_message
 from judgmentllm.lifecycle_models import (
     ArtifactPaths,
     DecisionsExecutionPlanV1,
@@ -129,6 +130,7 @@ from judgmentllm.persistence._authority_io import (
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import (
     AuthorityBackpressure,
+    AuthorityIdentityError,
     AuthorityNotReady,
     ManagedCatalog,
     directory_uses_authority,
@@ -554,6 +556,14 @@ def _errors(run_id: str | None = None, store: Path | None = None) -> Generator[N
             store=error.store or (str(store) if store else None),
             reason=error.reason,
             storage_failure=error.storage_failure,
+        ) from None
+    except AuthorityIdentityError as error:
+        raise LifecycleError(
+            "execution",
+            storage_identity_message(error.reason),
+            run_id=run_id,
+            store=str(store) if store is not None else None,
+            reason=error.reason,
         ) from None
     except Exception as error:
         if failure := _storage_failure(error, store):
@@ -2782,6 +2792,8 @@ def initialize_managed_store(*, store: Path) -> AuthorityStorageReport:
         catalog = ManagedCatalog(store)
         try:
             catalog.bootstrap(standalone=standalone)
+        except AuthorityIdentityError:
+            raise
         except AuthorityNotReady as error:
             raise LifecycleError("validation", str(error)) from None
         return inspect_authority_storage(catalog)

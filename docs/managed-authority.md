@@ -116,6 +116,21 @@ lock and path identity tests, and verified detached publication.
 
 ## Connection and execution rules
 
+- New managed originals on macOS bind the canonical store path to the local
+  APFS volume UUID and the persistent object IDs and creation times of the
+  authority directory and files. The executor lock uses the same identity
+  scheme once bound. Current descriptor and locking checks still use the
+  running system's device and inode. A reboot can change the device number
+  while leaving the saved original recoverable. A historical binding keeps
+  its original encoding and digest. If it cannot verify the original after
+  a reboot, keep the saved run and seek recovery assistance.
+- An identity failure in ordinary CLI controls returns exit 1 and category
+  `execution`. The versioned `data.storage_identity` diagnostic distinguishes
+  unavailable storage, an unverifiable historical APFS binding, changed
+  authority components and an unverifiable executor lock. It carries a
+  `schema_version` of 1 and one of `original_storage_unavailable`,
+  `original_storage_legacy_binding`, `original_storage_changed` or
+  `original_executor_lock_changed`. Use the original storage for recovery.
 - Open managed stores only with the authority connection factory. Configure
   the stock SQLite WAL policy before the first authority read. Set
   `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, disable automatic checkpoints and
