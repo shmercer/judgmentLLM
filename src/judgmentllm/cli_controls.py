@@ -33,7 +33,11 @@ from judgmentllm.cli_envelope import CommandOutcome, ControlError
 from judgmentllm.cli_envelope import ControlEnvelope as ControlEnvelope
 from judgmentllm.cli_envelope import Diagnostic as Diagnostic
 from judgmentllm.lifecycle import LifecycleError, ProgressEvent, _get_run_status  # pyright: ignore[reportPrivateUsage]
-from judgmentllm.lifecycle_errors import BATCH_COLLECTION_REASONS
+from judgmentllm.lifecycle_errors import (
+    BATCH_COLLECTION_REASONS,
+    STORAGE_IDENTITY_MESSAGES,
+    storage_identity_message,
+)
 from judgmentllm.lifecycle_models import (
     BatchProgressEventV1,
     DecisionsProgressEventV1,
@@ -44,6 +48,7 @@ from judgmentllm.lifecycle_models import (
     RunSummary,
 )
 from judgmentllm.models import StrictModel
+from judgmentllm.persistence.authority import AuthorityIdentityError
 from judgmentllm.persistence.models import RunState
 from judgmentllm.scoring_control import (
     ScoringControlEnvelopeV1,
@@ -514,6 +519,7 @@ def fail(
     if (
         run_id is not None
         and invocation.inspect_on_error
+        and reason not in STORAGE_IDENTITY_MESSAGES
         and invocation.command
         not in {
             # Generic run status cannot prove a Batch preparation.
@@ -536,6 +542,8 @@ def fail(
         data["project_storage"] = {"code": project_code, "version": 1}
     if reason in BATCH_COLLECTION_REASONS:
         data["batch_collection_diagnostic"] = {"schema_version": 1, "code": reason}
+    if reason in STORAGE_IDENTITY_MESSAGES:
+        data["storage_identity"] = {"schema_version": 1, "code": reason}
     if reason == "saved_request_reconstruction_failed":
         count = data.get("unresolved_submissions")
         certainty = data.get("submission_certainty")
@@ -798,6 +806,9 @@ def perform(
     except StorageWriteError as error:
         fail("execution", str(error), storage_failure=error)
         return
+    except AuthorityIdentityError as error:
+        fail("execution", storage_identity_message(error.reason), reason=error.reason)
+        return
     except KeyboardInterrupt:
         fail(
             "interrupted",
@@ -966,6 +977,12 @@ class ProjectRunCommand(TyperCommand):
                 error.message,
                 retryable=error.retryable,
                 project_code=getattr(error, "project_code", None),
+                reason=error.reason,
+            )
+            return None
+        except AuthorityIdentityError as error:
+            fail(
+                "execution", storage_identity_message(error.reason), reason=error.reason
             )
             return None
 

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import threading
 from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, closing, contextmanager
@@ -15,9 +16,12 @@ from pathlib import Path
 from time import monotonic
 from typing import Literal, TypeAlias, cast
 
+from judgmentllm.lifecycle_errors import StorageIdentityReason
 from judgmentllm.persistence._authority_io import (
     FileIdentity,
+    apfs_directory_volume,
     catalog_lock,
+    checked_apfs_generation,
     identity,
     named_identity,
     qualify_volume,
@@ -53,6 +57,7 @@ _BINDING = "authority-v1.json"
 _LEGACY = "registry.sqlite3"
 _FILES = (_DATABASE, _WAL, _LOCK)
 _FORMAT = "judgmentllm-managed-authority-v1"
+_APFS_FORMAT = "judgmentllm-managed-authority-apfs-v2"
 _CATALOG_SCOPE_WAIT_SECONDS = 0.5
 _CHECKPOINTS = {
     "PASSIVE": "PRAGMA main.wal_checkpoint(PASSIVE)",
@@ -76,6 +81,24 @@ class ReservedCapacityExhausted(AuthorityBackpressure):
 
 class AuthorityNotReady(IntegrityError):
     """The original store and its checked activation were not established."""
+
+
+class AuthorityIdentityError(AuthorityNotReady):
+    """The original managed filesystem identity could not be established."""
+
+    def __init__(self, reason: StorageIdentityReason, message: str) -> None:
+        super().__init__(message)
+        self.reason: StorageIdentityReason = reason
+
+
+def _new_binding_format() -> str:
+    return _APFS_FORMAT if sys.platform == "darwin" else _FORMAT
+
+
+def binding_apfs_volume(binding: bytes) -> str | None:
+    """Select the executor identity encoding from a checked activation."""
+    record = json.loads(binding)
+    return record["volume"] if record["format"] == _APFS_FORMAT else None
 
 
 @dataclass(frozen=True)
@@ -275,14 +298,30 @@ class ManagedCatalog:
             connection.close()
             raise
 
-    def _binding(self) -> bytes:
+    def _binding(self, format_name: str) -> bytes:
+        root_identity = named_identity(self.root)
         files = {name: named_identity(self.root / name) for name in (*_FILES, _LEGACY)}
+        directory = root_identity
+        volume = {}
+        if format_name == _APFS_FORMAT:
+            if any(current[0] != root_identity[0] for current in files.values()):
+                raise AuthorityIdentityError(
+                    "original_storage_changed",
+                    "Managed run requires its original store and files on one volume.",
+                )
+            volume = {"volume": apfs_directory_volume(self.root, root_identity)}
+            directory = checked_apfs_generation(self.root, root_identity)
+            files = {
+                name: checked_apfs_generation(self.root / name, current)
+                for name, current in files.items()
+            }
         return json.dumps(
             {
-                "format": _FORMAT,
+                "format": format_name,
                 "original_path": os.path.normcase(str(self.root.resolve(strict=True))),
-                "directory": named_identity(self.root),
+                "directory": directory,
                 "files": files,
+                **volume,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -294,21 +333,54 @@ class ManagedCatalog:
                 limit = 64 * 1024
                 binding = os.read(fd, limit + 1)
                 if os.fstat(fd).st_size != len(binding) or len(binding) > limit:
-                    raise AuthorityNotReady(
-                        "Managed catalog activation marker is invalid."
+                    raise AuthorityIdentityError(
+                        "original_storage_changed",
+                        "Managed catalog activation marker is invalid.",
                     )
                 if named_identity(self.root / _BINDING) != identity(os.fstat(fd)):
-                    raise AuthorityNotReady(
-                        "Managed catalog activation marker changed."
+                    raise AuthorityIdentityError(
+                        "original_storage_changed",
+                        "Managed catalog activation marker changed.",
                     )
-            if binding != self._binding():
-                raise AuthorityNotReady(
-                    "Managed run requires its original store and files."
+            try:
+                record = json.loads(binding)
+            except (UnicodeError, ValueError):
+                record = None
+            format_name = (
+                cast(dict[str, object], record).get("format")
+                if isinstance(record, dict)
+                else None
+            )
+            if not isinstance(format_name, str) or format_name not in (
+                _FORMAT,
+                _new_binding_format(),
+            ):
+                raise AuthorityIdentityError(
+                    "original_storage_unavailable",
+                    "Managed catalog activation format is unavailable on this installation.",
+                )
+            if binding != self._binding(format_name):
+                if format_name == _FORMAT and _new_binding_format() == _APFS_FORMAT:
+                    raise AuthorityIdentityError(
+                        "original_storage_legacy_binding",
+                        "This older APFS binding cannot verify the original store.",
+                    )
+                raise AuthorityIdentityError(
+                    "original_storage_changed",
+                    "Managed run requires its original store and files.",
                 )
             return binding
+        except AuthorityIdentityError:
+            raise
+        except IntegrityError as exc:
+            raise AuthorityIdentityError(
+                "original_storage_changed",
+                "Managed run requires its original store and files.",
+            ) from exc
         except OSError as exc:
-            raise AuthorityNotReady(
-                "Managed run store is incomplete or missing required files."
+            raise AuthorityIdentityError(
+                "original_storage_unavailable",
+                "Managed run store is inaccessible, missing required files, or cannot verify volume identity.",
             ) from exc
 
     def require_original_generation(self, binding: bytes) -> None:
@@ -383,7 +455,7 @@ class ManagedCatalog:
                 sync_directory_path(self.root / _LEGACY)
                 sync_directory_path(self.root)
                 sync_directory_path(self.root.parent)
-                binding = self._binding()
+                binding = self._binding(_new_binding_format())
                 with (self.root / _BINDING).open("xb") as marker:
                     marker.write(binding)
                     marker.flush()

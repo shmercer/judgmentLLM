@@ -12,7 +12,11 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from judgmentllm.persistence.models import IntegrityError, OwnershipError
-from judgmentllm.persistence.namespace import require_local_apfs
+from judgmentllm.persistence.namespace import (
+    apfs_object_generation,
+    apfs_volume_uuid,
+    require_local_apfs,
+)
 
 FileIdentity = tuple[int, int]
 
@@ -35,6 +39,27 @@ def identity(info: os.stat_result) -> FileIdentity:
 
 def named_identity(path: Path) -> FileIdentity:
     return identity(path.lstat())
+
+
+def apfs_directory_volume(path: Path, expected: FileIdentity) -> str:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        require_local_apfs(fd)
+        volume = apfs_volume_uuid(fd, persistent_objects=True)
+        if identity(os.fstat(fd)) != expected or named_identity(path) != expected:
+            raise IntegrityError("Managed APFS directory changed during inspection.")
+        return volume
+    finally:
+        os.close(fd)
+
+
+def checked_apfs_generation(path: Path, expected: FileIdentity) -> tuple[int, int]:
+    # Catalog and WAL names can be inspected while SQLite is open. Do not open
+    # a second descriptor whose close could release SQLite's POSIX locks.
+    generation = apfs_object_generation(path, expected[1])
+    if named_identity(path) != expected:
+        raise IntegrityError("Managed APFS object changed during inspection.")
+    return generation
 
 
 def require_separate_output(store: Path, destination: Path) -> None:

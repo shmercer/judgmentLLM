@@ -98,21 +98,82 @@ def _darwin_fgetattrlist() -> Callable[[int, object, object, int, int], int]:
     return query
 
 
-def apfs_volume_uuid(descriptor: int) -> str:
+def apfs_volume_uuid(descriptor: int, *, persistent_objects: bool = False) -> str:
     """Read the stable UUID of the checked APFS volume backing the descriptor."""
     # Darwin <sys/attr.h>: attrlist has five bitmaps and the volume query
     # requires ATTR_VOL_INFO alongside ATTR_VOL_UUID.
+    volattr = 0x80040000  # ATTR_VOL_INFO | ATTR_VOL_UUID
+    if persistent_objects:
+        volattr |= 0x00020000  # ATTR_VOL_CAPABILITIES
     attributes = ctypes.create_string_buffer(
-        struct.pack("=HHIIIII", 5, 0, 0, 0x80040000, 0, 0, 0)
+        struct.pack("=HHIIIII", 5, 0, 0, volattr, 0, 0, 0)
     )
-    response = ctypes.create_string_buffer(20)
+    response = ctypes.create_string_buffer(52 if persistent_objects else 20)
     if _darwin_fgetattrlist()(descriptor, attributes, response, len(response), 0):
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code))
-    length, volume = struct.unpack("=I16s", response.raw)
+    length = struct.unpack_from("=I", response.raw)[0]
+    volume = response.raw[-16:]
     if length != len(response) or volume == bytes(16):
         raise OSError(errno.ENOTSUP, "APFS volume UUID is unavailable")
+    if persistent_objects:
+        # vol_capabilities_attr_t holds two arrays of four uint32_t values.
+        # The first entry of each is the format capability/validity bitmap.
+        capabilities, valid = struct.unpack_from("=I12xI", response.raw, 4)
+        persistent = 0x00000001  # VOL_CAP_FMT_PERSISTENTOBJECTIDS
+        if not (capabilities & valid & persistent):
+            raise OSError(errno.ENOTSUP, "APFS persistent object IDs are unavailable")
     return volume.hex()
+
+
+@cache
+def _darwin_getattrlist() -> Callable[[bytes, object, object, int, int], int]:
+    try:
+        query = ctypes.CDLL(None, use_errno=True).getattrlist
+    except AttributeError:
+        raise OSError(errno.ENOTSUP, "APFS object inspection is unavailable") from None
+    query.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_ulong,
+    ]
+    query.restype = ctypes.c_int
+    return query
+
+
+def apfs_object_generation(path: Path, inode: int) -> tuple[int, int]:
+    """Read the persistent APFS link ID and nanosecond creation time."""
+    # Packing uses Darwin's 4-byte alignment. FILEID ties the result to stat's
+    # inode. LINKID is separate and persistent on qualified APFS volumes.
+    returned = 0x80000000  # ATTR_CMN_RETURNED_ATTRS
+    common = 0x02000200  # ATTR_CMN_FILEID | ATTR_CMN_CRTIME
+    link = 0x00000010  # ATTR_CMNEXT_LINKID
+    attributes = ctypes.create_string_buffer(
+        struct.pack("=HHIIIII", 5, 0, returned | common, 0, 0, 0, link)
+    )
+    layout = struct.Struct("=II16xqqQQ")
+    response = ctypes.create_string_buffer(layout.size)
+    # FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED
+    if _darwin_getattrlist()(
+        os.fsencode(path), attributes, response, len(response), 0x21
+    ):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    length, present, seconds, nanos, file_id, link_id = layout.unpack(response.raw)
+    fork_present = struct.unpack_from("=I", response.raw, 20)[0]
+    if (
+        length != len(response)
+        or present & common != common
+        or not (fork_present & link)
+        or file_id != inode
+        or not link_id
+        or seconds <= 0
+        or not 0 <= nanos < 10**9
+    ):
+        raise OSError(errno.ENOTSUP, "APFS object generation is unavailable")
+    return link_id, seconds * 10**9 + nanos
 
 
 def sync_directory(descriptor: int) -> None:

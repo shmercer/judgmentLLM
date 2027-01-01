@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from datetime import UTC, datetime
@@ -14,6 +15,7 @@ import httpx2
 import pytest
 from test_managed_decisions_cut import private_directory as private_directory
 from test_openai_responses_batch_study import companion, records
+from typer.testing import CliRunner
 
 from judgmentllm import native_batch
 from judgmentllm.batch_job_plan import BatchJobSizeV1
@@ -22,6 +24,7 @@ from judgmentllm.batch_models import (
     AnthropicOrdinaryPartitionV1,
     BatchControlOptionsV1,
 )
+from judgmentllm.cli import app
 from judgmentllm.config import load_run_spec
 from judgmentllm.execution._batch_processing import DEFERRAL, BatchCapacityDeferralV1
 from judgmentllm.execution.managed_batch_exports import export_managed_batch_audit
@@ -39,6 +42,7 @@ from judgmentllm.native_batch import (
     retry_anthropic_batch,
     submit_batch,
 )
+from judgmentllm.persistence import _authority_io, authority, authority_execution
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_execution import managed_executor
 from judgmentllm.persistence.authority_repository import authority_repository
@@ -49,6 +53,146 @@ from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPriv
 from judgmentllm.preparation.manifest import ExecutableRunManifestV14
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from scripts.anthropic_batch_fixture import Service, installed, write_case
+
+
+@pytest.mark.parametrize(
+    "lost_acknowledgment", (False, True), ids=("rubric", "comparative")
+)
+def test_managed_batch_reopens_after_apfs_device_change(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lost_acknowledgment: bool,
+) -> None:
+    # Model only APFS metadata on the host's qualified SQLite runtime. Leave
+    # catalog I/O, transactions, POSIX locks and synthetic Batch controls real.
+    offset = 0
+    volume = "1" * 32
+    legacy_format = "judgmentllm-managed-authority-v1"
+    apfs_format = "judgmentllm-managed-authority-apfs-v2"
+    selected_format = legacy_format
+    original_identity = _authority_io.identity
+
+    def mounted_identity(info: os.stat_result) -> tuple[int, int]:
+        device, inode = original_identity(info)
+        return device + offset, inode
+
+    def volume_uuid(_fd: int, *, persistent_objects: bool) -> str:
+        assert persistent_objects
+        return volume
+
+    def directory_is_apfs(_fd: int) -> None:
+        pass
+
+    def persistent_object(_path: Path, inode: int) -> tuple[int, int]:
+        return inode, 1798815230
+
+    for module in (_authority_io, authority, authority_execution):
+        monkeypatch.setattr(module, "identity", mounted_identity)
+    monkeypatch.setattr(authority, "_new_binding_format", lambda: selected_format)
+    monkeypatch.setattr(_authority_io, "require_local_apfs", directory_is_apfs)
+    monkeypatch.setattr(_authority_io, "apfs_volume_uuid", volume_uuid)
+    monkeypatch.setattr(_authority_io, "apfs_object_generation", persistent_object)
+    legacy = ManagedCatalog(private_directory / "historical")
+    legacy.bootstrap()
+    original_legacy_marker = (legacy.root / "authority-v1.json").read_bytes()
+    selected_format = apfs_format
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    binding = (catalog.root / "authority-v1.json").read_bytes()
+    assert json.loads(binding)["format"] == apfs_format
+
+    root = private_directory / "inputs"
+    config = write_case(root, capture="full", pairwise=lost_acknowledgment)
+    spec = json.loads(config.read_bytes())
+    spec["model"] = "claude-haiku-5-5"
+    spec["generation"] = {"max_output_tokens": 1024}
+    spec["prompt"].update(
+        structured_output="native",
+        native_mechanism="anthropic.messages.output_config.format",
+    )
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    ledger = Service(root / "service.sqlite")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
+
+    def transport(**_options: object) -> httpx2.MockTransport:
+        return httpx2.MockTransport(ledger.request)
+
+    monkeypatch.setattr(httpx2, "AsyncHTTPTransport", transport)
+
+    def status_cli(store: Path) -> tuple[int, dict[str, Any]]:
+        result = CliRunner().invoke(
+            app,
+            ["batch", "status", "--store", str(store), "--run", "original", "--json"],
+        )
+        return result.exit_code, json.loads(result.stdout)
+
+    def interrupt(stage: str, _instance: str) -> None:
+        if stage == "after_batch_forward":
+            raise RuntimeError("synthetic interruption after Messages create")
+
+    with installed(ledger, admit_legacy=False):
+        prepared = prepare_batch(config, store=catalog.root, run_id="original")
+        assert prepared.batch.accepted_jobs == 0
+        offset = 5
+        assert status_cli(catalog.root)[0] == 0
+        assert ledger.events() == []
+        offset = 0
+        if lost_acknowledgment:
+            with pytest.raises(LifecycleError):
+                submit_batch("original", store=catalog.root, _fault=interrupt)
+        else:
+            assert submit_batch("original", store=catalog.root).batch.accepted_jobs == 1
+        before = get_batch_status("original", store=catalog.root)
+        assert before.executor_active is False
+        with authority_repository(catalog, read_only=True) as repository:
+            row = repository.connection.execute(
+                "SELECT device,inode FROM authority_executor_locks WHERE run_id='original'"
+            ).fetchone()
+            assert row[0] == f"apfs-v2:{volume}"
+            lock_identity = tuple(row)
+        events_before = ledger.events()
+        offset = 5
+        reopened = get_batch_status("original", store=catalog.root)
+        assert reopened.source_manifest_sha256 == before.source_manifest_sha256
+        assert reopened.original_jobs == before.original_jobs
+        assert reopened.executor_active is False
+        assert status_cli(catalog.root)[0] == 0
+        resumed = resume_batch("original", store=catalog.root)
+        assert ledger.events().count(("POST", "/v1/messages/batches")) == 1
+        if lost_acknowledgment:
+            assert ledger.events() == events_before
+            assert resumed.batch.unresolved_operations == 1
+            assert resumed.batch.accepted_jobs == 0
+        else:
+            assert resumed.batch.accepted_jobs == 1
+            assert (
+                collect_batch("original", store=catalog.root).batch.missing_members == 0
+            )
+            saved = export_batch_provenance("original", store=catalog.root)
+            assert (
+                export_batch_provenance(
+                    "original", store=catalog.root, bundle_id=saved.manifest.bundle_id
+                )
+                == saved
+            )
+        with authority_repository(catalog, read_only=True) as repository:
+            row = repository.connection.execute(
+                "SELECT device,inode FROM authority_executor_locks WHERE run_id='original'"
+            ).fetchone()
+            assert tuple(row) == lock_identity
+        volume = "2" * 32
+        code, refused = status_cli(catalog.root)
+        assert code == 1
+        assert refused["data"]["storage_identity"]["code"] == "original_storage_changed"
+        assert refused["error"]["category"] == "execution"
+        code, refused = status_cli(legacy.root)
+        assert code == 1
+        assert (
+            refused["data"]["storage_identity"]["code"]
+            == "original_storage_legacy_binding"
+        )
+    assert (catalog.root / "authority-v1.json").read_bytes() == binding
+    assert (legacy.root / "authority-v1.json").read_bytes() == original_legacy_marker
 
 
 def _serial_wave_seal(
