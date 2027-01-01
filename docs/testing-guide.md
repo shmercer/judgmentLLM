@@ -100,3 +100,25 @@ exit status before the final report.
 
 See the [verification policy](ci-optimization.md) for PR, weekly and release
 checks.
+
+### Managed installed R witness shards
+
+The managed R action accepts a `shard` input for the complete current workflow:
+`base`, `openai`, `anthropic`, `gemini` or `generative`. The default `all`
+runs the complete plan in one local invocation. Each hosted shard independently
+builds the same pinned backend, installs the same R candidate and uses its own
+private managed storage and offline fixtures. The base shard covers Decisions
+and Messages lifecycle, plus Luna Choice for pairwiseLLM; provider shards keep
+all corresponding scheduling, shutdown and cancellation episodes (including the
+Anthropic limited-capacity and OpenAI/Anthropic uncertain-stop cases) and native
+Batch retry tests (including automatic Gemini). The generative shard retains
+all live and bulk-live cases. Phases of a saved original remain sequential.
+
+The R workflow retains the existing `Linux managed installed backend` check as
+an aggregate of five successful jobs. Each successful shard writes a receipt
+listing the completed witness families and exact R source and backend commit;
+the aggregate checks them against the full expected plan, exact candidate and
+backend pin. No missing, duplicate, skipped or cancelled shard satisfies the
+aggregate. Separate logs and installed identity artifacts are retained with a
+shard suffix. The `all` invocation is available for reproduction, and explicit
+study-scale or ordinary-compatibility standalone work remains unchanged.

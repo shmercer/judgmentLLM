@@ -1967,11 +1967,21 @@ async def _control_managed_batch(
             )
         scheduled = budget.scheduled
         if scheduled is not None:
-            scheduled.pending |= bool(
-                status.batch.unresolved_operations
-                or status.batch.accepted_jobs
-                and status.batch.recovery_required
-            )
+            batch = status.batch
+            if (
+                not scheduled.advances_jobs
+                and batch.accepted_collection_pending is not None
+            ):
+                # Prepared jobs can remain unsent throughout a collect-only wait.
+                scheduled.pending = bool(
+                    batch.unresolved_operations or batch.accepted_collection_pending
+                )
+            else:
+                scheduled.pending |= bool(
+                    batch.unresolved_operations
+                    or batch.accepted_jobs
+                    and batch.recovery_required
+                )
             scheduled.local_progress |= budget.result_rows > 0
             scheduled.interrupted |= interrupted
             scheduled.interrupted |= bool(

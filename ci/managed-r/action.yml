@@ -24,6 +24,10 @@ inputs:
     description: Install the Anthropic SDK or all three study provider SDKs
     required: false
     default: anthropic
+  shard:
+    description: Disjoint current witness family, or all for unchanged standalone invocation
+    required: false
+    default: all
   require-public-generative:
     description: Require the Package G public generative saved-run witnesses on the installed pin
     required: false
@@ -86,12 +90,14 @@ runs:
         DRIVER: ${{ inputs.driver }}
         FILTER: ${{ inputs.socket-filter }}
         MOUNTED_PROFILE: ${{ steps.scratch.outputs.mounted-profile }}
+        WITNESS_SHARD: ${{ inputs.shard }}
+        MANAGED_R_BACKEND_COMMIT: ${{ steps.pin.outputs.commit }}
         REQUIRE_PUBLIC_GENERATIVE: ${{ inputs.require-public-generative }}
         REQUIRE_BATCH_SCHEDULING: ${{ inputs.require-batch-scheduling }}
       run: |
         set -euo pipefail
         findmnt -n -o TARGET,FSTYPE,OPTIONS -T "$SCRATCH"
-        flags=()
+        flags=(--shard "$WITNESS_SHARD")
         if [[ "$REQUIRE_PUBLIC_GENERATIVE" == true ]]; then
           flags+=(--require-public-generative)
         fi
@@ -107,9 +113,10 @@ runs:
       if: ${{ always() && steps.install.outputs.directory != '' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
-        name: ${{ inputs.package }}-managed-installed-backend
+        name: ${{ inputs.package }}-managed-installed-backend${{ inputs.shard != 'all' && format('-{0}', inputs.shard) || '' }}
         path: |
           ${{ steps.install.outputs.directory }}/managed-r.log
+          ${{ steps.install.outputs.directory }}/witness-receipt.json
           ${{ steps.install.outputs.directory }}/installed-identity.json
           ${{ steps.install.outputs.directory }}/wheelhouse/manifest.json
         retention-days: 30

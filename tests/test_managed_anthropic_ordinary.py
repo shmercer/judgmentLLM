@@ -15,6 +15,7 @@ import pytest
 from test_managed_decisions_cut import private_directory as private_directory
 from test_openai_responses_batch_study import companion, records
 
+from judgmentllm import native_batch
 from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import (
     AnthropicBatchContextV1,
@@ -585,7 +586,12 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
                     == 2
                 )
             activity = ledger.events()
-            collect_batch("default", store=catalog.root)
+            held = collect_batch(
+                "default", store=catalog.root, wait=True, wait_seconds=10
+            )
+            assert held.batch.accepted_jobs == 2
+            assert held.batch.unresolved_operations == 1
+            assert held.batch.accepted_collection_pending is False
             assert pressure_calls == 1
             assert ledger.events() == activity
             return
@@ -623,11 +629,66 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
                 == 0
             )
             assert ledger.events() == [("POST", "/v1/messages/batches")] * expected
-            ledger.set("status", "ended")
+            waits = 0
+
+            async def settle_accepted(_seconds: float) -> None:
+                nonlocal waits
+                waits += 1
+                assert waits == 1, (
+                    "collect-only wait continued after both accepted jobs settled"
+                )
+                ledger.set("status", "ended")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(native_batch, "sleep", settle_accepted)
+                partial = collect_batch(
+                    "default",
+                    store=catalog.root,
+                    wait=True,
+                    wait_seconds=60,
+                    original_only=not comparative,
+                )
+            assert waits == 1
+            assert partial.outcome == "partial"
+            assert partial.batch.accepted_jobs == allowance
+            assert partial.batch.missing_members == count - allowance
+            assert partial.batch.unresolved_operations == 0
+            assert partial.batch.accepted_collection_pending is False
+            assert partial.original_progress is not None
+            assert partial.original_progress.unsubmitted == count - allowance
             assert (
-                collect_batch("default", store=catalog.root).batch.accepted_jobs
-                == allowance
+                partial.original_jobs is not None
+                and submitted.original_jobs is not None
             )
+            assert [job.acceptance for job in partial.original_jobs] == [
+                job.acceptance for job in submitted.original_jobs
+            ]
+            activity = ledger.events()
+            assert [event for event in activity if event[0] == "POST"] == [
+                ("POST", "/v1/messages/batches")
+            ] * allowance
+            if not comparative:
+                assert partial.original_audit is not None
+            partial_cut = export_batch_provenance(
+                "default",
+                store=catalog.root,
+                bundle_id=partial.original_audit.bundle_id
+                if partial.original_audit
+                else None,
+            )
+            assert partial_cut.manifest.cut.member_receipt_count == allowance
+            assert partial_cut.manifest.cut.result_high_water_mark == allowance * (
+                1 if comparative else len(data["rubric"]["traits"])
+            )
+            assert (
+                export_batch_provenance(
+                    "default",
+                    store=catalog.root,
+                    bundle_id=partial_cut.manifest.bundle_id,
+                ).manifest
+                == partial_cut.manifest
+            )
+            assert ledger.events() == activity
             collect_batch(
                 "default",
                 store=catalog.root,
