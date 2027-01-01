@@ -3029,6 +3029,12 @@ non-Developer fixture evidence remains readable.
 
 ### Managed original-only recovery
 
+A collect-only wait on a managed OpenAI Responses or Anthropic Messages
+run with provider-capacity scheduling can return as soon as accepted jobs
+are settled and no submission still needs reconciliation. If prepared jobs
+remain unsent, the run stays partial and the collected results are available
+to save. An explicit advance is required to start additional jobs.
+
 For a managed OpenAI Responses or Gemini Developer Batch, use
 `batch collect --original-only` or `batch resume --original-only` on the
 saved run. The original job identities and receipts remain required. The

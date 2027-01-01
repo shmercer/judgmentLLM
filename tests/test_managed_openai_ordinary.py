@@ -16,6 +16,7 @@ from test_openai_comparative_batch_cli import study_config
 from test_openai_original_waves_cli import POSTS, posts, prepare
 from test_openai_responses_batch_study import cli
 
+from judgmentllm import native_batch
 from judgmentllm.batch_cli import _batch_status_summary  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
@@ -433,6 +434,52 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
                     assert deferred.processing_capacity is not None
                     assert deferred.processing_capacity.known_remaining is None
                 assert service.events() == before
+                waits = 0
+
+                async def settle_accepted(_seconds: float) -> None:
+                    nonlocal waits
+                    waits += 1
+                    assert waits == 1, (
+                        "collect-only wait continued after both accepted jobs settled"
+                    )
+                    with service.connect() as ledger:
+                        ledger.execute(
+                            "UPDATE jobs SET body=json_set(body,'$.status','completed')"
+                        )
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(native_batch, "sleep", settle_accepted)
+                    partial = collect_batch(
+                        "ordinary", store=catalog.root, wait=True, wait_seconds=60
+                    )
+                assert waits == 1
+                assert partial.outcome == "partial"
+                assert partial.batch.accepted_jobs == 2
+                assert partial.batch.missing_members == 1
+                assert partial.batch.unresolved_operations == 0
+                assert partial.batch.accepted_collection_pending is False
+                assert partial.original_progress is not None
+                assert partial.original_progress.unsubmitted == 1
+                assert (
+                    partial.original_jobs is not None
+                    and accepted.original_jobs is not None
+                )
+                assert [job.acceptance for job in partial.original_jobs] == [
+                    job.acceptance for job in accepted.original_jobs
+                ]
+                assert posts(service) == POSTS * 2
+                activity = service.events()
+                cut = export_batch_provenance("ordinary", store=catalog.root)
+                assert cut.manifest.cut.member_receipt_count == 2
+                assert cut.manifest.cut.result_high_water_mark == 2
+                assert (
+                    export_batch_provenance(
+                        "ordinary", store=catalog.root, bundle_id=cut.manifest.bundle_id
+                    ).manifest
+                    == cut.manifest
+                )
+                assert service.events() == activity
+            release_start = len(service.events())
             with service.connect() as ledger:
                 job = json.loads(
                     ledger.execute(
@@ -476,6 +523,7 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
                 assert settled.batch.accepted_jobs == 2
                 assert not settled.batch.accepted_collection_pending
                 assert settled.batch.missing_members == 1
+                assert settled.batch.unresolved_operations == 1
                 assert service.events().count(("POST", "/v1/batches")) == 3
                 return
             assert advanced.batch.accepted_jobs == 3
@@ -484,7 +532,8 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
                 i for i, event in enumerate(events) if event == ("POST", "/v1/batches")
             ][2]
             assert not any(
-                path.endswith("/content") for _, path in events[:third_create]
+                path.endswith("/content")
+                for _, path in events[release_start:third_create]
             )
         if provider_capacity == "rate":
             assert accepted.processing_capacity is None
