@@ -1,10 +1,14 @@
-# M5 native Batch: shared core and generative routes
+# Provider Batch execution
 
-M5 PR3 adds OpenAI Responses and Chat Completions as separate generative Batch scopes, using RunSpec V3 and manifest 13. The OpenAI contract below supersedes only the provider-specific collection/transport details. Decisions, other providers and explicit caching are outside PR3.
+For a new run, use the [current researcher workflow](public-execution.md)
+with OpenAI Responses, Anthropic Messages or Gemini Developer. Prepare and
+inspect locally. Submit only when you intend to send requests. Collection can
+read already accepted jobs, and advancing waves explicitly can authorize
+further submissions. Vertex and native Decisions do not use provider Batch.
 
-M5 PR4 adds offline preparation and synthetic verification for Anthropic Messages
-Batch, using RunSpec V3 and manifest 14. Public controls support the bounded
-native scopes in the [Anthropic route contract](#anthropic-messages-batch-m5-pr4).
+This reference retains provider sizing, saved-run behavior, and historical
+manifest and recovery details. Earlier OpenAI V13 and Anthropic V14
+preparations use the compatibility rules documented in their route sections.
 
 ## Offline Batch job sizing (issue #114)
 

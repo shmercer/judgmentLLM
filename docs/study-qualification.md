@@ -287,7 +287,7 @@ the original preparation and credential binding. Uncertain acceptance holds
 the affected operation for reconciliation. Collection reads accepted jobs
 unless the caller explicitly requests wave advancement.
 [Public R workflow](study-handoff/public-r-execution.md#native-batch) ·
-[Current execution gates](public-execution.md#execution-gates-by-route)
+[Historical execution gates](archive/2027-01-01-execution.md#execution-gates-by-route)
 
 The historical OpenAI comparative slice for #155 exercises both exact Responses models
 with the #39 V3 forced-choice prompts and native schema through the installed
