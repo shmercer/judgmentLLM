@@ -5,7 +5,7 @@ Run the example with invented writing. The example renders prompts and normalize
 From a JudgmentLLM repository checkout with Python 3.11 or later and `uv`:
 
 ```sh
-uv sync --locked --no-dev
+uv sync --locked --no-dev --extra openai
 uv run --offline --no-sync judgmentllm templates list
 uv run --offline --no-sync judgmentllm templates preview --config examples/run.yaml --item-id essay_001 --trait organization
 uv run --offline --no-sync python examples/offline.py
