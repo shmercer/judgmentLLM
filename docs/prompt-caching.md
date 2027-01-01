@@ -7,10 +7,9 @@ uses a run-owned named cache at one semantic boundary per request. The
 ordinary public commands use configured credentials and execution intent.
 [Issue #57](https://github.com/shmercer/judgmentllm/issues/57)
 
-The [study qualification specification](study-qualification.md#prompt-caching-qualification)
-requires assessing caching for the exact study modes and prompts, then
-qualifying eligible, economically beneficial combinations or documenting
-their OFF disposition.
+For a first run, leave cache off. Before opting in, check the route’s
+retention behavior and inspect the prepared request. See the
+[provider guide](provider-matrix.md#output-and-generation-settings).
 
 ```yaml
 execution:
