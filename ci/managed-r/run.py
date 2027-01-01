@@ -16,7 +16,9 @@ import sys
 import threading
 import time
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_repository import AuthorityRepository
@@ -24,6 +26,14 @@ from judgmentllm.persistence.models import ArtifactIdentity
 from judgmentllm.providers.ledger import MockAcceptanceLedger
 
 HERE = Path(__file__).resolve().parent
+# The action uses Python isolated mode, so do not rely on its import path.
+_SHARDS = runpy.run_path(str(HERE / "shards.py"))
+witness_plan = cast(Callable[..., list[tuple[str, str]]], _SHARDS["witness_plan"])
+selected = cast(Callable[[list[tuple[str, str]], str], list[str]], _SHARDS["selected"])
+scheduling_cases = cast(
+    Callable[[str | None, bool], list[tuple[str, bool, str | None]]],
+    _SHARDS["scheduling_cases"],
+)
 
 
 def sample_batch_storage(store: Path, report: Path, done: threading.Event) -> None:
@@ -381,6 +391,7 @@ def batch_scheduling_witnesses(
     benchmark_requests: int | None = None,
     benchmark_capture: str = "full",
     execution_controls: bool = False,
+    provider_filter: str | None = None,
 ) -> None:
     driver = scratch / "batch-scheduling.R"
     driver.write_bytes((HERE / "batch-scheduling.R").read_bytes())
@@ -744,16 +755,10 @@ def batch_scheduling_witnesses(
     if study_scale:
         run_case(study_scale)
         return
-    if execution_controls:
-        for provider in providers:
-            run_case(provider, control="local-stop")
-            run_case(provider, control="provider-cancel")
-        run_case("openai", control="uncertain-stop")
-        run_case("anthropic", control="uncertain-stop")
-        return
-    for provider in providers:
-        run_case(provider)
-    run_case("anthropic", limited=True)
+    for provider, limited, control in scheduling_cases(
+        provider_filter, execution_controls
+    ):
+        run_case(provider, limited=limited, control=control)
 
 
 def luna_choice_witnesses(
@@ -893,6 +898,11 @@ def main() -> None:
     parser.add_argument("package", choices=["rubricLLM", "pairwiseLLM"])
     for name in ("checkout", "stage", "scratch", "r_driver", "socket_filter"):
         parser.add_argument(name, type=lambda value: Path(value).resolve())
+    parser.add_argument(
+        "--shard",
+        choices=["all", "base", "openai", "anthropic", "gemini", "generative"],
+        default="all",
+    )
     parser.add_argument("--require-public-generative", action="store_true")
     parser.add_argument("--require-batch-scheduling", action="store_true")
     parser.add_argument("--require-g2-ordinary", action="store_true")
@@ -925,6 +935,14 @@ def main() -> None:
         and options.batch_benchmark_requests is None
     ):
         parser.error("A benchmark capture policy requires a benchmark request count.")
+    if options.shard != "all" and (
+        options.batch_study_scale
+        or options.require_g2_ordinary
+        or options.only_g2_ordinary
+        or not options.require_public_generative
+        or not options.require_batch_scheduling
+    ):
+        parser.error("Shards require the complete current managed R workflow.")
     os.umask(0o077)
     package = options.package
     checkout, stage, scratch = options.checkout, options.stage, options.scratch
@@ -1039,115 +1057,167 @@ def main() -> None:
             env={**env, **changes},
         )
 
-    phase("setup", decisions)
-    phase("interrupt", decisions, MANAGED_R_CONSOLE=str(interrupt))
-    log = decisions / "synthetic-submissions.txt"
-    before = log.read_text(encoding="ascii").splitlines()
-    ledger = MockAcceptanceLedger(decisions / "store" / "mock-service.sqlite3")
-    assert (decisions / "interrupted").is_file() and len(set(before)) == len(
-        before
-    ) == 2
-    assert ledger.acceptance_count() == 2
-    phase("continue", decisions, MANAGED_R_CONSOLE=str(observe))
-    forwards = log.read_text(encoding="ascii").splitlines()
-    count = int((decisions / "physical-count.txt").read_text(encoding="ascii"))
-    assert len(forwards) == len(set(forwards)) == count > len(before)
-    assert forwards[:2] == before and ledger.acceptance_count() == count
-    phase("reopen", decisions)
-    assert log.read_text(encoding="ascii").splitlines() == forwards
-    print(
-        f"Decisions retained earlier work and reconciled {count} distinct forwards.",
-        flush=True,
-    )
-    phase("publication", decisions)
-
-    # Use the existing synthetic Messages service, with the installed wheel and
-    # the R package's public client. Only synthetic submit/collect phases see a test key.
-    fixture = runpy.run_path(str(source / "scripts" / "anthropic_batch_fixture.py"))
-    service = fixture["Service"](batch / "service.sqlite")
-    if package == "pairwiseLLM":
-        service.set("pairwise", True)
-    else:
-        service.set(
-            "message_override",
-            json.dumps(
-                {
-                    "scores": [
-                        {
-                            "trait_id": trait,
-                            "category_label": "middle",
-                            "explanation": "A supporting phrase.",
-                        }
-                        for trait in ("01", "02")
-                    ]
-                }
-            ),
+    def decisions_witness() -> None:
+        phase("setup", decisions)
+        phase("interrupt", decisions, MANAGED_R_CONSOLE=str(interrupt))
+        log = decisions / "synthetic-submissions.txt"
+        before = log.read_text(encoding="ascii").splitlines()
+        ledger = MockAcceptanceLedger(decisions / "store" / "mock-service.sqlite3")
+        assert (decisions / "interrupted").is_file() and len(set(before)) == len(
+            before
+        ) == 2
+        assert ledger.acceptance_count() == 2
+        phase("continue", decisions, MANAGED_R_CONSOLE=str(observe))
+        forwards = log.read_text(encoding="ascii").splitlines()
+        count = int((decisions / "physical-count.txt").read_text(encoding="ascii"))
+        assert len(forwards) == len(set(forwards)) == count > len(before)
+        assert forwards[:2] == before and ledger.acceptance_count() == count
+        phase("reopen", decisions)
+        assert log.read_text(encoding="ascii").splitlines() == forwards
+        print(
+            f"Decisions retained earlier work and reconciled {count} distinct forwards.",
+            flush=True,
         )
-    traffic = dict(
-        MANAGED_R_CONSOLE=str(batch_console),
-        ANTHROPIC_API_KEY="synthetic-anthropic-original",
-    )
-    create = ("POST", "/v1/messages/batches")
-    phase("batch-prepare", batch)
-    assert not service.events()
-    phase("batch-submit", batch, **traffic)
-    before_collect = service.events()
-    assert before_collect.count(create) == 1
-    phase("batch-collect", batch, **traffic)
-    assert service.events().count(create) == 1
-    phase("batch-advance", batch, **traffic)
-    before_reopen = service.events()
-    assert before_reopen.count(create) == 2
-    phase("batch-reopen", batch)
-    assert service.events() == before_reopen
-    print(
-        "Messages Batch collected without submitting another job, then advanced and reopened.",
-        flush=True,
-    )
-    if options.require_batch_scheduling:
-        batch_scheduling_witnesses(package, stage, source, scratch, rscript, env)
-    capabilities = json.loads(
+        phase("publication", decisions)
+
+    def messages_witness() -> None:
+        # Use the existing synthetic Messages service, with the installed wheel and
+        # the R package's public client. Only synthetic submit/collect phases see a test key.
+        fixture = runpy.run_path(str(source / "scripts" / "anthropic_batch_fixture.py"))
+        service = fixture["Service"](batch / "service.sqlite")
+        if package == "pairwiseLLM":
+            service.set("pairwise", True)
+        else:
+            service.set(
+                "message_override",
+                json.dumps(
+                    {
+                        "scores": [
+                            {
+                                "trait_id": trait,
+                                "category_label": "middle",
+                                "explanation": "A supporting phrase.",
+                            }
+                            for trait in ("01", "02")
+                        ]
+                    }
+                ),
+            )
+        traffic = dict(
+            MANAGED_R_CONSOLE=str(batch_console),
+            ANTHROPIC_API_KEY="synthetic-anthropic-original",
+        )
+        create = ("POST", "/v1/messages/batches")
+        phase("batch-prepare", batch)
+        assert not service.events()
+        phase("batch-submit", batch, **traffic)
+        before_collect = service.events()
+        assert before_collect.count(create) == 1
+        phase("batch-collect", batch, **traffic)
+        assert service.events().count(create) == 1
+        phase("batch-advance", batch, **traffic)
+        before_reopen = service.events()
+        assert before_reopen.count(create) == 2
+        phase("batch-reopen", batch)
+        assert service.events() == before_reopen
+        print(
+            "Messages Batch collected without submitting another job, then advanced and reopened.",
+            flush=True,
+        )
+
+    capabilities: list[str] = json.loads(
         subprocess.check_output(
             [str(console), "--capabilities"], cwd=scratch, env=env, timeout=30
         )
     )
-    if "managed-execution-controls-v1" in capabilities:
-        batch_scheduling_witnesses(
-            package, stage, source, scratch, rscript, env, execution_controls=True
-        )
-    if (
-        package == "pairwiseLLM"
-        and "bound-openai-independent-choice-v1" in capabilities
-    ):
-        luna_choice_witnesses(stage, source, scratch, rscript, env)
-    if "managed-native-batch-retry-v1" in capabilities:
-        for provider in ("openai", "anthropic", "gemini"):
-            native_batch_retry_witness(
-                package, stage, source, scratch, rscript, env, provider=provider
+    plan = witness_plan(
+        package,
+        capabilities,
+        require_batch_scheduling=options.require_batch_scheduling,
+        require_public_generative=options.require_public_generative,
+    )
+    names = selected(plan, options.shard)
+    completed: list[str] = []
+    for name in names:
+        if name == "decisions":
+            decisions_witness()
+        elif name == "messages":
+            messages_witness()
+        elif name.startswith("scheduling-"):
+            batch_scheduling_witnesses(
+                package,
+                stage,
+                source,
+                scratch,
+                rscript,
+                env,
+                provider_filter=name.removeprefix("scheduling-"),
             )
-        native_batch_retry_witness(
-            package, stage, source, scratch, rscript, env, automatic=True
+        elif name.startswith("controls-"):
+            batch_scheduling_witnesses(
+                package,
+                stage,
+                source,
+                scratch,
+                rscript,
+                env,
+                execution_controls=True,
+                provider_filter=name.removeprefix("controls-"),
+            )
+        elif name == "luna-choice":
+            luna_choice_witnesses(stage, source, scratch, rscript, env)
+        elif name == "retry-gemini-automatic":
+            native_batch_retry_witness(
+                package, stage, source, scratch, rscript, env, automatic=True
+            )
+        elif name.startswith("retry-"):
+            native_batch_retry_witness(
+                package,
+                stage,
+                source,
+                scratch,
+                rscript,
+                env,
+                provider=name.removeprefix("retry-"),
+            )
+        elif name == "generative":
+            generative_witnesses(
+                package,
+                stage,
+                source,
+                scratch,
+                rscript,
+                env,
+                require_current_workflows=options.require_public_generative,
+                execution_controls="managed-execution-controls-v1" in capabilities,
+            )
+        else:
+            raise RuntimeError(f"Unknown managed R witness family: {name}")
+        completed.append(name)
+    if options.shard == "all":
+        if "generative-original-live-v1" not in capabilities:
+            print(
+                "The historical backend pin does not qualify public generative execution.",
+                flush=True,
+            )
+        return
+    (stage / "witness-receipt.json").write_text(
+        json.dumps(
+            {
+                "package": package,
+                "r_commit": subprocess.check_output(
+                    ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
+                ).strip(),
+                "backend_commit": os.environ["MANAGED_R_BACKEND_COMMIT"],
+                "capabilities": capabilities,
+                "shard": options.shard,
+                "completed": completed,
+            },
+            indent=2,
         )
-    if "generative-original-live-v1" in capabilities:
-        generative_witnesses(
-            package,
-            stage,
-            source,
-            scratch,
-            rscript,
-            env,
-            require_current_workflows=options.require_public_generative,
-            execution_controls="managed-execution-controls-v1" in capabilities,
-        )
-    elif options.require_public_generative:
-        raise RuntimeError(
-            "The installed common backend lacks public generative saved-run execution."
-        )
-    else:
-        print(
-            "The historical backend pin does not qualify public generative execution.",
-            flush=True,
-        )
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":
