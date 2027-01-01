@@ -139,6 +139,7 @@ def uses_responses_request_uuid_v4(raw: bytes) -> bool:
     request_id = response.get("request_id")
     return (
         response.get("status_code") == 200
+        and isinstance(request_id, str)
         and _response_request_uuid(request_id)
         and request_id[14] == "4"
     )
