@@ -4,7 +4,9 @@ For a new run, use the [current researcher workflow](public-execution.md)
 with OpenAI Responses, Anthropic Messages or Gemini Developer. Prepare and
 inspect locally. Submit only when you intend to send requests. Collection can
 read already accepted jobs, and advancing waves explicitly can authorize
-further submissions. Vertex and native Decisions do not use provider Batch.
+further submissions. Vertex AI has a separate [standalone regional BigQuery
+workflow](vertex.md#bigquery-resources-for-vertex-native-batch). Native
+Decisions has no provider Batch mode.
 
 This reference retains provider sizing, saved-run behavior, and historical
 manifest and recovery details. Earlier OpenAI V13 and Anthropic V14
