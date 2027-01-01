@@ -22,7 +22,28 @@ ErrorReason = Literal[
     "batch_approval_expired",
     "batch_create_proof_mismatch",
     "saved_request_reconstruction_failed",
+    "batch_source_binding",
+    "batch_source_framing",
+    "batch_row_rejected",
+    "batch_source_prefix",
+    "batch_source_eof",
+    "batch_collection_storage",
 ]
+
+BATCH_COLLECTION_REASONS = frozenset(
+    {
+        "batch_source_binding",
+        "batch_source_framing",
+        "batch_row_rejected",
+        "batch_source_prefix",
+        "batch_source_eof",
+        "batch_collection_storage",
+    }
+)
+
+
+class BatchCollectionInterrupted(OSError):
+    """The original result download was interrupted and can be reopened."""
 
 
 class LifecycleError(RuntimeError):

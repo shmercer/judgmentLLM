@@ -229,7 +229,7 @@ async def run_managed_openai_waves(
             "validation",
             "Collect and verify all original OpenAI Batch waves before retrying",
         )
-    if candidate is None and action != "submit":
+    if candidate is None and action != "submit" and not budget.original_jobs_only:
         result = await drive_managed_openai_retry(
             action,
             owner,
@@ -380,7 +380,7 @@ async def _drive_provider_capacity(
             )
             if receipt is not None:
                 originals.append((job.shard, receipt))
-        if len(originals) == len(jobs):
+        if len(originals) == len(jobs) and not budget.original_jobs_only:
             advancing_retry = managed_retry and (
                 action in ("submit", "resume") or budget.advances_original_waves
             )

@@ -6,6 +6,7 @@ import asyncio
 import json
 import sqlite3
 import sys
+from collections.abc import AsyncIterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
@@ -53,6 +54,8 @@ from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import fact, put, read_reference
 from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
+from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="Existing Linux study approval scope"
@@ -303,8 +306,9 @@ def test_expiry_between_upload_and_create_grants_no_further_dispatch(
     ]
 
 
+@pytest.mark.parametrize("source_fault", [None, "stream", "binding", "metadata", "row"])
 def test_public_openai_study_collects_bounded_rows_once(
-    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, source_fault: str | None
 ) -> None:
     catalog = ManagedCatalog(private_directory / "original")
     config = private_directory / "spec.json"
@@ -374,6 +378,64 @@ def test_public_openai_study_collects_bounded_rows_once(
     assert first.batch.missing_members == 1
     partial = export_run_results("study", store=catalog.root)
     assert partial.row_count == 1 and partial.incomplete_source
+    if source_fault is not None:
+        posts = [event for event in service.events() if event[0] == "POST"]
+        content = OpenAIBatchAdapter.content
+        metadata = OpenAIBatchAdapter.result_file_metadata
+
+        async def faulty_stream(
+            adapter: OpenAIBatchAdapter, file_id: str, byte_size: int
+        ) -> AsyncIterator[bytes]:
+            data = b"".join(
+                [chunk async for chunk in content(adapter, file_id, byte_size)]
+            )
+            first, separator, remainder = data.partition(b"\n")
+            yield first + separator
+            if source_fault == "stream":
+                raise OSError("synthetic transport exception must stay private")
+            changed = remainder.replace(b'"custom_id"', b'"invalid_x"', 1)
+            assert changed != remainder and len(changed) == len(remainder)
+            yield changed
+
+        async def changed_metadata(
+            adapter: OpenAIBatchAdapter, file_id: str
+        ) -> tuple[tuple[str, str, int], int | None]:
+            if source_fault == "metadata":
+                raise BatchEvidenceWithheld(
+                    "synthetic provider detail must stay private"
+                )
+            (name, purpose, size), expiry = await metadata(adapter, file_id)
+            return (name, purpose, size + 1), expiry
+
+        with monkeypatch.context() as changed:
+            if source_fault in ("binding", "metadata"):
+                changed.setattr(
+                    OpenAIBatchAdapter, "result_file_metadata", changed_metadata
+                )
+            else:
+                changed.setattr(OpenAIBatchAdapter, "content", faulty_stream)
+            if source_fault == "stream":
+                interrupted_result = collect_batch(
+                    "study", store=catalog.root, openai_study_seal=seal
+                )
+                assert interrupted_result.outcome == "partial"
+                assert interrupted_result.batch.missing_members == 1
+                issue = interrupted_result.batch_collection_diagnostic
+                assert issue is not None and issue.code == "batch_stream_interrupted"
+            else:
+                with pytest.raises(LifecycleError) as failure:
+                    collect_batch("study", store=catalog.root, openai_study_seal=seal)
+                assert failure.value.reason == (
+                    "batch_source_binding"
+                    if source_fault in ("binding", "metadata")
+                    else "batch_row_rejected"
+                )
+        with authority_repository(catalog, read_only=True) as repository:
+            retained = repository.connection.execute(
+                "SELECT count(*) FROM batch_member_receipts"
+            ).fetchone()
+            assert retained is not None and retained[0] == 1
+        assert [event for event in service.events() if event[0] == "POST"] == posts
     final = collect_batch("study", store=catalog.root, openai_study_seal=seal)
     assert final.batch.missing_members == 0
     assert final.run_status == "completed"

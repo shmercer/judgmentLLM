@@ -39,6 +39,7 @@ from judgmentllm.batch_models import (
 from judgmentllm.config import load_run_spec
 from judgmentllm.execution import _openai_original_waves
 from judgmentllm.lifecycle_models import BatchProgressEventV1
+from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.hashing import bytes_digest, semantic_digest
 from judgmentllm.persistence.native_batch import fact, put
 from judgmentllm.persistence.ownership import ExecutorOwnership, executor_is_active
@@ -72,6 +73,7 @@ def prepare(
     explanation_sample: str | None = None,
     stream_uploads: bool = False,
     model: str | None = None,
+    managed_catalog: bool = False,
 ):
     if comparative:
         config = study_config(MODELS[0])
@@ -129,6 +131,8 @@ def prepare(
     path = root / "config.json"
     path.write_text(json.dumps(config), encoding="utf-8")
     store = root / "store"
+    if managed_catalog:
+        ManagedCatalog(store).bootstrap()
     selection = ("--run", "001", "--store", str(store))
     service = Service(root / "service.sqlite")
     if stream_uploads:

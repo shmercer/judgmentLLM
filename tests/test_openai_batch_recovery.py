@@ -2044,8 +2044,9 @@ def test_one_row_budget_replays_prefix_and_finishes_eligible_sibling(
     assert len([event for event in service.events() if event[0] == "POST"]) == 2
 
 
+@pytest.mark.parametrize("nibble", ["4", "9"])
 def test_responses_rejects_substitution_of_new_withheld_row_after_restart(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, nibble: str
 ) -> None:
     from judgmentllm import resume_batch
     from judgmentllm.batch_models import BatchCursorV1
@@ -2070,7 +2071,7 @@ def test_responses_rejects_substitution_of_new_withheld_row_after_restart(
         json.loads, service.file("file-output_1")[0].splitlines()
     )
     invalid = "01234567-89ab-7cde-8fab-0123456789ab"
-    valid = "01234567-89ab-4cde-8fab-0123456789ab"
+    valid = f"01234567-89ab-{nibble}cde-8fab-0123456789ab"
     withheld["response"]["request_id"] = invalid
     accepted["response"]["request_id"] = "01234567-89ab-4cde-9fab-0123456789ac"
     data = b"".join(

@@ -3026,3 +3026,36 @@ sealed keys for attributable issues and counts for unattributable lines. It
 retains no raw rejected rows. Earlier Developer records with raw checksums in
 the File binding or raw digests on withheld scans fail validation. Existing
 non-Developer fixture evidence remains readable.
+
+### Managed original-only recovery
+
+For a managed OpenAI Responses or Gemini Developer Batch, use
+`batch collect --original-only` or `batch resume --original-only` on the
+saved run. The original job identities and receipts remain required. The
+operation reads only accepted original jobs and cannot be combined with
+`--advance-waves`. On Gemini, an unresolved create stays held while other
+identified original jobs can be collected. A short advancing wait can stop
+before admitting a new create so a later explicit advance can use the saved
+upload. A create already forwarded without a receipt remains unresolved.
+
+Anthropic original-only collection retains its existing meaning. An explicit
+`--advance-waves` can send eligible original jobs while scientific retries
+remain excluded.
+
+An OpenAI Responses Batch success can carry an opaque, lowercase UUID-shaped
+`response.request_id` with a `4` or `9` in the version position. The collector
+accepts these observed forms for that field and still binds the result to the
+original job and sealed `custom_id`. It applies the ordinary credential screening
+before retaining the row. Use the corrected backend when resuming a source
+with an unread row carrying the `9` form. A withheld cursor entry from a previous
+reader does not identify the original row bytes. If a row at that position
+now screens successfully and cannot reproduce the saved prefix, collection
+holds the source as a conflict. Earlier verified results remain reopenable.
+
+A managed OpenAI collection error can include
+`data.batch_collection_diagnostic` with schema version 1 and a fixed
+`code` for the failed check. A disconnected download returns partial with
+`batch_stream_interrupted`. A later collect verifies the original source
+and the saved prefix before accepting further rows. Framing, binding,
+screening, prefix, EOF and storage failures retain the earlier verified
+evidence and require inspection. The diagnostic contains no provider payload.

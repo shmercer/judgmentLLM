@@ -1219,7 +1219,7 @@ def register_commands(app: typer.Typer) -> None:
             bool,
             typer.Option(
                 "--original-only",
-                help="Require an ordinary Anthropic wave run without a registered retry.",
+                help="Collect accepted OpenAI or Gemini originals, or require Anthropic originals without a registered retry.",
             ),
         ] = False,
         progress_jsonl: Annotated[

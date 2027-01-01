@@ -33,6 +33,7 @@ from judgmentllm.cli_envelope import CommandOutcome, ControlError
 from judgmentllm.cli_envelope import ControlEnvelope as ControlEnvelope
 from judgmentllm.cli_envelope import Diagnostic as Diagnostic
 from judgmentllm.lifecycle import LifecycleError, ProgressEvent, _get_run_status  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.lifecycle_errors import BATCH_COLLECTION_REASONS
 from judgmentllm.lifecycle_models import (
     BatchProgressEventV1,
     DecisionsProgressEventV1,
@@ -533,6 +534,8 @@ def fail(
             pass
     if project_code is not None:
         data["project_storage"] = {"code": project_code, "version": 1}
+    if reason in BATCH_COLLECTION_REASONS:
+        data["batch_collection_diagnostic"] = {"schema_version": 1, "code": reason}
     if reason == "saved_request_reconstruction_failed":
         count = data.get("unresolved_submissions")
         certainty = data.get("submission_certainty")

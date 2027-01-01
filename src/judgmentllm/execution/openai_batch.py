@@ -103,7 +103,7 @@ from judgmentllm.providers.openai_batch_diagnostics import (
 from judgmentllm.providers.openai_batch_response import (
     OpenAIBatchResponse,
     ScreenedResult,
-    uses_responses_request_uuid,
+    uses_responses_request_uuid_v4,
 )
 from judgmentllm.providers.protocol import ProviderResponse
 
@@ -2146,20 +2146,21 @@ class OpenAIBatchSession(BatchSession):
                                         if screened is not None
                                         else None,
                                     )
-                            legacy_withheld = (
+                            committed_withheld = (
                                 self._committed_withheld_digest(
                                     submission.submission_id, source, position, prefix
                                 )
                                 if position < target
                                 and self.adapter.endpoint == "responses"
                                 and (
-                                    screened is None or uses_responses_request_uuid(raw)
+                                    screened is None
+                                    or uses_responses_request_uuid_v4(raw)
                                 )
                                 else None
                             )
                             response = screened[1] if screened is not None else None
                             if (
-                                legacy_withheld is None
+                                committed_withheld is None
                                 and self.adapter.endpoint == "responses"
                                 and isinstance(response, OpenAIBatchResponse)
                                 and response.kind == "provider_error"
@@ -2183,8 +2184,8 @@ class OpenAIBatchSession(BatchSession):
                                         prior,
                                         response.failure_category,
                                     )
-                            if legacy_withheld is not None:
-                                digest = legacy_withheld
+                            if committed_withheld is not None:
+                                digest = committed_withheld
                             elif screened is None:
                                 digest = self._withheld_result_digest(source, position)
                             elif position < target:

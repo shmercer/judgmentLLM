@@ -32,8 +32,10 @@ _UNSAFE_TEXT = re.compile(
     r'(?:sk-[A-Za-z0-9_-]{8,}|PROHIBITED_[A-Z_]+|Bearer\s+[^\s"]+)'
 )
 _UNSAFE_BYTES = re.compile(_UNSAFE_TEXT.pattern.encode("ascii"))
-_RESPONSE_REQUEST_UUID_V4 = re.compile(
-    r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+# OpenAI uses both forms as opaque Responses Batch request IDs. The 9 nibble
+# is observed provider behavior and needs no UUID version interpretation.
+_RESPONSE_REQUEST_UUID_SHAPE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[49][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 )
 
 
@@ -125,15 +127,21 @@ def safe_id(value: object, prefix: str) -> str:
 
 
 def _response_request_uuid(value: object) -> bool:
-    return type(value) is str and _RESPONSE_REQUEST_UUID_V4.fullmatch(value) is not None
+    return (
+        type(value) is str and _RESPONSE_REQUEST_UUID_SHAPE.fullmatch(value) is not None
+    )
 
 
-def uses_responses_request_uuid(raw: bytes) -> bool:
-    """Identify the UUID form in an already screened Responses wire row."""
+def uses_responses_request_uuid_v4(raw: bytes) -> bool:
+    """Identify only the form supported by the legacy withheld-cursor migration."""
     row = _mapping(decode_assessment_output(raw))
     response = _mapping(row.get("response") or {})
-    return response.get("status_code") == 200 and _response_request_uuid(
-        response.get("request_id")
+    request_id = response.get("request_id")
+    return (
+        response.get("status_code") == 200
+        and isinstance(request_id, str)
+        and _response_request_uuid(request_id)
+        and request_id[14] == "4"
     )
 
 

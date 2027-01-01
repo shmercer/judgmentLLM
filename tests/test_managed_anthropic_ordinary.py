@@ -1156,6 +1156,17 @@ def test_managed_anthropic_retry_disjoint_eligibility_and_saved_auto_policy(
         (server,) = [
             row for row in report.requests if row.reason == "verified_server_error"
         ]
+        if automatic_retry:
+            collect_batch(
+                run,
+                store=store,
+                wait=True,
+                wait_seconds=10,
+                advance_waves=True,
+                original_only=True,
+            )
+            resume_batch(run, store=store, original_only=True)
+            assert ledger.events().count(("POST", "/v1/messages/batches")) == 1
         resume_batch(run, store=store)
         assert (
             ledger.events().count(("POST", "/v1/messages/batches"))
