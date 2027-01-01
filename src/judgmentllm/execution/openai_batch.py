@@ -103,7 +103,7 @@ from judgmentllm.providers.openai_batch_diagnostics import (
 from judgmentllm.providers.openai_batch_response import (
     OpenAIBatchResponse,
     ScreenedResult,
-    uses_responses_request_uuid,
+    uses_responses_request_uuid_v4,
 )
 from judgmentllm.providers.protocol import ProviderResponse
 
@@ -1388,37 +1388,34 @@ class OpenAIBatchSession(BatchSession):
     def _committed_withheld_digest(
         self, submission_id: str, source: str, position: int, prefix: str
     ) -> str | None:
+        withheld = super()._withheld_result_digest(source, position)
+        cursor = BatchCursorV1(
+            run_id=self.run_id,
+            submission_id=submission_id,
+            source_id=source,
+            position=position + 1,
+            prefix_sha256=semantic_digest(
+                "batch-result-prefix-step-v1", [prefix, position, withheld]
+            ),
+        )
+        record = canonical_bytes(cursor)
+        receipt = bytes_digest(record)
         # A withheld marker alone can survive an interruption before cursor commit.
-        for withheld in (
-            super()._withheld_result_digest(source, position),
-            responses_withheld_digest(source, position),
+        committed = self.repository.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? "
+            "AND receipt_sha256=? AND record_json=?",
+            (self.run_id, source, receipt, record.decode()),
+        ).fetchone()
+        if committed is None:
+            return None
+        if (
+            self.store.verify(self.repository.get_artifact(self.run_id, receipt))
+            is None
         ):
-            cursor = BatchCursorV1(
-                run_id=self.run_id,
-                submission_id=submission_id,
-                source_id=source,
-                position=position + 1,
-                prefix_sha256=extend_result_prefix(prefix, position, withheld),
+            raise IntegrityError(
+                "legacy OpenAI Batch cursor requires a retained artifact"
             )
-            record = canonical_bytes(cursor)
-            receipt = bytes_digest(record)
-            committed = self.repository.connection.execute(
-                "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? "
-                "AND receipt_sha256=? AND record_json=?",
-                (self.run_id, source, receipt, record.decode()),
-            ).fetchone()
-            if committed is not None:
-                if (
-                    self.store.verify(
-                        self.repository.get_artifact(self.run_id, receipt)
-                    )
-                    is None
-                ):
-                    raise IntegrityError(
-                        "OpenAI Batch cursor requires a retained artifact"
-                    )
-                return withheld
-        return None
+        return withheld
 
     def fail_source(
         self,
@@ -2156,7 +2153,8 @@ class OpenAIBatchSession(BatchSession):
                                 if position < target
                                 and self.adapter.endpoint == "responses"
                                 and (
-                                    screened is None or uses_responses_request_uuid(raw)
+                                    screened is None
+                                    or uses_responses_request_uuid_v4(raw)
                                 )
                                 else None
                             )

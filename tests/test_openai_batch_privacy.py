@@ -2154,7 +2154,7 @@ def test_responses_upgrade_replays_withheld_uuid(
             latest(repo, "001", "withheld", f"{source}:0", BatchDiagnosticV1) == marker
         )
         assert repo.summary("001").successful_results == len(after)
-        if case == "changed-accepted-row":
+        if case in ("changed-accepted-row", "responses-withheld-prefix"):
             assert "source_conflict" in collection.codes
             assert final == cursor and after == before
         else:

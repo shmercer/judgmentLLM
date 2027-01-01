@@ -3047,7 +3047,10 @@ An OpenAI Responses Batch success can carry an opaque, lowercase UUID-shaped
 accepts these observed forms for that field and still binds the result to the
 original job and sealed `custom_id`. It applies the ordinary credential screening
 before retaining the row. Use the corrected backend when resuming a source
-that contains the `9` form.
+with an unread row carrying the `9` form. A withheld cursor entry from a previous
+reader does not identify the original row bytes. If a row at that position
+now screens successfully and cannot reproduce the saved prefix, collection
+holds the source as a conflict. Earlier verified results remain reopenable.
 
 A managed OpenAI collection error can include
 `data.batch_collection_diagnostic` with schema version 1 and a fixed

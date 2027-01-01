@@ -132,12 +132,15 @@ def _response_request_uuid(value: object) -> bool:
     )
 
 
-def uses_responses_request_uuid(raw: bytes) -> bool:
-    """Identify the UUID form in an already screened Responses wire row."""
+def uses_responses_request_uuid_v4(raw: bytes) -> bool:
+    """Identify only the form supported by the legacy withheld-cursor migration."""
     row = _mapping(decode_assessment_output(raw))
     response = _mapping(row.get("response") or {})
-    return response.get("status_code") == 200 and _response_request_uuid(
-        response.get("request_id")
+    request_id = response.get("request_id")
+    return (
+        response.get("status_code") == 200
+        and _response_request_uuid(request_id)
+        and request_id[14] == "4"
     )
 
 
